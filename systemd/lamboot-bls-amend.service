@@ -1,0 +1,36 @@
+[Unit]
+Description=LamBoot BLS entry amendment after proxmox-boot-tool refresh
+Documentation=https://lamco.ai/products/lamboot/docs/
+
+# PATH B integration only. proxmox-boot-tool fires from
+# /etc/kernel/postinst.d/zz-proxmox-boot (dpkg trigger for
+# proxmox-kernel-* packages); it writes BLS entries to every
+# configured ESP using its own sort-key convention. We then re-run
+# lamboot-install --refresh to apply LamBoot's sort-key and
+# cmdline-sync overlays without disturbing proxmox-boot-tool's own
+# entries.
+#
+# This unit is started by the zz-lamboot-proxmox dpkg trigger after
+# zz-proxmox-boot completes (the trigger order is alphabetical so
+# zz-lamboot-proxmox > zz-proxmox-boot doesn't work; we use a separate
+# trigger file `zzzz-lamboot-bls-amend` that fires last).
+#
+# Operators can also `systemctl start lamboot-bls-amend.service`
+# manually to force a re-amend.
+
+ConditionFirmware=uefi
+ConditionPathExists=/etc/kernel/proxmox-boot-uuids
+ConditionPathExists=/usr/bin/lamboot-install
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/usr/bin/lamboot-install --refresh --quiet
+# Best-effort — a failure here does not break the system, only leaves
+# stale BLS entries until the next trigger. PARTIAL/NOOP exits are OK.
+SuccessExitStatus=0 2 3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,45 @@
+#!/bin/sh
+# /usr/lib/kernel/install.d/90-lamboot.install
+#
+# systemd kernel-install drop-in for LamBoot. On every kernel add/remove this
+# regenerates the LamBoot BLS entry via lamboot-kernel-hook (the single BLS
+# writer), so a kernel upgrade keeps the entry in sync — including writing it
+# ON a separate natively-readable /boot (read-in-place) rather than the ESP.
+#
+# This is the systemd-kernel-install counterpart of the Debian-family
+# /etc/kernel/postinst.d/zz-lamboot hook; it covers Arch / Fedora / openSUSE /
+# any distro driving kernel updates through `kernel-install`.
+#
+# kernel-install plugin protocol (systemd):
+#   add    KERNEL_VERSION ENTRY_DIR KERNEL_IMAGE [INITRD ...]
+#   remove KERNEL_VERSION ENTRY_DIR
+# so $1=command, $2=version, and on `add` $4 is the absolute kernel image path
+# (load-bearing: Arch's image is /boot/vmlinuz-linux, not vmlinuz-$version, so
+# the hook's version-based fallback would miss it — pass the image through).
+
+set -e
+
+COMMAND="${1:?}"
+KERNEL_VERSION="${2:?}"
+KERNEL_IMAGE="${4:-}"
+
+# Resolve the writer; tolerate it being on PATH or at the toolkit's default
+# location. Absent → no-op (LamBoot may not be installed on this host).
+HOOK="$(command -v lamboot-kernel-hook 2>/dev/null || true)"
+[ -n "$HOOK" ] || HOOK=/usr/local/bin/lamboot-kernel-hook
+[ -x "$HOOK" ] || exit 0
+
+case "$COMMAND" in
+    add)
+        if [ -n "$KERNEL_IMAGE" ]; then
+            "$HOOK" add "$KERNEL_VERSION" "$KERNEL_IMAGE"
+        else
+            "$HOOK" add "$KERNEL_VERSION"
+        fi
+        ;;
+    remove)
+        "$HOOK" remove "$KERNEL_VERSION"
+        ;;
+esac
+
+exit 0

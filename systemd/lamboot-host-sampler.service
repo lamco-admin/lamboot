@@ -1,0 +1,29 @@
+[Unit]
+Description=LamBoot host-side runtime metrics sampler
+Documentation=https://lamco.ai/products/lamboot/docs/
+ConditionFirmware=uefi
+ConditionPathExists=/usr/bin/lamboot-host-sampler
+
+# Don't run on boot until the LamBoot mark-success has fired (cleaner
+# crash_count semantics — counter is zero from the previous boot's
+# success-mark, so this boot's sample reflects this-boot state only).
+After=lamboot-mark-success.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/usr/bin/lamboot-host-sampler
+# Sampler is best-effort. NVRAM-read failures, missing EFI vars,
+# missing /boot mount, etc. all degrade to an "unavailable" JSONL line
+# rather than failing the unit.
+SuccessExitStatus=0 1
+StandardOutput=journal
+StandardError=journal
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+# Activation is via the .timer; the .service does NOT install to a
+# target itself so manual `systemctl enable` of the .service is a no-op.
+WantedBy=

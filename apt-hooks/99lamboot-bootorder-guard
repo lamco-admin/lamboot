@@ -1,0 +1,5 @@
+// Installed by lamboot-install; removed by lamboot-install --remove.
+// After every dpkg run, put LamBoot back at the front of the UEFI BootOrder if a
+// GRUB or shim upgrade moved it. The guard only reorders the existing LamBoot
+// entry, logs what it changed, and never fails the apt run.
+DPkg::Post-Invoke { "if [ -x /usr/local/bin/lamboot-bootorder-guard ]; then /usr/local/bin/lamboot-bootorder-guard --apt || true; fi"; };

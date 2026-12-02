@@ -1,0 +1,22 @@
+[Unit]
+Description=Keep LamBoot the default UEFI boot entry
+Documentation=https://lamco.ai/products/lamboot/docs/
+# Installed by lamboot-install where LamBoot is the default; removed by
+# lamboot-install --remove or --no-make-default. Once per boot it undoes a
+# takeover that happened outside apt (a manual grub-install, another OS,
+# firmware setup): It moves the existing LamBoot Boot#### entry back to the
+# front of BootOrder and restores LamBoot's fallback loader if LamBoot owns that
+# path. The guard never creates or deletes an entry and always exits 0.
+ConditionFirmware=uefi
+ConditionPathExists=/etc/lamboot/bootorder-guard.conf
+ConditionFileIsExecutable=/usr/local/bin/lamboot-bootorder-guard
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# The leading '-' keeps even an unexpected failure from marking the boot failed.
+ExecStart=-/usr/local/bin/lamboot-bootorder-guard --boot
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

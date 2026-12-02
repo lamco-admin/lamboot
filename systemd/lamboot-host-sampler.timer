@@ -1,0 +1,19 @@
+[Unit]
+Description=Periodic LamBoot host-side runtime metrics sampling
+Documentation=https://lamco.ai/products/lamboot/docs/
+ConditionFirmware=uefi
+ConditionPathExists=/usr/bin/lamboot-host-sampler
+
+[Timer]
+# First fire 2 minutes after boot (gives mark-success time to land).
+OnBootSec=2min
+# Re-fire every 5 minutes thereafter — high enough resolution for
+# fleet-management polling, low enough to be a non-event for CPU/IO.
+# Operators can override via /etc/systemd/system/lamboot-host-sampler.timer.d/.
+OnUnitActiveSec=5min
+AccuracySec=30s
+# Don't pile up missed runs if the system was suspended/down.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

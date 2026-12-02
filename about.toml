@@ -1,0 +1,28 @@
+# cargo-about configuration for THIRD_PARTY_NOTICES.md, the licence notices of
+# every third-party crate linked into the EFI binaries LamBoot ships
+# (lambootx64.efi, lambootaa64.efi and the diagnostic modules). Regenerate with
+# tools/gen-third-party-notices.py, which also appends the crates' NOTICE files
+# (Apache-2.0 section 4(d)); cargo-about doesn't collect those itself.
+#
+# Only the UEFI targets count: the host test crate and build/dev dependencies
+# never reach a shipped binary. Our own workspace crates are publish = false or
+# Lamco's own MIT OR Apache-2.0 code, covered by LICENSE-MIT and LICENSE-APACHE.
+
+accepted = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "0BSD",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+    "MPL-2.0",
+]
+
+targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
