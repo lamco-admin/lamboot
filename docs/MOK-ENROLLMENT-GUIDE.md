@@ -35,8 +35,8 @@ If any of that didn't happen, see §6 Troubleshooting.
 Two things changed in 0.17.0:
 
 - The script also copies MokManager (`mmx64.efi`) beside LamBoot's copy of
-  shim. Shim looks for MokManager in its own directory, so without it the
-  blue screen could only come up from the distribution's own boot entry.
+  shim. Shim looks for MokManager in its own directory, so a MOK enrollment
+  completes from LamBoot's own boot entry.
 - A run with `--no-prompt` can't ask for the password, so it doesn't stage
   the import. An unattended fresh install leaves LamBoot installed but not
   the default entry, and an unattended update is refused, each with the
