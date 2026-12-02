@@ -89,6 +89,8 @@ jobs:
       - name: lamboot-inspect suites
         run: python3 -m pytest -q tools/tests
       - name: archinstall plugin contract
+        # The published tree carries no packaging/, so there is nothing to run there.
+        if: hashFiles('packaging/installers/archinstall/tests/**') != ''
         run: python3 -m pytest -q packaging/installers/archinstall/tests
 
   notices:
@@ -97,15 +99,20 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        # The published tree carries neither about.toml nor the notices file;
+        # the notices ship in the release tarball, which is checked before it.
+        if: hashFiles('about.toml') != ''
         with:
           # Pinned: the generated text depends on the tool's version.
           tool: cargo-about@0.9.0
       - name: Fetch the locked crates
+        if: hashFiles('about.toml') != ''
         # The generator runs cargo about offline, so the notices depend on
         # Cargo.lock alone. It reads licence and NOTICE files from the
         # registry, which this fills.
         run: cargo fetch --locked
       - name: THIRD_PARTY_NOTICES.md is what the generator produces
+        if: hashFiles('about.toml') != ''
         run: tools/gen-third-party-notices.py --check
 
   placeholder-scan:

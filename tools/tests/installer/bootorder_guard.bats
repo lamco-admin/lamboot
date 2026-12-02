@@ -123,6 +123,8 @@ EOF
 # ===========================================================================
 
 @test "flex: installs the apt hook, the guard and its settings when LamBoot is the default" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../apt-hooks" ] || skip "apt-hooks isn't in this tree"
+    [ -e "${BATS_TEST_DIRNAME}/../../../systemd" ] || skip "systemd isn't in this tree"
     mock_debconf
     printf true > "$DEBCONF_STATE"
     OPT_ROOT="$ROOT"
@@ -138,6 +140,8 @@ EOF
 }
 
 @test "flex: under Secure Boot with shim the settings name the whole loader chain" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../apt-hooks" ] || skip "apt-hooks isn't in this tree"
+    [ -e "${BATS_TEST_DIRNAME}/../../../systemd" ] || skip "systemd isn't in this tree"
     mock_debconf
     OPT_ROOT="$ROOT"
     ESP="${ROOT}/boot/efi"
@@ -193,6 +197,8 @@ EOF
 }
 
 @test "flex: with systemd the boot-time unit is installed and enabled too" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../apt-hooks" ] || skip "apt-hooks isn't in this tree"
+    [ -e "${BATS_TEST_DIRNAME}/../../../systemd" ] || skip "systemd isn't in this tree"
     mock_debconf
     OPT_ROOT="$ROOT"
     mkdir -p "$SYSTEMD_UNIT_DIR"
@@ -209,6 +215,8 @@ EOF
 }
 
 @test "flex: a systemd distro outside the Debian family gets the unit, not the apt hook or debconf" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../apt-hooks" ] || skip "apt-hooks isn't in this tree"
+    [ -e "${BATS_TEST_DIRNAME}/../../../systemd" ] || skip "systemd isn't in this tree"
     mock_debconf
     printf true > "$DEBCONF_STATE"
     OPT_ROOT="${BATS_TEST_TMPDIR}/fedora"
@@ -239,6 +247,7 @@ EOF
 }
 
 @test "sec: the boot-time unit can't fail the boot and runs only where the guard is set up" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../systemd" ] || skip "systemd isn't in this tree"
     unit="${REPO}/systemd/lamboot-bootorder-guard.service"
     grep -qx 'ExecStart=-/usr/local/bin/lamboot-bootorder-guard --boot' "$unit"
     grep -qx 'ConditionPathExists=/etc/lamboot/bootorder-guard.conf' "$unit"
@@ -247,6 +256,7 @@ EOF
 }
 
 @test "sec: the apt hook can't fail an apt run" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../apt-hooks" ] || skip "apt-hooks isn't in this tree"
     grep -q 'DPkg::Post-Invoke' "${REPO}/apt-hooks/99lamboot-bootorder-guard"
     grep -q -- '--apt || true; fi' "${REPO}/apt-hooks/99lamboot-bootorder-guard"
 }

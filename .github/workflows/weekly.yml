@@ -44,6 +44,8 @@ jobs:
             target/x86_64-unknown-uefi/release/lambootx64.efi "$RUNNER_TEMP/vmlinuz"
 
   fuzz:
+    # The published repository carries no fuzz/, so this runs only where it exists.
+    if: github.repository != 'lamco-admin/lamboot'
     name: Fuzz each target (2 min)
     runs-on: ubuntu-latest
     steps:

@@ -139,6 +139,7 @@ boots_in() { grep -c '"event":"boot_start"' "$1"; }
 # ===========================================================================
 
 @test "flex: the mark-success unit runs the rotation, and tolerates its absence" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../systemd" ] || skip "systemd isn't in this tree"
     grep -qx 'ExecStartPost=-/usr/local/bin/lamboot-trust-rotate --quiet' \
         "${BATS_TEST_DIRNAME}/../../../systemd/lamboot-mark-success.service"
 }

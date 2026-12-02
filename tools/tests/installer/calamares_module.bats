@@ -85,6 +85,7 @@ parsed() {
 }
 
 @test "flex: the default drivers setting adds no driver option" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../packaging/installers/calamares" ] || skip "packaging/installers/calamares isn't in this tree"
     lb run_module
     [ "$status" -eq 0 ]
     [ "$output" = "null" ]
@@ -92,6 +93,7 @@ parsed() {
 }
 
 @test "flex: drivers all and none reach lamboot-install as --with-drivers-legacy" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../packaging/installers/calamares" ] || skip "packaging/installers/calamares isn't in this tree"
     local mode args
     for mode in all none; do
         lb run_module "\"drivers\": \"${mode}\""
@@ -105,12 +107,14 @@ parsed() {
 }
 
 @test "flex: \"minimal\" from an older lamboot.conf installs as auto" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../packaging/installers/calamares" ] || skip "packaging/installers/calamares isn't in this tree"
     lb run_module '"drivers": "minimal"'
     [ "$output" = "null" ]
     [ "$(grep -c 'with-drivers' "$ARGV_FILE")" -eq 0 ]
 }
 
 @test "sec: an unknown drivers value fails the job before lamboot-install runs" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../packaging/installers/calamares" ] || skip "packaging/installers/calamares isn't in this tree"
     lb run_module '"drivers": "every"'
     [ "$status" -eq 0 ]
     [[ "$output" == *"lamboot: invalid drivers"* ]]
@@ -119,6 +123,7 @@ parsed() {
 }
 
 @test "sec: every command line the module builds is one lamboot-install parses" {
+    [ -e "${BATS_TEST_DIRNAME}/../../../packaging/installers/calamares" ] || skip "packaging/installers/calamares isn't in this tree"
     local signing drivers replace no_entry args
     for signing in signed unsigned force; do
         for drivers in auto all none minimal; do
