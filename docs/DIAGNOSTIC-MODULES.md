@@ -22,7 +22,7 @@ To disable module discovery entirely, set `modules.enabled = false` in `policy.t
 | Diagnostic Shell | `diag-shell.efi` | Interactive 5-screen diagnostic tool | Functional |
 | PCI Device Inventory | `pci-inventory.efi` | PCI bus scan with VirtIO/passthrough detection | Functional |
 | Quick Memory Test | `mem-quick.efi` | Memory stats and basic integrity tests | Functional |
-| NVMe Health Check | `nvme-diag.efi` | NVMe S.M.A.R.T. diagnostics | Stub (not yet implemented) |
+| NVMe Health Check | `nvme-diag.efi` | NVMe S.M.A.R.T. and health data for every controller | Functional (0.17.0) |
 
 ---
 
@@ -145,9 +145,18 @@ This is a fast test (seconds) designed for quick sanity checks, not exhaustive m
 
 ## NVMe Health Check
 
-**Status: Planned — not yet implemented.**
+**Status: Functional, from 0.17.0.**
 
-The NVMe diagnostic module is a stub. When implemented, it will read NVMe S.M.A.R.T. data (temperature, wear level, error counts) via the NVMe protocol.
+The module asks every NVMe controller for its SMART/Health log through the firmware's NVMe pass-through protocol and shows, per controller:
+
+- a verdict, and each critical-warning bit that is set
+- temperature
+- wear (percentage used) and available spare against its threshold
+- power-on hours, power cycles and unsafe shutdowns
+- media errors and error-log entries
+- data read and written
+
+It only reads. A machine without the protocol, or a controller that fails the command, shows as unavailable and stops nothing.
 
 ---
 

@@ -8,7 +8,7 @@
 
 **[Website](https://lamco.ai/products/lamboot/)** · **[Documentation](https://lamco.ai/products/lamboot/docs/)** · **[Install](https://lamco.ai/products/lamboot/install/)** · **[Repository](https://github.com/lamco-admin/lamboot)** · by **[Lamco Development LLC](https://lamco.ai/about/)**
 
-LamBoot is a UEFI bootloader for Linux targeting hypervisor-managed VM environments (Proxmox in particular) and homelab / desktop systems. Eight clean architectural layers across 67 modules, ~23,100 lines of Rust. Graphical menu with mouse. BLS + UKI + `kernel-install` done right. Host-side fleet monitoring without an in-guest agent. A verifiable Secure Boot posture with a JSON trust-evidence log written to the ESP on every boot.
+LamBoot is a UEFI bootloader for Linux targeting hypervisor-managed VM environments (Proxmox in particular) and homelab / desktop systems. Eight clean architectural layers across 68 modules, ~23,400 lines of Rust. Graphical menu with mouse. BLS + UKI + `kernel-install` done right. Host-side fleet monitoring without an in-guest agent. A verifiable Secure Boot posture with a JSON trust-evidence log written to the ESP on every boot.
 
 **Native filesystem reading, a verifiable Secure Boot posture, and a machine-checked architecture.** LamBoot reads ext4, btrfs, FAT, XFS, exFAT, and ZFS boot pools natively and read-only (FAT and XFS on LVM included), plus a read-only media stack (EROFS, ISO 9660, SquashFS, cramfs, romfs, UDF), so the kernel-load path no longer leans on firmware filesystem drivers or `BS->LoadImage`, and a separate `/boot` is sourced in place rather than mirrored onto the ESP. Every new backend is read-only by construction — there is no write path, and the ESP writer only ever targets FAT. Its 67-module core is organized into an 8-layer dependency DAG enforced on every commit — dependencies flow one direction, by construction. Every image-authentication decision is written to a JSON trust-evidence log on the ESP, and the shim 15.8 `ShimLock`-uninstall failure mode that blocked stock `/boot` on ext4 under Secure Boot is structurally unreachable. Pop!_OS / systemd-boot-discoverable-EFI auto-discovery is first-class. See [lamco.ai/products/lamboot/](https://lamco.ai/products/lamboot/) for the roadmap and documentation.
 
@@ -328,9 +328,9 @@ Chainloaded EFI applications in `\EFI\LamBoot\modules\`:
 | Module | Size | Description |
 |---|---|---|
 | `mem-quick.efi` | 24 KB | Walking-ones and address-pattern memory tests |
-| `nvme-diag.efi` | 15 KB | NVMe controller enumeration (S.M.A.R.T. health read is a stub) |
-| `pci-inventory.efi` | — | PCI device enumeration |
-| `diag-shell.efi` | — | Interactive diagnostic shell |
+| `nvme-diag.efi` | 25 KB | NVMe S.M.A.R.T. and health data for every controller |
+| `pci-inventory.efi` | 28 KB | PCI device enumeration |
+| `diag-shell.efi` | 40 KB | Interactive diagnostic shell |
 
 Manifest (`modules/manifest.toml`) provides friendly names. Modules signed with the same key as the bootloader. Build your own: see [`docs/DEVELOPER-GUIDE.md`](docs/DEVELOPER-GUIDE.md).
 

@@ -172,7 +172,7 @@ immediately if a dependency points the wrong way.
 
 ## 7. Current module counts and layer totals
 
-67 modules, ~23,100 lines of Rust (lamboot-core). By layer:
+68 modules, ~23,400 lines of Rust (lamboot-core). By layer:
 
 | Layer | Name | Modules |
 |---|---|---|
@@ -180,7 +180,7 @@ immediately if a dependency points the wrong way.
 | 1 | Firmware Boundary | security_override, exit_trap, tpm, tpm_pure, firmware_quirks |
 | 2 | Storage & Filesystems | fs_types, read_limit_pure, block_source, fs_backend, fs_backend_{fat,fat_ro,ext4,btrfs,xfs,exfat,zfs,lamfold,lvm,lvm_btrfs,lvm_fat,lvm_dispatch}, fs, fs_shared, fs_writer, initrd |
 | 3 | Parsers & Shared Types | bls_parse, pe_loader_pure, discovery_pure, loopback_cfg, distro_iso, boot_types, uki, pe_loader |
-| 4 | Policy & State | policy, boot_route_pure, sb_reject_pure, autodiscovery, preflight, health, bli, bli_pure, partitions, partition_classify_pure, drivers, boot_entry, boot_entry_pure, bls |
+| 4 | Policy & State | policy, policy_pure, boot_route_pure, sb_reject_pure, autodiscovery, preflight, health, bli, bli_pure, partitions, partition_classify_pure, drivers, boot_entry, boot_entry_pure, bls |
 | 5 | Trust & Audit | trust_log, trust_log_pure, report, bootlog, telemetry, diag, version |
 | 6 | Presentation | gui, console |
 | 7 | Orchestration | boot, discovery, main |

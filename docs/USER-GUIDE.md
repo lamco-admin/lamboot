@@ -191,7 +191,7 @@ LamBoot can load diagnostic modules from `\EFI\LamBoot\modules\` on the ESP. The
 | **Diagnostic Shell** | Interactive 5-screen diagnostic tool (boot vars, PCI, memory, SMBIOS, firmware) |
 | **PCI Device Inventory** | Scans PCI bus, detects VirtIO/passthrough devices, writes JSON report |
 | **Quick Memory Test** | Reports memory stats and runs walking-ones + address pattern tests |
-| **NVMe Health Check** | Planned — not yet implemented |
+| **NVMe Health Check** | S.M.A.R.T. and health data for every NVMe controller: Verdict, temperature, wear, spare, power-on hours, media errors |
 
 ### Using Modules
 
