@@ -61,7 +61,7 @@ use crate::{
 
 /// Backend tag surfaced via `FsBackend::tag()`. Update lockstep with the Cargo
 /// dep version — exact-pinned `=0.1.0`, same discipline as `EXFAT_BACKEND_TAG`.
-pub(crate) const ZFS_BACKEND_TAG: BackendTag = "lamzfs@0.1.0";
+pub(crate) const ZFS_BACKEND_TAG: BackendTag = concat!("lamzfs@", env!("LAMBOOT_DEP_LAMZFS"));
 
 /// The reader under one ZFS member: a whole partition's `BlockIO`, bridged into
 /// `lamzfs::BlockRead` by the shared [`SourceReader`] (see `block_source.rs`).

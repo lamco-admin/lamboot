@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "lamboot_version": "0.17.0",
+  "lamboot_arch": "x86_64",
+  "timestamp": "2026-10-15T12:00:00",
+  "entry_id": "bls-fedora",
+  "entry_name": "Fedora Linux 43",
+  "entry_type": "linux_legacy",
+  "path": "/boot/vmlinuz-6.19.12-200.fc43.x86_64",
+  "system_manufacturer": "QEMU",
+  "system_product": "Standard PC (Q35 + ICH9, 2009)",
+  "os_name": "Fedora Linux",
+  "hypervisor": "kvm",
+  "iommu": "",
+  "iommu_units": 0,
+  "boot_timing": { "health": 2, "discovery": 41, "menu": 118, "total": 161 }
+}

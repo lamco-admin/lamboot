@@ -32,6 +32,17 @@ When you ran `lamboot-install --signed` on a Secure-Boot-enabled system, the scr
 
 If any of that didn't happen, see §6 Troubleshooting.
 
+Two things changed in 0.17.0:
+
+- The script also copies MokManager (`mmx64.efi`) beside LamBoot's copy of
+  shim. Shim looks for MokManager in its own directory, so without it the
+  blue screen could only come up from the distribution's own boot entry.
+- A run with `--no-prompt` can't ask for the password, so it doesn't stage
+  the import. An unattended fresh install leaves LamBoot installed but not
+  the default entry, and an unattended update is refused, each with the
+  `mokutil --import` command to run. Run that command yourself, reboot, and
+  continue from §3.
+
 ---
 
 ## 3. What happens on the next reboot
@@ -167,6 +178,32 @@ sudo reboot
 ```
 
 **Second-most likely:** you missed the 10-second "press any key" window on the first reboot. Same fix.
+
+**On an install made before 0.17.0:** LamBoot's directory on the ESP has no
+`mmx64.efi`, so shim can't start MokManager from LamBoot's entry at all. With
+a request pending it doesn't boot on quietly either: see "The machine powers
+off at boot" below.
+
+### The machine powers off at boot: "Something has gone seriously wrong"
+
+**Symptom:** after `mokutil --import` (or after a driver package queued its
+own key), the screen shows `Failed to start MokManager: Not Found` and
+`Something has gone seriously wrong: import_mok_state() failed`, and the
+machine switches off. It does this at every boot of LamBoot's entry.
+
+**Cause:** a MOK request is pending and there is no MokManager beside the
+shim that LamBoot's entry starts. Installs before 0.17.0 are in this state.
+
+**Fix:** boot the distribution's own entry once from the firmware boot menu
+(its shim has MokManager and will process the request), or start from rescue
+media, then put MokManager in place:
+
+```
+sudo cp /boot/efi/EFI/<distro>/mmx64.efi /boot/efi/EFI/LamBoot/
+```
+
+`<distro>` is `fedora`, `ubuntu`, `debian` and so on. `lamboot-install
+--update` from 0.17.0 does the same copy.
 
 ### MokManager appeared but key was rejected with "Failed to match password"
 

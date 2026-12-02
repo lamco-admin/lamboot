@@ -289,9 +289,18 @@ fn dedup_bls_entries(entries: Vec<BlsEntry>, trust_log: &mut TrustLog) -> Vec<Bl
 /// the same kernel discovered from ESP (`\EFI\Linux\vmlinuz-6.19.9...`) and
 /// from /boot via ext4 driver (`\vmlinuz-6.19.9...`) is recognized as one entry.
 /// BLS entries (prefixed "bls-") take precedence since they appear first.
+///
+/// Two BLS entries are never merged here, even when they name the same
+/// kernel. Each is an entry someone wrote (a recovery entry with other
+/// options, Arch's fallback-initramfs entry, a rollback entry), and copies of
+/// one file across volumes were already settled by `dedup_bls_entries`.
+/// Matching them on the kernel's name dropped all but one from the menu
+/// without a word. What is merged is a kernel found by scanning against an
+/// entry that already boots it.
 fn dedup_entries(entries: &mut Vec<BootEntry>) {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<(String, bool)> = Vec::new();
     entries.retain(|entry| {
+        let is_bls = entry.id.starts_with("bls-");
         let key = match &entry.kind {
             EntryKind::Chainload { path } | EntryKind::Uki { path, .. } => {
                 extract_filename_lower(path)
@@ -308,12 +317,13 @@ fn dedup_entries(entries: &mut Vec<BootEntry>) {
                 source: IsoSource::Optical { label, .. },
             } => format!("optical:{}", label.to_lowercase()),
         };
-        if seen.iter().any(|s| s == &key) {
-            false
-        } else {
-            seen.push(key);
-            true
+        let duplicate = seen
+            .iter()
+            .any(|(seen_key, seen_bls)| seen_key == &key && !(is_bls && *seen_bls));
+        if !duplicate {
+            seen.push((key, is_bls));
         }
+        !duplicate
     });
 }
 
@@ -540,6 +550,28 @@ fn extract_uki_version(entry: &BootEntry) -> String {
 /// into LamBoot. This case arises when operators use the toolkit's
 /// belt-and-suspenders pattern (`repair.fallback.replace_with_lamboot`)
 /// to write LamBoot's signed binary to BOOTX64.EFI.
+/// Whether `\EFI\BOOT\BOOTX64.EFI`, or the `grubx64.efi` a shim there would
+/// load, is byte for byte the file this LamBoot was started from. Read from
+/// disk on both sides: the running image in memory has been relocated and
+/// never hashes like its file.
+fn fallback_leads_back_here(esp: &mut Volume) -> bool {
+    let Some(own) = crate::boot_entry::running_image_file_path() else {
+        return false;
+    };
+    let own = own.replace('\\', "/");
+    let read_hash = |esp: &mut Volume, path: &str| -> Option<[u8; 32]> {
+        let path = crate::fs_types::PathBuf::from_str(path).ok()?;
+        let bytes = esp.read(path.as_path()).ok()?;
+        Some(crate::pe_loader_pure::sha256_of(&bytes))
+    };
+    let Some(own_hash) = read_hash(esp, &own) else {
+        return false;
+    };
+    ["/EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/grubx64.efi"]
+        .iter()
+        .any(|candidate| read_hash(esp, candidate) == Some(own_hash))
+}
+
 fn discover_other_loaders(
     esp: &mut Volume,
     policy: &Policy,
@@ -575,6 +607,20 @@ fn discover_other_loaders(
                 log::debug!(
                     "discover_other_loaders: skipping EFI Fallback synthetic — \
                      booted via removable fallback path \\EFI\\BOOT\\BOOTX64.EFI (self-loop guard)"
+                );
+                continue;
+            }
+            // Third guard: the fallback leads back here through shim. With
+            // shim installed as BOOTX64.EFI and a copy of LamBoot beside it as
+            // grubx64.efi (what `lamboot-install --fallback` writes under
+            // Secure Boot), choosing "EFI Fallback" starts shim, which starts
+            // LamBoot again; with nothing else bootable it's the default, and
+            // Enter loops. Compare files on disk: the one LamBoot was loaded
+            // from against BOOTX64.EFI and against the name shim loads.
+            if fallback_leads_back_here(esp) {
+                log::debug!(
+                    "discover_other_loaders: skipping EFI Fallback synthetic — it is, or its shim \
+                     loads, the file LamBoot was started from (self-loop guard)"
                 );
                 continue;
             }

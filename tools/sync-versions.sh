@@ -42,6 +42,10 @@ UMBRELLA_SITES=(
     # tools/lamboot-install — readonly LAMBOOT_VERSION="..."
     "tools/lamboot-install|^readonly LAMBOOT_VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"|s|^readonly LAMBOOT_VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"|readonly LAMBOOT_VERSION=\"%VERSION%\"|"
 
+    # tools/lamboot_inspect — __version__ = "..." (the tool carries the
+    # umbrella version; the entry script compares it across installed copies)
+    "tools/lamboot_inspect/__init__.py|^__version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"|s|^__version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"|__version__ = \"%VERSION%\"|"
+
     # AUR is intentionally NOT swept here — packaging is decoupled
     # (PACKAGING.md §4): per-channel revisions + the publish-time render from
     # packaging/release.toml own the packaged version, not the umbrella sweep.

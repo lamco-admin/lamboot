@@ -306,6 +306,18 @@ pub(crate) fn mount_xbootldr(partitions: &[DiscoveredPartition]) -> Option<Volum
         .iter()
         .find(|p| p.partition_type == PartType::Xbootldr)?;
 
+    // An XBOOTLDR formatted with a filesystem LamBoot reads natively (ext4 on
+    // Fedora-style layouts) isn't FAT, so neither tier below can open it, and
+    // trying logs it as a corrupt FAT volume, which sends an operator after a
+    // healthy /boot. The native mounts that run next read it.
+    if let Some(info) = xbootldr_native_fs(partitions) {
+        log::info!(
+            "XBOOTLDR holds {:?}, not FAT; the native mount reads it",
+            info.fs_type
+        );
+        return None;
+    }
+
     // Tier 1: firmware FAT, only if it can actually open the volume.
     if firmware_fat_readable(xbootldr.handle) {
         if let Ok(backend) = FatBackend::new(xbootldr.handle) {
@@ -354,6 +366,15 @@ pub(crate) fn mount_xbootldr(partitions: &[DiscoveredPartition]) -> Option<Volum
     }
 }
 
+/// The XBOOTLDR partition's filesystem when it's one the superblock probe
+/// recognizes, which FAT never is. `None` with no XBOOTLDR, or a FAT one.
+pub(crate) fn xbootldr_native_fs(partitions: &[DiscoveredPartition]) -> Option<FsInfo> {
+    let xbootldr = partitions
+        .iter()
+        .find(|p| p.partition_type == PartType::Xbootldr)?;
+    probe_superblock(xbootldr.handle)
+}
+
 /// Probe whether the firmware's `SimpleFileSystem` can actually serve this
 /// handle. A present SFS handle is not sufficient — `open_volume()` can still
 /// return `EFI_UNSUPPORTED` for a secondary FAT partition on some firmware.
@@ -398,7 +419,7 @@ pub(crate) struct FsInfo {
 /// Reads raw sectors via BlockIO protocol to identify ext4/btrfs
 /// and extract UUID and volume label.
 pub(crate) fn probe_superblock(handle: uefi::Handle) -> Option<FsInfo> {
-    let Ok(block_io) = uefi::boot::open_protocol_exclusive::<BlockIO>(handle) else {
+    let Ok(mut block_io) = uefi::boot::open_protocol_exclusive::<BlockIO>(handle) else {
         return None;
     };
 
@@ -617,7 +638,7 @@ pub(crate) fn scan_block_io_partitions_for_lvm() -> Vec<uefi::Handle> {
         let scoped = unsafe {
             uefi::boot::open_protocol::<BlockIO>(params, OpenProtocolAttributes::GetProtocol)
         };
-        let Ok(block_io) = scoped else {
+        let Ok(mut block_io) = scoped else {
             continue;
         };
         let media = block_io.media();
@@ -697,7 +718,7 @@ pub(crate) fn scan_optical_handles() -> Vec<(uefi::Handle, alloc::string::String
         let scoped = unsafe {
             uefi::boot::open_protocol::<BlockIO>(params, OpenProtocolAttributes::GetProtocol)
         };
-        let Ok(block_io) = scoped else {
+        let Ok(mut block_io) = scoped else {
             continue;
         };
         let media = block_io.media();
@@ -747,7 +768,7 @@ fn parse_pvd_label(raw: &[u8]) -> alloc::string::String {
 /// `fs_backend_lvm::LvmExt4Backend::open` only when a caller commits to
 /// mounting LVs from this partition.
 pub(crate) fn probe_lvm_pv(handle: uefi::Handle) -> bool {
-    let Ok(block_io) = uefi::boot::open_protocol_exclusive::<BlockIO>(handle) else {
+    let Ok(mut block_io) = uefi::boot::open_protocol_exclusive::<BlockIO>(handle) else {
         return false;
     };
     let media = block_io.media();

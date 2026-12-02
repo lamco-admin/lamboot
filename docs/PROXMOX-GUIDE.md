@@ -48,11 +48,10 @@ Since v0.16.3 the manual `efibootmgr` steps are optional: on first boot LamBoot 
 
 ### Step 2: Install Filesystem Drivers (Optional)
 
-Since the v0.16.0 native readers, LamBoot reads ext4, btrfs, XFS, exFAT, ZFS (single-disk/mirror/RAIDZ1 boot pools), and FAT natively in-binary, read-only — no firmware driver is required for a separate ext4/btrfs/xfs `/boot`. The bundled EfiFs `*.efi` drivers ship only as an inert fallback (the xfs/zfs ones are skipped at boot because the native readers cover them), so this step is normally unnecessary:
+Since the v0.16.0 native readers, LamBoot reads ext4, btrfs, XFS, exFAT, ZFS (single-disk/mirror/RAIDZ1 boot pools), and FAT natively in-binary, read-only, so a separate ext4/btrfs/xfs `/boot` needs no firmware driver and this step is normally unnecessary. LamBoot ships no filesystem drivers from 0.17.0 on. Only a `/boot` on f2fs, NTFS or a standalone ISO 9660 partition needs one: copy a UEFI driver for it into the drivers directory (under Secure Boot it must be signed by a key your firmware or shim trusts):
 
 ```bash
-sudo cp ext4_x64.efi /boot/efi/EFI/LamBoot/drivers/
-sudo cp btrfs_x64.efi /boot/efi/EFI/LamBoot/drivers/  # if needed
+sudo cp f2fs_x64.efi /boot/efi/EFI/LamBoot/drivers/
 ```
 
 ### Step 3: Install kernel-install Plugin (Optional)
@@ -80,7 +79,7 @@ fallback_order = ["fallback"]
 
 [watchdog]
 enabled = true
-grace_seconds = 10
+grace_seconds = 300
 EOF
 ```
 
@@ -193,7 +192,7 @@ After rebooting the VM, LamBoot reads these OEM strings automatically:
   "system_product": "Standard PC (Q35 + ICH9, 2009)",
   "iommu": "Intel VT-d",
   "iommu_units": 2,
-  "boot_timing_ms": {"health":5,"drivers":120,"discovery":45,"total":210}
+  "boot_timing": {"health":5,"drivers":120,"discovery":45,"total":210}
 }
 ```
 

@@ -24,15 +24,20 @@ publish = false
 # `#[path]`-included module compiles against the same version as
 # production. (goblin was removed in the v0.16.x fix — the PE loader now
 # hand-rolls its header read, so the test crate needs no PE parser either.)
-sha2 = { version = "=0.10.9", default-features = false }
+sha2 = { version = "0.11.0", default-features = false }
 # SDS-4 PR-4: trust_log_pure uses log::info! in TrustLog::record(). Same
 # workspace version as lamboot-core.
 log.workspace = true
 
 [dev-dependencies]
 # SDS-2 host tests: decompress the bundled ext4 test disk and exercise
-# the ext4-view API end-to-end with the exact version lamboot-core pins.
-# Version match caught at `cargo test` time so upstream breakage in a
-# minor bump surfaces here before it lands in the bootloader binary.
-ext4-view = { version = "=0.9.3", default-features = false, features = ["std"] }
+# the ext4-view API end-to-end. This crate shares lamboot-core's Cargo.lock,
+# so it tests exactly the version the bootloader builds, and upstream breakage
+# surfaces here before it lands in the bootloader binary.
+ext4-view = { version = "1.0.0", default-features = false, features = ["std"] }
 zstd = "0.13"
+
+# Deliberately not `workspace = true`: the workspace's lints are tuned for the
+# no_std UEFI crates, and this host crate re-includes their sources under its
+# own crate-level attributes (see src/lib.rs).
+[lints]

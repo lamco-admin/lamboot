@@ -10,7 +10,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.16.5"
+version = "0.17.0"
 authors = ["Greg Lamberson <greg@lamco.io>", "Lamco Development <office@lamco.io>"]
 edition = "2021"
 license = "MIT OR Apache-2.0"
@@ -22,8 +22,8 @@ keywords = ["uefi", "bootloader", "secure-boot", "linux", "rust"]
 categories = ["embedded", "no-std", "os::linux-apis"]
 
 [workspace.dependencies]
-uefi = { version = "0.37", features = ["alloc", "global_allocator", "logger", "panic_handler"] }
-uefi-raw = "0.14"
+uefi = { version = "0.41", features = ["alloc", "global_allocator", "logger", "panic_handler"] }
+uefi-raw = "0.17"
 log = "0.4"
 
 [workspace.lints.rust]

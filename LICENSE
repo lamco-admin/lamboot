@@ -13,17 +13,26 @@ accepted under the same dual license (inbound = outbound) unless stated
 otherwise in writing.
 
 =========================================================================
-Third-party binary notice
+Third-party notices
 =========================================================================
 
-Filesystem drivers distributed in dist/EFI/LamBoot/drivers/*.efi (ext4, btrfs,
-ntfs, xfs, zfs, f2fs, iso9660) are derived from the rEFInd project and are
-licensed GPL-2.0. They are distributed as separate binaries under the GPL
-linking exception and are not statically linked into the LamBoot bootloader
-binary. The LamBoot bootloader itself contains no GPL-licensed code.
+The LamBoot EFI binaries also contain third-party Rust crates under their own
+permissive licences (MIT, Apache-2.0, MPL-2.0 and others). Their notices are
+in THIRD_PARTY_NOTICES.md, generated from Cargo.lock.
 
-Source for the rEFInd filesystem drivers is available at:
-    https://www.rodsbooks.com/refind/
+LamBoot itself contains no GPL-licensed code, and its release packages ship
+no third-party filesystem drivers.
+
+Releases up to 0.16.5 also shipped separate UEFI filesystem drivers in
+EFI/LamBoot/drivers/: the ext2, ext4, iso9660 and btrfs drivers from rEFInd
+0.14.2 and the f2fs, ntfs, xfs and zfs drivers from EfiFs 1.12, under the GNU
+GPL (version 2 for rEFInd's ext2, ext4 and iso9660, version 3 or later for the
+others). They were never part of this repository or linked into LamBoot, and
+0.17.0 stopped shipping them. Their complete source, with a notice giving each
+driver's origin and licence, is attached to the 0.16.5 release as
+lamboot-0.16.5-efi-drivers-source.tar:
+
+    https://github.com/lamco-admin/lamboot/releases/tag/v0.16.5
 
 =========================================================================
 Trademark notice

@@ -252,7 +252,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
     trust_result = None
     if trust_path and trust_path.exists():
         try:
-            trust_result = tl.parse(trust_path)
+            trust_result = tl.parse(trust_path).last_boot()
         except (OSError, ValueError) as e:
             print(f"lamboot-inspect: trust log parse failed: {e}", file=sys.stderr)
 
@@ -302,7 +302,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not (repo_root / "lamboot-core").is_dir():
         return _io_error(
             args,
-            f"'{repo_root}' does not look like a lamboot-dev checkout (no lamboot-core subdirectory)",
+            "verify checks LamBoot's documented claims against its source code, so it needs "
+            f"a source tree and '{repo_root}' isn't one (no lamboot-core directory). Run it "
+            "with --repo PATH on a checkout of https://github.com/lamco-admin/lamboot. To "
+            "check an installed system, use 'summary' and 'diagnose'.",
         )
     results = verify_mod.check_all(repo_root)
     all_ok = all(r.substantiated for r in results)

@@ -22,8 +22,9 @@
 
 use lamboot_fs_tests::trust_log_pure::{
     report_loader, report_verified_via, serialize_events, ReportSbState, TrustEvent, TrustLog,
-    ALL_VERIFIED_VIA, V_DEGRADED_TRUST_SB_DIRECT, V_DEGRADED_TRUST_SB_OFF, V_FIRMWARE_DB_FALLBACK,
-    V_FIRMWARE_LOADIMAGE, V_NATIVE_PE_LOADER, V_SHIM_MOK, V_SHIM_REJECTED,
+    ALL_VERIFIED_VIA, BOOT_REPORT_SCHEMA_VERSION, V_DEGRADED_TRUST_SB_DIRECT,
+    V_DEGRADED_TRUST_SB_OFF, V_FIRMWARE_DB_FALLBACK, V_FIRMWARE_LOADIMAGE, V_NATIVE_PE_LOADER,
+    V_SHIM_MOK, V_SHIM_REJECTED,
 };
 
 // ---------------------------------------------------------------------------
@@ -84,16 +85,25 @@ fn report_verified_via_emits_only_stable_vocabulary() {
 }
 
 #[test]
-fn report_loader_native_unless_never_or_chainload() {
-    // Kernel/UKI on the default policy: native PE loader.
+fn boot_report_schema_version_is_v1() {
+    // SPEC-BOOT-REPORT-JSON is published at v1. Bumping this const is a
+    // breaking-schema decision that must update the spec in lockstep; this
+    // assertion is the tripwire that any bump was deliberate, not accidental.
+    assert_eq!(BOOT_REPORT_SCHEMA_VERSION, 1);
+}
+
+#[test]
+fn report_loader_native_unless_firmware_route_or_chainload() {
+    // Kernel/UKI whose route resolves to the native loader.
     assert_eq!(
-        report_loader(/*never=*/ false, /*chainload=*/ false),
+        report_loader(/*route_is_firmware=*/ false, /*chainload=*/ false),
         V_NATIVE_PE_LOADER
     );
-    // native_pe = "never" pins the firmware LoadImage path.
+    // A firmware-routed kernel (native_pe = "never", or Auto+ActiveDirect where
+    // choose_load_path routes to firmware for the db check) reports firmware.
     assert_eq!(report_loader(true, false), V_FIRMWARE_LOADIMAGE);
     // Chainload targets always go through firmware LoadImage, regardless of
-    // the native_pe policy.
+    // the resolved kernel route.
     assert_eq!(report_loader(false, true), V_FIRMWARE_LOADIMAGE);
     assert_eq!(report_loader(true, true), V_FIRMWARE_LOADIMAGE);
 }
@@ -433,4 +443,17 @@ fn default_trust_log_is_empty_and_accumulator_ready() {
     let log = TrustLog::default();
     assert!(log.pending_events().is_empty());
     assert!(log.committed_events().is_empty());
+}
+
+#[test]
+fn a_text_status_is_written_without_quotes_of_its_own() {
+    // `with_status` formats with Debug, which wraps a &str in quotes; the
+    // image_verified event carried "\"SUCCESS\"" until 0.17.0, and every
+    // reader keying on status=SUCCESS missed it.
+    let ev = TrustEvent::new("image_verified")
+        .with_verified_via(V_SHIM_MOK)
+        .with_status_text("SUCCESS");
+    let json = serialize_events(std::slice::from_ref(&ev), 0);
+    assert!(json.contains(r#""status":"SUCCESS""#), "{json}");
+    assert!(!json.contains(r#"\"SUCCESS\""#), "{json}");
 }

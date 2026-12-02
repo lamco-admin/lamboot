@@ -8,9 +8,11 @@ boot record *auditable over time* (SPEC-LAMBOOT-BOOT-AUDIT-AND-HYGIENE §2):
                 preflight issue, a changed kernel sha).
 * ``attest``  — surface measured-boot state + export a boot attestation.
 
-History rotation (writing ``/loader/lamboot/history/boot-trust.<ts>.log``) is an
-emitter/service concern; these readers tolerate its absence and report "no
-retained history" rather than failing.
+``history`` reads two places. The trust log itself holds every boot since it
+was created, each starting at a ``boot_start`` event, so with no ``-p`` it
+lists those. A directory of per-boot logs (``/loader/lamboot/history/
+boot-trust.<ts>.log``, or one named with ``-p``) is read when it exists;
+nothing in LamBoot writes that directory today.
 """
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ from . import registry as registry_mod
 from . import trust_log as tl
 
 HISTORY_REL = "loader/lamboot/history"
+# Where lamboot-trust-rotate moves older boots once the log on the ESP is long.
+ARCHIVE_DIR = pathlib.Path("/var/log/lamboot")
 
 
 def _esp_root(resolve_default) -> "Optional[pathlib.Path]":
@@ -42,6 +46,11 @@ def _verdict(result: tl.ParseResult) -> str:
     if any(f.severity == env_mod.SEV_WARNING for f in findings):
         return "warnings"
     return "clean"
+
+
+def _archive_dir() -> pathlib.Path:
+    import os
+    return pathlib.Path(os.environ.get("LAMBOOT_TRUST_ARCHIVE_DIR") or ARCHIVE_DIR)
 
 
 def _history_logs(resolve_default, explicit: Optional[str]) -> "list[pathlib.Path]":
@@ -70,15 +79,46 @@ def run_history(args, resolve_default, emit, io_error) -> int:
             continue
         rows.append({"log": p.name, "events": len(r.events), "verdict": _verdict(r)})
 
+    # No per-boot files: the boots are in the rotation archives, oldest
+    # first, and then in the trust log itself. Not when a directory was named
+    # with -p, which asks for that directory and nothing else.
+    if not rows and not getattr(args, "path", None):
+        sources = sorted(_archive_dir().glob("boot-trust.*.log")) if _archive_dir().is_dir() else []
+        main_log = resolve_default("trust_log", None)
+        if main_log is not None and main_log.exists():
+            sources.append(main_log)
+        for src in sources:
+            try:
+                whole = tl.parse(src)
+            except (OSError, ValueError):
+                continue
+            for n, events in enumerate(whole.boots(), start=1):
+                one = tl.ParseResult(events=events, parse_errors=[], schema_violations=[],
+                                     source_path=src)
+                start = events[0].note if events[0].event == tl.Event.BOOT_START.value else ""
+                attempt = one.boot_attempt()
+                rows.append({
+                    "log": f"{src.name} boot {n}",
+                    "events": len(events),
+                    "verdict": _verdict(one),
+                    "start": start,
+                    "entry": (attempt.path or attempt.note) if attempt else "",
+                })
+        if getattr(args, "limit", None):
+            rows = rows[-args.limit:]
+
     if args.json:
         return emit(args, EXIT_OK, [], {"boots": rows, "count": len(rows)})
 
     if not rows:
-        sys.stdout.write("No retained boot history found "
-                         "(rotation writes /loader/lamboot/history/boot-trust.*.log).\n")
+        sys.stdout.write("No retained boot history found.\n")
         return EXIT_OK
     for row in rows:
-        sys.stdout.write(f"  {row['verdict']:9} {row['log']}  ({row['events']} events)\n")
+        if "entry" in row:
+            sys.stdout.write(f"  {row['verdict']:9} {row['log']}  ({row['events']} events)  "
+                             f"{row['entry']}  {row['start']}\n")
+        else:
+            sys.stdout.write(f"  {row['verdict']:9} {row['log']}  ({row['events']} events)\n")
     return EXIT_OK
 
 
@@ -222,7 +262,7 @@ for _sc in (
               "--limit N:Show at most N past boots"),
         examples=("lamboot-inspect history", "lamboot-inspect history --limit 5 --json"),
         notes="Read-only. Each retained boot gets a clean/warnings/problems verdict via the diagnose rules.",
-        see_also=("diff", "diagnose"), doc_url="https://lamboot.dev/tools/inspect/history",
+        see_also=("diff", "diagnose"), doc_url="https://github.com/lamco-admin/lamboot-tools",
         maturity="draft"),
     registry_mod.Subcommand(
         name="diff", category="Diagnostics",
@@ -232,7 +272,7 @@ for _sc in (
               "--to BOOT:Comparison boot log (default: current boot-trust.log)"),
         examples=("lamboot-inspect diff", "lamboot-inspect diff --json"),
         notes="Flags: verified_via downgrade (e.g. shim_mok -> degraded_trust_sb_off), changed kernel sha256, new preflight issues. Read-only.",
-        see_also=("history", "diagnose"), doc_url="https://lamboot.dev/tools/inspect/diff",
+        see_also=("history", "diagnose"), doc_url="https://github.com/lamco-admin/lamboot-tools",
         maturity="draft"),
     registry_mod.Subcommand(
         name="attest", category="Diagnostics",
@@ -241,7 +281,7 @@ for _sc in (
         args=("--out FILE:Write the attestation document (boot identity + sha + PCRs) to FILE",),
         examples=("lamboot-inspect attest", "lamboot-inspect attest --out /tmp/boot.attest.json"),
         notes="Reads kernel_measured/cmdline_measured PCR events; reports measured boot unavailable on TPM-less systems. Read-only.",
-        see_also=("diagnose", "verify"), doc_url="https://lamboot.dev/tools/inspect/attest",
+        see_also=("diagnose", "verify"), doc_url="https://github.com/lamco-admin/lamboot-tools",
         maturity="draft"),
 ):
     registry_mod.register(_sc)

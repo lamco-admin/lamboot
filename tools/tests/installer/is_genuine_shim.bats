@@ -204,3 +204,18 @@ mock_file_reports() { export MOCK_FILE="$1"; mock_stdout_var file MOCK_FILE; }
     lb is_genuine_shim "$BATS_TEST_TMPDIR/trunc.efi"
     [ "$status" -eq 1 ]
 }
+
+@test "flex: marker 2 holds under the installer's pipefail on a full-size shim" {
+    # A real shim is about 1 MB. Piped into grep -q under pipefail, tr was
+    # killed by SIGPIPE once grep matched early, and the pipeline failed even
+    # though grep matched, so a pre-SBAT shim was refused.
+    mock_file_reports 'PE32+ executable'
+    load_installer
+    build_pe "$BATS_TEST_TMPDIR/shim.efi"
+    append_utf16le "$BATS_TEST_TMPDIR/shim.efi" 'MokManager'
+    head -c 2000000 /dev/urandom | tr -d '\0' >> "$BATS_TEST_TMPDIR/shim.efi"
+    set -o pipefail
+    lb is_genuine_shim "$BATS_TEST_TMPDIR/shim.efi"
+    set +o pipefail
+    [ "$status" -eq 0 ]
+}

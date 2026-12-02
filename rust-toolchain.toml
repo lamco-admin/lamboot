@@ -3,5 +3,11 @@
 # rustc (zero nightly feature gates). The nightly pin was unnecessary baggage,
 # and stable-buildability is a prerequisite for any from-source Debian build
 # (Debian's archive rustc is stable). Verified 2026-06-04 on rustc 1.96.0.
+#
+# Pinned to 1.98.1 from 2026-10-15 while Rust 1.99.0 couldn't link any UEFI
+# binary (LLVM 23 turned uefi's CStr16::from_ptr length loop into a wcslen
+# call, rust-lang/rust#160827). Back on stable the same day: 1.99.1 carries
+# the compiler-builtins fix (rust-lang/rust#162816) and links both UEFI
+# targets.
 channel = "stable"
 targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi"]

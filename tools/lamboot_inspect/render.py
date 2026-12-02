@@ -344,8 +344,9 @@ def render_summary_text(
             stream.write(f"Fleet:       {report.fleet_id}\n")
         if report.iommu_present:
             stream.write(f"IOMMU:       {report.iommu} ({report.iommu_units} units)\n")
-        if report.boot_timing_ms:
-            stream.write(f"Timing:      {report.boot_timing_ms}\n")
+        if report.boot_timing:
+            phases = ", ".join(f"{k} {v} ms" for k, v in report.boot_timing.items())
+            stream.write(f"Timing:      {phases}\n")
     else:
         stream.write(styler.wrap("(no boot.json report available)\n", Color.DIM))
 

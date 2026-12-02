@@ -1,8 +1,8 @@
 # LamBoot Security Model
 
 **Audience:** system administrators, security engineers, auditors evaluating LamBoot's threat model.
-**Version:** 0.16.5 (native FS readers shipped in v0.16.0)
-**Last updated:** 2026-06-06
+**Version:** 0.17.0 (native FS readers shipped in v0.16.0)
+**Last updated:** 2026-10-19
 
 > **Authoritative reference:** The formal trust-chain spec is
 > [`docs/specs/SPEC-NATIVE-TRUST-CHAIN.md`](specs/SPEC-NATIVE-TRUST-CHAIN.md)
@@ -32,8 +32,9 @@ ext4 and ext2 `/boot` under Secure Boot with shim+MOK.
 
 Under the default policy on Fedora ext4 `/boot` with shim in the
 chain, the `image_verified` + `image_loaded_native` event pair carries
-the same SHA-256 (SDS-4 §6.4 invariant, enforced via `assert_eq!` at
-load time). An auditor reading the trust log can confirm the kernel
+the same SHA-256 (SDS-4 §6.4 invariant, checked at load time: On a
+mismatch LamBoot records `image_load_failed` and returns to the menu
+without running the image). An auditor reading the trust log can confirm the kernel
 byte stream that was verified is the byte stream that ran.
 
 The §3 honest-gaps below are ecosystem limitations that still apply —
@@ -59,11 +60,11 @@ The security payoff is that a default install now loads **zero** GPLv3 EfiFs
 mode (`[drivers].legacy_uefi_drivers = "auto"`), a legacy driver whose
 filesystem is natively covered is skipped, recorded as a
 `native_backend_preferred` / `legacy_driver_skipped_covered` event in the trust
-log. The bundled `xfs_x64.efi` / `zfs_x64.efi` drivers still ship as inert
-fallback but are no longer attached at boot — the native readers mount those
-filesystems. This removes those binaries (which cannot be Microsoft-signed and
-trip shim 15.8's `ShimLock` uninstall) from the live trust chain and replaces
-them with auditable Rust we ship and control.
+log. From 0.17.0 LamBoot ships no third-party drivers at all, so a driver
+loads only if the operator put it in `\EFI\LamBoot\drivers\` for a
+filesystem the native readers don't cover. This removes those binaries (which
+cannot be Microsoft-signed and trip shim 15.8's `ShimLock` uninstall) from the
+default trust chain and replaces them with auditable Rust we ship and control.
 
 Two honest qualifiers belong here. First, the **media mounts are read-only but
 currently unverified** — the media stack mounts EROFS/ISO 9660/SquashFS/cramfs/
@@ -93,7 +94,7 @@ LamBoot inherits this ecosystem. What follows is what we do differently, what we
 | Tampered LamBoot binary on ESP | Detected at next boot via signature check |
 | Offline swap of ESP files | ESP sits inside the Secure Boot chain — unsigned replacements rejected |
 | Rollback to vulnerable bootloader version | SBAT generation checks (shim enforces this on LamBoot) |
-| Unauthorized driver load under Secure Boot | Native in-binary readers (ext4/ext2/ext3, btrfs, FAT, XFS, exFAT, ZFS) cover the common `/boot` and root filesystems, so in the default Auto driver mode their GPLv3 EfiFs `.efi` drivers are skipped and never loaded. For any residual filesystem that still needs a firmware driver, Path F (SecurityArchProtocol override) routes that driver's LoadImage through ShimLock::Verify — matches systemd-boot precedent |
+| Unauthorized driver load under Secure Boot | Native in-binary readers (ext4/ext2/ext3, btrfs, FAT, XFS, exFAT, ZFS) cover the common `/boot` and root filesystems, so in the default Auto driver mode a driver for one of them is skipped and never loaded, and no third-party driver ships with LamBoot from 0.17.0 on. For a residual filesystem where the operator supplies a firmware driver, Path F (SecurityArchProtocol override) routes that driver's LoadImage through ShimLock::Verify — matches systemd-boot precedent |
 | Stale BLS entries referencing purged kernels | Install-script lifecycle fix: `--update` regenerates our manifest-tracked entries when their kernels disappear |
 | Opaque boot decisions | **Trust-evidence log** at `\loader\boot-trust.log` records every trust decision (LamBoot-unique in this class) |
 | TPM PCR manipulation via variant GRUB paths | UKIs have deterministic PCR values (LamBoot first-class supports UKIs) |
@@ -177,8 +178,10 @@ LamBoot writes `\loader\boot-trust.log` on the ESP recording every trust decisio
 ```json
 {"seq":0,"event":"boot_start","note":"version=0.16.5 arch=x86_64 sb=ActiveWithShim crash_counter=0"}
 {"seq":1,"event":"image_verified","path":"\\vmlinuz-6.12.90","sha256":"5af22ccd…","verified_via":"shim_mok","status":"SUCCESS"}
-{"seq":2,"event":"image_loaded_native","path":"\\vmlinuz-6.12.90","sha256":"5af22ccd…","verified_via":"shim_mok","status":"SUCCESS","note":"backend=ext4-view loader=native_pe_loader"}
+{"seq":2,"event":"image_loaded_native","path":"\\vmlinuz-6.12.90","sha256":"5af22ccd…","verified_via":"shim_mok","status":"SUCCESS","note":"backend=ext4-view loader=native_pe_loader wx=applied"}
 ```
+
+The log is appended to and holds every boot, each beginning with a `boot_start` event whose `seq` is zero. The bootloader never rewrites it. In the booted system, `lamboot-trust-rotate` (run by `lamboot-mark-success.service`) moves the boots before the last 20 to `/var/log/lamboot/boot-trust.<time>.log` once the log passes 64 boots or 512 KB, and keeps the 12 newest archives. A boot's record is on the ESP from the moment it's written until at least 20 newer boots exist; after that it's in the archive, which is an ordinary root-owned file with no tamper evidence of its own. `lamboot-inspect history` reads both.
 
 **Integration guidance for host-side tooling:**
 - Read this file on successful boot-up. A host-side agent can tail and ship to SIEM.
@@ -211,7 +214,7 @@ LamBoot writes `\loader\boot-trust.log` on the ESP recording every trust decisio
 | `verified_via` | `shim_mok` / `degraded_trust_sb_direct` / `degraded_trust_sb_off` / `shim_rejected` / `native_pe_loader` / `firmware_loadimage` (the stable SDS-4 vocabulary) |
 | `status` | On `image_verified`: `SUCCESS` **only** when a signature was actually validated (shim+MOK accepted); `SKIPPED` when Secure Boot is off (nothing to verify); `DEFERRED` when SB is on without shim and the firmware `db` check runs later on the firmware LoadImage path; `REJECTED` when ShimLock refused. Elsewhere: the EFI_STATUS name. A consumer keying on `status=SUCCESS` therefore sees only genuinely-verified loads, not degraded ones. |
 | `note` | Free-form context |
-| `kernel_measured` / `cmdline_measured` | Emitted only when the TPM PCR was actually extended. If no TPM is present (or a TCG2 call fails) a `kernel_measurement_skipped` / `cmdline_measurement_skipped` event is recorded instead, so the log never implies a measurement that did not happen. |
+| `kernel_measured` / `cmdline_measured` | Emitted only when the TPM PCR was actually extended. If no TPM is present (or a TCG2 call fails) a `kernel_measurement_skipped` / `cmdline_measurement_skipped` event is recorded instead, so the log never implies a measurement that did not happen. A UKI's command line is never measured by LamBoot (`reason=uki_stub_measures_its_cmdline`): Its stub measures it. |
 
 ---
 

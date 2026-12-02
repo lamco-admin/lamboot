@@ -29,6 +29,7 @@ const STATE_VAR: &CStr16 = cstr16!("LamBootState");
 const CRASH_COUNTER_VAR: &CStr16 = cstr16!("LamBootCrashCount");
 const LAST_ENTRY_VAR: &CStr16 = cstr16!("LamBootLastEntry");
 const TIMESTAMP_VAR: &CStr16 = cstr16!("LamBootTimestamp");
+const SUCCESS_SEEN_VAR: &CStr16 = cstr16!("LamBootSuccessSeen");
 const VERSION_VAR: &CStr16 = cstr16!("LamBootVersion");
 
 // Boot Loader Interface variables (systemd-boot compatible)
@@ -87,6 +88,15 @@ pub(crate) fn get_crash_counter() -> u8 {
     match runtime::get_variable(CRASH_COUNTER_VAR, LAMBOOT_VENDOR, &mut buf) {
         Ok((data, _)) if !data.is_empty() => data[0],
         _ => 0,
+    }
+}
+
+/// The entry the previous boot started, as `record_boot_entry` left it.
+pub(crate) fn last_boot_entry() -> Option<alloc::string::String> {
+    let mut buf = [0u8; 128];
+    match runtime::get_variable(LAST_ENTRY_VAR, LAMBOOT_VENDOR, &mut buf) {
+        Ok((data, _)) if !data.is_empty() => core::str::from_utf8(data).ok().map(Into::into),
+        _ => None,
     }
 }
 
@@ -171,7 +181,15 @@ pub(crate) fn assess_boot_health() -> u8 {
             counter = counter.saturating_add(1);
             log::warn!("Previous boot did not complete. Crash counter: {counter}");
         }
-        BootState::BootedOK | BootState::Fresh => {
+        BootState::BootedOK => {
+            counter = 0;
+            // Only the running system writes BootedOK, so seeing it proves
+            // this machine reports its good boots. See `success_reporting_seen`.
+            if !success_reporting_seen() {
+                let _ = runtime::set_variable(SUCCESS_SEEN_VAR, LAMBOOT_VENDOR, ATTRS, &[1]);
+            }
+        }
+        BootState::Fresh => {
             counter = 0;
         }
         BootState::CrashLoop => {
@@ -196,26 +214,42 @@ pub(crate) fn assess_boot_health() -> u8 {
     counter
 }
 
+/// Whether this machine has ever reported a good boot back to LamBoot.
+///
+/// The crash counter counts boots that weren't marked good, and only
+/// `lamboot-mark-success.service` marks them. On a system without that
+/// service (an install from before it existed, an OS it doesn't run on) the
+/// counter climbs on every boot and means nothing. A decision that takes an
+/// entry away from the operator's default must not rest on it there: VM 133
+/// arrived at its first 0.17.0 boot with a counter of 15 from such an
+/// install, and had its newest kernel set aside for the one before.
+pub(crate) fn success_reporting_seen() -> bool {
+    let mut buf = [0u8; 1];
+    matches!(
+        runtime::get_variable(SUCCESS_SEEN_VAR, LAMBOOT_VENDOR, &mut buf),
+        Ok((data, _)) if data.first() == Some(&1)
+    )
+}
+
 /// Check if we're in a crash loop based on the threshold
 pub(crate) fn is_crash_loop(threshold: u8) -> bool {
     get_crash_counter() >= threshold
 }
 
-/// Record which entry we're about to boot
-pub(crate) fn record_boot_entry(entry_id: &str) -> Result {
+/// Record which entry we're about to boot: LamBoot's own id in
+/// `LamBootLastEntry`, and the Boot Loader Interface identifier (`bli_id`, the
+/// one `LoaderEntries` lists and `bootctl` shows) in `LoaderEntrySelected`.
+pub(crate) fn record_boot_entry(entry_id: &str, bli_id: &str) -> Result {
     let bytes = entry_id.as_bytes();
     let len = bytes.len().min(128);
     runtime::set_variable(LAST_ENTRY_VAR, LAMBOOT_VENDOR, ATTRS, &bytes[..len])?;
 
-    // Also set systemd-boot compatible LoaderEntrySelected (UTF-16)
-    let mut utf16_buf = alloc::vec::Vec::with_capacity((len + 1) * 2);
-    for &b in &bytes[..len] {
-        utf16_buf.push(b);
-        utf16_buf.push(0);
-    }
-    utf16_buf.push(0); // null terminator
-    utf16_buf.push(0);
-    let _ = runtime::set_variable(LOADER_ENTRY_SELECTED_VAR, LOADER_VENDOR, ATTRS, &utf16_buf);
+    let _ = runtime::set_variable(
+        LOADER_ENTRY_SELECTED_VAR,
+        LOADER_VENDOR,
+        ATTRS,
+        &crate::bli_pure::utf16_nul(bli_id),
+    );
 
     Ok(())
 }
@@ -241,6 +275,19 @@ pub(crate) fn mark_boot_success() -> Result {
     runtime::set_variable(CRASH_COUNTER_VAR, LAMBOOT_VENDOR, ATTRS, &[0])?;
     let _ = write_timestamp();
     log::info!("Boot marked successful, counter cleared");
+    Ok(())
+}
+
+/// Clear the crash counter after a *deterministic* boot failure — one that
+/// retrying can never fix (e.g. a Secure Boot `db` reject of an unauthenticated
+/// kernel under ActiveDirect). Such a failure must not accumulate toward
+/// crash-loop recovery: recovery would churn NVRAM and re-select the same
+/// unbootable entry to no avail. Unlike [`mark_boot_success`], this leaves
+/// `BootState` untouched — the boot did NOT succeed; it failed in a way the
+/// operator must resolve out-of-band, so it simply must not count as a crash.
+pub(crate) fn clear_crash_counter_deterministic() -> Result {
+    runtime::set_variable(CRASH_COUNTER_VAR, LAMBOOT_VENDOR, ATTRS, &[0])?;
+    log::info!("Deterministic boot failure — crash counter cleared (not a crash)");
     Ok(())
 }
 

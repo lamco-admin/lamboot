@@ -36,9 +36,8 @@
 #   modules/<name>.efi          (unsigned canonical)
 #   modules/<name>-signed.efi   (signed variant)
 #   modules/manifest.toml       (module metadata)
-#   drivers/<name>.efi          (unsigned canonical)
-#   drivers/<name>-signed.efi   (signed variant)
-#   drivers/LICENSE-GPL-2.0.txt (must ship alongside ext{2,3,4} drivers)
+#   drivers/<name>.efi          (unsigned canonical; release packages
+#   drivers/<name>-signed.efi    ship none since 0.17.0)
 #   policy.toml                 (config defaults)
 #
 # Destination layout (ESP under /EFI/LamBoot/):
@@ -265,7 +264,8 @@ esp_deploy_modules() {
 # esp_deploy_drivers ESP SRC_DIR ARCH IS_SIGNED FS_LIST
 # FS_LIST: newline-separated driver basenames (e.g. "ext4_x64.efi\nntfs_x64.efi").
 # Caller decides which drivers to deploy (NEED_FS_DRIVER analysis lives
-# in install-tool, not here). Also installs LICENSE-GPL-2.0.txt when present.
+# in install-tool, not here). Release packages ship no drivers since 0.17.0,
+# so SRC_DIR only has one someone put there.
 esp_deploy_drivers() {
     local esp="$1" src_dir="$2" arch="$3" is_signed="$4"
     shift 4
@@ -277,8 +277,8 @@ esp_deploy_drivers() {
     while IFS= read -r drv; do
         [[ -n "$drv" ]] || continue
         local src
-        if ! src=$(esp_driver_source_for "$src_dir" "$drv" "$is_signed"); then
-            _esp_warn "driver source not found: ${drv}"
+        if ! src=$(esp_driver_source_for "$src_dir" "$drv" "$is_signed" 2>/dev/null); then
+            _esp_warn "no ${drv} in ${src_dir} (LamBoot packages ship no filesystem drivers)"
             errs=$((errs + 1))
             continue
         fi
@@ -293,15 +293,6 @@ esp_deploy_drivers() {
         fi
         echo "$rel"
     done <<< "$fs_list"
-
-    # GPL license file ships alongside drivers; manifest-track it so
-    # --remove cleans up (without this, rmdir on drivers/ silently fails).
-    local lic_src="${src_dir}/EFI/LamBoot/drivers/LICENSE-GPL-2.0.txt"
-    if [[ -f "$lic_src" ]]; then
-        local lic_rel="${LAMBOOT_ESP_LIB_DIR}/drivers/LICENSE-GPL-2.0.txt"
-        local lic_dst="${esp}/${lic_rel}"
-        esp_atomic_copy "$lic_src" "$lic_dst" 2>/dev/null && echo "$lic_rel"
-    fi
 
     [[ $errs -eq 0 ]]
 }

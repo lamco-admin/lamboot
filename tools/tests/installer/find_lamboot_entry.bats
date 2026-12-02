@@ -84,3 +84,17 @@ setup() {
     lb find_lamboot_entry
     [ -z "$output" ]
 }
+
+@test "sec: an active LamBoot entry wins over an inactive duplicate listed first" {
+    # A stale disabled duplicate must not be the entry --update keeps or the
+    # BootOrder guard promotes while the real one stays behind GRUB.
+    export MOCK_EBM=$'Boot0001  LamBoot\tHD(9)/File(\\EFI\\LamBoot\\old.efi)\nBoot0004* LamBoot\tHD(1)/File(\\EFI\\LamBoot\\shimx64.efi)'
+    lb find_lamboot_entry
+    [ "$output" = "0004" ]
+}
+
+@test "flex: an inactive entry is still found when it's the only one" {
+    export MOCK_EBM=$'Boot0001* ubuntu\nBoot0003  LamBoot\tHD(1)/File(\\EFI\\LamBoot\\shimx64.efi)'
+    lb find_lamboot_entry
+    [ "$output" = "0003" ]
+}

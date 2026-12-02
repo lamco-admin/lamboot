@@ -7,14 +7,22 @@
 //!   - PCR 5: Boot loader configuration (policy, BLS entries)
 //!   - PCR 12: Kernel command line
 //!
+//! Image measurements in PCR 4 carry a `UEFI_IMAGE_LOAD_EVENT`, as firmware
+//! `LoadImage` writes them, so event-log tools (systemd-pcrlock, tpm2_eventlog)
+//! parse them as image loads. The event data is only the log's description of
+//! a measurement; the extended digest is the image's PE/COFF hash either way.
+//!
 //! Gracefully degrades when TPM is not present — never blocks boot.
 
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use uefi::proto::tcg::{
     v2::{HashLogExtendEventFlags, Tcg},
     EventType, PcrIndex,
 };
+
+use crate::tpm_pure::image_load_event;
 
 /// PCR indices following the Linux TPM PCR Registry (UAPI Group)
 const PCR_BOOT_CODE: PcrIndex = PcrIndex(4);
@@ -24,6 +32,10 @@ const PCR_KERNEL_CMDLINE: PcrIndex = PcrIndex(12);
 /// TPM measurement context. Holds a reference to the TCG2 protocol.
 pub(crate) struct TpmContext {
     _available: bool,
+    /// The command line (as measured, UTF-16LE) already extended into PCR 12
+    /// this boot. The selection block and the boot path both measure it;
+    /// the second call must not extend the same string again.
+    cmdline_measured: RefCell<Option<Vec<u8>>>,
 }
 
 impl TpmContext {
@@ -37,6 +49,27 @@ impl TpmContext {
         }
         Self {
             _available: available,
+            cmdline_measured: RefCell::new(None),
+        }
+    }
+
+    /// The TCG2 active PCR bank bitmap (`EFI_TCG2_BOOT_HASH_ALG_*`), or 0 when
+    /// there's no TPM, for the Boot Loader Interface's
+    /// `LoaderTpm2ActivePcrBanks`.
+    #[expect(
+        clippy::unused_self,
+        reason = "TpmContext methods keep &self for API consistency, like measure()"
+    )]
+    pub(crate) fn active_pcr_banks(&self) -> u32 {
+        let Ok(handle) = uefi::boot::get_handle_for_protocol::<Tcg>() else {
+            return 0;
+        };
+        let Ok(mut tcg) = uefi::boot::open_protocol_exclusive::<Tcg>(handle) else {
+            return 0;
+        };
+        match tcg.get_capability() {
+            Ok(cap) if cap.tpm_present() => cap.active_pcr_banks.bits(),
+            _ => 0,
         }
     }
 
@@ -60,13 +93,13 @@ impl TpmContext {
     /// actually extended (so the caller can record an honest trust event
     /// rather than claiming a measurement that did not happen).
     #[must_use]
-    pub(crate) fn measure_kernel(&self, kernel_data: &[u8]) -> bool {
+    pub(crate) fn measure_kernel(&self, kernel_data: &[u8], path: &str) -> bool {
         self.measure(
             PCR_BOOT_CODE,
             EventType::EFI_BOOT_SERVICES_APPLICATION,
             HashLogExtendEventFlags::PE_COFF_IMAGE,
             kernel_data,
-            b"LamBoot: Kernel Image",
+            &image_load_event(kernel_data, path),
         )
     }
 
@@ -84,29 +117,40 @@ impl TpmContext {
 
     /// Measure kernel command line into PCR 12 (UTF-16, no trailing NUL).
     #[must_use]
+    ///
+    /// Returns `true` when this string is in PCR 12 for this boot, including
+    /// when an earlier call already extended it (which then doesn't extend
+    /// again): measuring the same command line twice would leave PCR 12 at a
+    /// value nothing can predict.
     pub(crate) fn measure_cmdline(&self, cmdline: &str) -> bool {
         // Convert to UTF-16 without trailing NUL (per systemd convention)
         let utf16: Vec<u16> = cmdline.encode_utf16().collect();
         let bytes: Vec<u8> = utf16.iter().flat_map(|c| c.to_le_bytes()).collect();
 
-        self.measure(
+        if self.cmdline_measured.borrow().as_deref() == Some(bytes.as_slice()) {
+            return true;
+        }
+        let extended = self.measure(
             PCR_KERNEL_CMDLINE,
             EventType::IPL,
             HashLogExtendEventFlags::empty(),
             &bytes,
             b"LamBoot: Kernel Command Line",
-        )
+        );
+        if extended {
+            *self.cmdline_measured.borrow_mut() = Some(bytes);
+        }
+        extended
     }
 
     /// Measure a loaded driver/module binary into PCR 4.
     pub(crate) fn measure_driver(&self, data: &[u8], path: &str) -> bool {
-        let desc = alloc::format!("LamBoot: Driver {path}");
         self.measure(
             PCR_BOOT_CODE,
             EventType::EFI_BOOT_SERVICES_APPLICATION,
             HashLogExtendEventFlags::PE_COFF_IMAGE,
             data,
-            desc.as_bytes(),
+            &image_load_event(data, path),
         )
     }
 

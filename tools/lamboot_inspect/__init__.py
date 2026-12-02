@@ -31,12 +31,10 @@ packages are required — stdlib only. That keeps ``lamboot-inspect`` usable
 in minimal rescue environments where ``pip install`` is not available.
 """
 
-from importlib import metadata
-
 __all__ = ["__version__"]
 
-try:
-    __version__ = metadata.version("lamboot-inspect")
-except metadata.PackageNotFoundError:
-    # Running from a source checkout that hasn't been pip-installed.
-    __version__ = "0.9.0"
+# lamboot-inspect has no version of its own: it carries LamBoot's, stamped
+# here by tools/sync-versions.sh. Two packages ship this tool (LamBoot's and
+# lamboot-tools, which mirrors it), so the version is also how the entry
+# script tells which installed copy is the newer one.
+__version__ = "0.17.0"

@@ -398,7 +398,7 @@ When set (to any value), disables ANSI color (freedesktop convention).
 .BR lamboot-signing-keys (1)
 .PP
 Full documentation at
-.UR https://lamboot.dev/tools/
+.UR https://github.com/lamco-admin/lamboot
 .UE
 .SH AUTHORS
 The lamboot-tools suite is developed by

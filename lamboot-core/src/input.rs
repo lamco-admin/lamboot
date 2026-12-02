@@ -3,82 +3,10 @@
 use core::time::Duration;
 
 use uefi::{
-    boot,
-    proto::{unsafe_protocol, usb::io::UsbIo},
-    system, Handle, Status,
+    boot::{self, EventType, TimerTrigger, Tpl},
+    proto::{console::pointer::AbsolutePointer, usb::io::UsbIo},
+    system, Event, Handle,
 };
-
-// ---------------------------------------------------------------------------
-// Absolute Pointer Protocol (UEFI 2.4+ §11.6) — FFI binding.
-//
-// uefi-rs 0.37 doesn't ship this protocol. Many USB HID drivers expose
-// mice via AbsolutePointer (touchscreen-style absolute coordinates)
-// instead of SimplePointer (relative). We need both.
-//
-// GUID: 8D59D32B-C655-4AE9-9B15-F25904992A43
-// ---------------------------------------------------------------------------
-
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-struct AbsolutePointerState {
-    current_x: u64,
-    current_y: u64,
-    current_z: u64,
-    active_buttons: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-struct AbsolutePointerMode {
-    absolute_min_x: u64,
-    absolute_min_y: u64,
-    absolute_min_z: u64,
-    absolute_max_x: u64,
-    absolute_max_y: u64,
-    absolute_max_z: u64,
-    attributes: u32,
-}
-
-#[repr(C)]
-struct AbsolutePointerProtocolRaw {
-    reset: unsafe extern "efiapi" fn(this: *mut AbsolutePointerProtocolRaw, ext: u8) -> Status,
-    get_state: unsafe extern "efiapi" fn(
-        this: *mut AbsolutePointerProtocolRaw,
-        state: *mut AbsolutePointerState,
-    ) -> Status,
-    wait_for_input: *mut core::ffi::c_void,
-    mode: *const AbsolutePointerMode,
-}
-
-#[repr(transparent)]
-#[unsafe_protocol("8d59d32b-c655-4ae9-9b15-f25904992a43")]
-struct AbsolutePointer(AbsolutePointerProtocolRaw);
-
-impl AbsolutePointer {
-    fn reset(&mut self, extended: bool) -> Result<(), Status> {
-        let this: *mut AbsolutePointerProtocolRaw = &raw mut self.0;
-        let s = unsafe { (self.0.reset)(this, u8::from(extended)) };
-        if s == Status::SUCCESS {
-            Ok(())
-        } else {
-            Err(s)
-        }
-    }
-    fn read_state(&mut self) -> Result<Option<AbsolutePointerState>, Status> {
-        let mut st = AbsolutePointerState::default();
-        let this: *mut AbsolutePointerProtocolRaw = &raw mut self.0;
-        let st_ptr: *mut AbsolutePointerState = &raw mut st;
-        let s = unsafe { (self.0.get_state)(this, st_ptr) };
-        match s {
-            Status::SUCCESS => Ok(Some(st)),
-            Status::NOT_READY => Ok(None),
-            other => Err(other),
-        }
-    }
-    fn mode(&self) -> &AbsolutePointerMode {
-        unsafe { &*self.0.mode }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputEvent {
@@ -103,6 +31,11 @@ pub(crate) enum Key {
     F1,
     F2,
     F12,
+    /// A special key the menus give no meaning to (End, Home, Page Up, the
+    /// other function keys). It is still a key press: the menu says any key
+    /// stops the countdown, and these used to be dropped before a menu saw
+    /// them.
+    Other,
     Char(char),
     #[expect(dead_code, reason = "reserved for future editor/shell input")]
     Backspace,
@@ -127,9 +60,15 @@ pub(crate) enum MouseButton {
 const TABLET_REPORT_SIZE: usize = 6;
 const TABLET_MAX_COORD: i32 = 0x7FFF;
 
-/// USB HID class constants
+/// QEMU gives all its USB HID devices this vendor and product; the tablet is
+/// the one whose interface isn't a boot keyboard or mouse.
+const QEMU_USB_VENDOR: u16 = 0x0627;
+const QEMU_USB_PRODUCT: u16 = 0x0001;
 const USB_CLASS_HID: u8 = 0x03;
-const USB_SUBCLASS_BOOT: u8 = 0x01;
+const USB_SUBCLASS_NONE: u8 = 0x00;
+const USB_PROTOCOL_NONE: u8 = 0x00;
+/// `EFI_OPEN_PROTOCOL_BY_DRIVER`: A driver manages the device.
+const OPEN_BY_DRIVER: u32 = 0x10;
 
 pub(crate) struct InputManager {
     mouse_x: i32,
@@ -156,18 +95,12 @@ pub(crate) struct InputManager {
     /// expose mice/touchscreens here instead of SimplePointer.
     /// Coordinates are absolute (mapped to screen on poll).
     absolute_pointer_handles: alloc::vec::Vec<Handle>,
+    /// The timer `idle` sleeps on; `None` when the firmware wouldn't make one.
+    idle_timer: Option<Event>,
 }
 
 impl InputManager {
     pub(crate) fn new(screen_width: usize, screen_height: usize) -> Self {
-        let (tablet_handle, tablet_endpoint) = find_usb_tablet();
-
-        if tablet_handle.is_some() {
-            log::info!("Input: USB HID tablet found (endpoint 0x{tablet_endpoint:02x})");
-        } else {
-            log::info!("Input: no USB tablet found, keyboard only");
-        }
-
         use uefi::proto::console::{pointer::Pointer, text::Input};
 
         // ConnectController on every USB IO handle FIRST. UEFI defers
@@ -178,7 +111,7 @@ impl InputManager {
         // handles allows the HID driver to install those protocols.
         if let Ok(usb_handles) = boot::find_handles::<UsbIo>() {
             for handle in usb_handles {
-                let _ = uefi::boot::connect_controller(handle, None, None, true);
+                let _ = uefi::boot::connect_controller(handle, &[], None, true);
             }
         }
 
@@ -194,7 +127,7 @@ impl InputManager {
             .chain(pointer_handles.iter())
             .chain(absolute_pointer_handles.iter())
         {
-            let _ = uefi::boot::connect_controller(handle, None, None, true);
+            let _ = uefi::boot::connect_controller(handle, &[], None, true);
         }
 
         // Reset each pointer device — many UEFI HID drivers refuse to
@@ -229,6 +162,13 @@ impl InputManager {
             }
         }
 
+        // After the connect pass, so a firmware driver that handles the tablet
+        // has bound to it and the tablet is left to that driver.
+        let (tablet_handle, tablet_endpoint) = find_usb_tablet();
+        if tablet_handle.is_some() {
+            log::info!("Input: QEMU USB tablet found (endpoint 0x{tablet_endpoint:02x})");
+        }
+
         log::info!(
             "Input: {} SimpleTextInput, {} SimplePointer, {} AbsolutePointer handle(s) (post-connect, reset)",
             keyboard_handles.len(),
@@ -247,6 +187,37 @@ impl InputManager {
             keyboard_handles,
             pointer_handles,
             absolute_pointer_handles,
+            idle_timer: create_timer(),
+        }
+    }
+
+    /// Sleep until a key arrives or `limit` passes.
+    ///
+    /// `boot::stall` busy-waits (OVMF spins reading the ACPI PM timer), so a
+    /// menu that polled with it kept a CPU core at 100% for as long as it was
+    /// up, and a held menu can be up for days. `wait_for_event` lets the
+    /// firmware halt the CPU until its next timer tick. Only ConIn's key event
+    /// is waited on: it belongs to the console splitter, which lasts as long as
+    /// boot services do, while a USB device's own events close when it's
+    /// unplugged. Pointers and the other keyboards are read by `poll` after
+    /// every wake, as before.
+    pub(crate) fn idle(&self, limit: Duration) {
+        let Some(timer) = &self.idle_timer else {
+            boot::stall(limit);
+            return;
+        };
+        let key = system::with_stdin(|stdin| stdin.wait_for_key_event().ok());
+        let slept = boot::set_timer(timer, TimerTrigger::Relative(limit)).is_ok() && {
+            // SAFETY: The copy is used only for this wait; `timer` stays open
+            // until Drop.
+            let timer = unsafe { timer.unsafe_clone() };
+            match key {
+                Some(key) => boot::wait_for_event(&[timer, key]).is_ok(),
+                None => boot::wait_for_event(&[timer]).is_ok(),
+            }
+        };
+        if !slept {
+            boot::stall(limit);
         }
     }
 
@@ -366,9 +337,19 @@ impl InputManager {
     /// Poll the USB HID tablet for position and button state.
     /// Uses synchronous interrupt transfer with a 1ms timeout (non-blocking).
     fn poll_usb_tablet(&mut self) -> Option<InputEvent> {
+        use uefi::boot::{OpenProtocolAttributes, OpenProtocolParams};
         let handle = self.tablet_handle?;
-
-        let mut usb_io = boot::open_protocol_exclusive::<UsbIo>(handle).ok()?;
+        let params = OpenProtocolParams {
+            handle,
+            agent: boot::image_handle(),
+            controller: None,
+        };
+        // SAFETY: No driver had the tablet when it was found, so no one else
+        // transfers on its endpoint, and the open closes before this returns.
+        // An exclusive open would stop any driver that has bound since.
+        let mut usb_io =
+            unsafe { boot::open_protocol::<UsbIo>(params, OpenProtocolAttributes::GetProtocol) }
+                .ok()?;
 
         let mut report = [0u8; TABLET_REPORT_SIZE];
         let result = usb_io.sync_interrupt_receive(self.tablet_endpoint, &mut report, 1);
@@ -446,21 +427,24 @@ impl InputManager {
         &mut self,
         state: &uefi::proto::console::pointer::PointerState,
     ) -> Option<InputEvent> {
-        let dx = state.relative_movement[0];
-        let dy = state.relative_movement[1];
+        let dx = state.relative_movement_x;
+        let dy = state.relative_movement_y;
         self.mouse_x += dx;
         self.mouse_y += dy;
         self.mouse_x = self.mouse_x.max(0).min(self.screen_width - 1);
         self.mouse_y = self.mouse_y.max(0).min(self.screen_height - 1);
 
-        if state.button[0] && !self.mouse_button_down {
+        // uefi 0.41 exposes the firmware's BOOLEAN as-is: any value but 0 or 1
+        // was undefined behaviour as a Rust bool.
+        let left = bool::from(state.left_button);
+        if left && !self.mouse_button_down {
             self.mouse_button_down = true;
             return Some(InputEvent::MouseClick {
                 x: self.mouse_x,
                 y: self.mouse_y,
                 button: MouseButton::Left,
             });
-        } else if !state.button[0] && self.mouse_button_down {
+        } else if !left && self.mouse_button_down {
             self.mouse_button_down = false;
         }
 
@@ -484,37 +468,170 @@ impl InputManager {
             if let InputEvent::KeyPress(key) = self.poll() {
                 return key;
             }
-            uefi::boot::stall(Duration::from_millis(10));
+            self.idle(Duration::from_millis(10));
         }
     }
 }
 
-/// Find a USB HID tablet device by scanning all UsbIo handles.
+impl Drop for InputManager {
+    fn drop(&mut self) {
+        if let Some(timer) = self.idle_timer.take() {
+            let _ = boot::close_event(timer);
+        }
+    }
+}
+
+/// A menu's auto-boot countdown, kept by firmware timers.
+///
+/// The menus used to count loop passes as 16 or 100 ms each, which ran the
+/// countdown slow by however long polling and redraws took, and stopped it
+/// while the mouse moved. Without firmware timers it counts the waits the menu
+/// reports, as before.
+pub(crate) struct Countdown {
+    timeout_ms: u32,
+    /// One-shot timer at the timeout.
+    deadline: Option<Event>,
+    /// Fires every second, for the seconds shown.
+    second: Option<Event>,
+    seconds_elapsed: u32,
+    expired: bool,
+    idled_ms: u32,
+}
+
+impl Countdown {
+    /// A countdown of `timeout_ms`; 0 never expires.
+    pub(crate) fn start(timeout_ms: u32) -> Self {
+        let mut countdown = Self {
+            timeout_ms,
+            deadline: None,
+            second: None,
+            seconds_elapsed: 0,
+            expired: false,
+            idled_ms: 0,
+        };
+        if timeout_ms == 0 {
+            return countdown;
+        }
+        let deadline = armed_timer(TimerTrigger::Relative(Duration::from_millis(
+            timeout_ms.into(),
+        )));
+        let second = armed_timer(TimerTrigger::Periodic(Duration::from_secs(1)));
+        // Both or neither: a deadline with no ticks would show the full timeout
+        // until it boots.
+        match (deadline, second) {
+            (Some(deadline), Some(second)) => {
+                countdown.deadline = Some(deadline);
+                countdown.second = Some(second);
+            }
+            (deadline, second) => {
+                for timer in deadline.into_iter().chain(second) {
+                    let _ = boot::close_event(timer);
+                }
+            }
+        }
+        countdown
+    }
+
+    pub(crate) fn expired(&mut self) -> bool {
+        if self.timeout_ms == 0 || self.expired {
+            return self.expired;
+        }
+        // check_event resets the event it reports, so the answer is kept.
+        self.expired = match &self.deadline {
+            Some(deadline) => boot::check_event(deadline).unwrap_or(false),
+            None => self.idled_ms >= self.timeout_ms,
+        };
+        self.expired
+    }
+
+    /// Whole seconds left, as the menus show them.
+    pub(crate) fn remaining_secs(&mut self) -> u32 {
+        let elapsed_ms = match &self.second {
+            Some(second) => {
+                if boot::check_event(second).unwrap_or(false) {
+                    self.seconds_elapsed += 1;
+                }
+                self.seconds_elapsed.saturating_mul(1000)
+            }
+            None => self.idled_ms,
+        };
+        self.timeout_ms.saturating_sub(elapsed_ms) / 1000
+    }
+
+    /// Count a wait the menu made, which is the clock when there are no timers.
+    pub(crate) fn note_idle(&mut self, waited: Duration) {
+        if self.deadline.is_none() {
+            let ms = u32::try_from(waited.as_millis()).unwrap_or(u32::MAX);
+            self.idled_ms = self.idled_ms.saturating_add(ms);
+        }
+    }
+}
+
+impl Drop for Countdown {
+    fn drop(&mut self) {
+        for timer in self.deadline.take().into_iter().chain(self.second.take()) {
+            let _ = boot::close_event(timer);
+        }
+    }
+}
+
+/// A timer event to wait on, or `None` when the firmware won't create one.
+fn create_timer() -> Option<Event> {
+    // SAFETY: No notify function, so nothing runs at the notify TPL and there's
+    // no context pointer to keep alive.
+    unsafe { boot::create_event(EventType::TIMER, Tpl::APPLICATION, None, None) }.ok()
+}
+
+/// A timer event already set to `trigger`, closed again if setting it fails.
+fn armed_timer(trigger: TimerTrigger) -> Option<Event> {
+    let timer = create_timer()?;
+    if boot::set_timer(&timer, trigger).is_ok() {
+        Some(timer)
+    } else {
+        let _ = boot::close_event(timer);
+        None
+    }
+}
+
+/// Find QEMU's USB tablet among the UsbIo handles.
 /// Returns (handle, interrupt_endpoint) or (None, 0) if not found.
 ///
-/// Matches any HID device that is NOT a boot-protocol mouse/keyboard
-/// (QEMU tablet uses InterfaceSubClass=0, InterfaceProtocol=0).
+/// OVMF has no driver for it, so its pointer protocols never report, and
+/// LamBoot reads its reports itself. They're parsed in QEMU's own format, so
+/// only QEMU's tablet is taken, and only while no firmware driver has it. Any
+/// other HID device is left to the firmware, whose pointer protocols LamBoot
+/// polls.
 fn find_usb_tablet() -> (Option<Handle>, u8) {
+    use uefi::boot::{OpenProtocolAttributes, OpenProtocolParams};
     let Ok(handles) = boot::find_handles::<UsbIo>() else {
         return (None, 0);
     };
 
     for handle in handles {
-        let Ok(mut usb_io) = boot::open_protocol_exclusive::<UsbIo>(handle) else {
+        let params = OpenProtocolParams {
+            handle,
+            agent: boot::image_handle(),
+            controller: None,
+        };
+        // SAFETY: Only the descriptors UsbIo caches are read, and the open
+        // closes at the end of the iteration. An exclusive open here would
+        // stop the driver of every USB device it looked at.
+        let Ok(mut usb_io) =
+            (unsafe { boot::open_protocol::<UsbIo>(params, OpenProtocolAttributes::GetProtocol) })
+        else {
             continue;
         };
 
-        // Check interface descriptor for HID class
-        let Ok(iface) = usb_io.interface_descriptor() else {
+        let (Ok(device), Ok(iface)) = (usb_io.device_descriptor(), usb_io.interface_descriptor())
+        else {
             continue;
         };
-
-        if iface.interface_class != USB_CLASS_HID {
-            continue;
-        }
-
-        // Skip boot-protocol devices (keyboards=1, mice=2) — we want the tablet
-        if iface.interface_subclass == USB_SUBCLASS_BOOT {
+        let is_qemu_tablet = { device.id_vendor } == QEMU_USB_VENDOR
+            && { device.id_product } == QEMU_USB_PRODUCT
+            && iface.interface_class == USB_CLASS_HID
+            && iface.interface_subclass == USB_SUBCLASS_NONE
+            && iface.interface_protocol == USB_PROTOCOL_NONE;
+        if !is_qemu_tablet || usb_driver_bound(handle) {
             continue;
         }
 
@@ -531,12 +648,11 @@ fn find_usb_tablet() -> (Option<Handle>, u8) {
             if is_interrupt && is_in {
                 let endpoint = ep.endpoint_address & 0x0F; // strip direction bit
                 log::info!(
-                    "USB tablet: class={:02x} sub={:02x} proto={:02x} ep=0x{:02x} maxpkt={}",
-                    iface.interface_class,
-                    iface.interface_subclass,
-                    iface.interface_protocol,
+                    "USB tablet: {:04x}:{:04x} ep=0x{:02x} maxpkt={}",
+                    { device.id_vendor },
+                    { device.id_product },
                     ep.endpoint_address,
-                    ep.max_packet_size,
+                    { ep.max_packet_size },
                 );
                 return (Some(handle), endpoint);
             }
@@ -546,8 +662,49 @@ fn find_usb_tablet() -> (Option<Handle>, u8) {
     (None, 0)
 }
 
+/// Whether a driver has `handle`'s UsbIo open, as a firmware HID driver would.
+/// `true` when the firmware can't say, so the device is left alone.
+fn usb_driver_bound(handle: Handle) -> bool {
+    use uefi::Identify;
+    use uefi_raw::table::boot::OpenProtocolInformationEntry;
+
+    let Some(systab) = uefi::table::system_table_raw() else {
+        return true;
+    };
+    // SAFETY: The system table is valid while boot services run.
+    let bs = unsafe { (*systab.as_ptr()).boot_services };
+    if bs.is_null() {
+        return true;
+    }
+    let mut entries: *mut OpenProtocolInformationEntry = core::ptr::null_mut();
+    let mut count = 0usize;
+    // SAFETY: OpenProtocolInformation as the spec defines it: the firmware
+    // fills `entries` with a pool buffer of `count` entries.
+    let status = unsafe {
+        ((*bs).open_protocol_information)(
+            handle.as_ptr().cast(),
+            &UsbIo::GUID,
+            &raw mut entries,
+            &raw mut count,
+        )
+    };
+    if !status.is_success() {
+        return true;
+    }
+    let Some(buffer) = core::ptr::NonNull::new(entries) else {
+        return count != 0;
+    };
+    // SAFETY: On success the firmware wrote `count` entries at `entries`.
+    let bound = unsafe { core::slice::from_raw_parts(entries, count) }
+        .iter()
+        .any(|entry| entry.attributes & OPEN_BY_DRIVER != 0);
+    // SAFETY: The firmware allocated the buffer from pool for this call.
+    let _ = unsafe { boot::free_pool(buffer.cast()) };
+    bound
+}
+
 /// Translate a UEFI SimpleTextInput key into our InputEvent. Returns
-/// `None` for keys we don't map.
+/// `None` only for the null scan code, which is no key at all.
 fn uefi_key_to_event(key: uefi::proto::console::text::Key) -> Option<InputEvent> {
     use uefi::proto::console::text::{Key as UefiKey, ScanCode};
     match key {
@@ -564,7 +721,8 @@ fn uefi_key_to_event(key: uefi::proto::console::text::Key) -> Option<InputEvent>
             ScanCode::FUNCTION_1 => Some(InputEvent::KeyPress(Key::F1)),
             ScanCode::FUNCTION_2 => Some(InputEvent::KeyPress(Key::F2)),
             ScanCode::FUNCTION_12 => Some(InputEvent::KeyPress(Key::F12)),
-            _ => None,
+            ScanCode::NULL => None,
+            _ => Some(InputEvent::KeyPress(Key::Other)),
         },
     }
 }

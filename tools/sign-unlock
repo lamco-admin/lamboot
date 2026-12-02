@@ -15,7 +15,9 @@
 # The tmpfs mount at /run/user/$UID is backed by RAM and is cleared
 # on logout, so the unlocked key does not persist across reboots.
 
-set -e
+# No `set -e` here: this file is sourced, so it would switch errexit on in the
+# caller's interactive shell, and the next command there to fail would close
+# the terminal. Each step below checks its own result.
 
 if [ -z "$BASH_SOURCE" ]; then
     echo "ERROR: run with 'source tools/sign-unlock', not './tools/sign-unlock'"
@@ -36,8 +38,10 @@ fi
 UNLOCK_DIR="/run/user/${UID}/lamboot-signing"
 UNLOCK_KEY="${UNLOCK_DIR}/db.key"
 
-mkdir -p "$UNLOCK_DIR"
-chmod 0700 "$UNLOCK_DIR"
+mkdir -p "$UNLOCK_DIR" && chmod 0700 "$UNLOCK_DIR" || {
+    echo "ERROR: cannot create $UNLOCK_DIR" >&2
+    return 1
+}
 
 # Only re-unlock if the cached copy is missing or stale
 if [ -f "$UNLOCK_KEY" ]; then

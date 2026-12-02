@@ -70,7 +70,8 @@ const MAX_SYMLINK_DEPTH: u8 = 40;
 
 /// Backend tag surfaced via `FsBackend::tag()`. Update lockstep with the
 /// Cargo dep version per the same discipline as `EXT4_BACKEND_TAG`.
-pub(crate) const BTRFS_BACKEND_TAG: BackendTag = "lambutter@0.3.0-path";
+pub(crate) const BTRFS_BACKEND_TAG: BackendTag =
+    concat!("lambutter@", env!("LAMBOOT_DEP_LAMBUTTER"));
 
 /// A mounted btrfs volume. Owns the lambutter reader plus probe-time
 /// identification metadata.
@@ -246,8 +247,9 @@ impl<S: BlockSource + 'static> FsBackend for BtrfsBackend<S> {
                 continue;
             }
             // Per-entry metadata to fill DirEntry.size + canonical kind. The
-            // objectid comes from the directory entry itself, so this metadata
-            // is ADVISORY — it reflects the name→inode binding the directory
+            // inode comes from the directory entry itself (lambutter crosses
+            // into a subvolume the entry names), so this metadata is
+            // ADVISORY — it reflects the name→inode binding the directory
             // claims, not one re-resolved by name. Callers must re-resolve via
             // read()/metadata() before any security decision; DirEntry.size is
             // a display/hint value only.
@@ -256,10 +258,7 @@ impl<S: BlockSource + 'static> FsBackend for BtrfsBackend<S> {
             // (an attacker could otherwise craft one bad entry to hide its
             // siblings). On error, surface the entry with unknown size/kind
             // rather than dropping the listing.
-            let inode = lambutter::Inode {
-                objectid: entry.inode_number,
-            };
-            let (kind, size) = match self.fs.metadata(&inode) {
+            let (kind, size) = match self.fs.metadata(&entry.inode) {
                 Ok(md) => (translate_metadata(&md).kind, md.size),
                 Err(_) => (FileKind::Other, 0),
             };
@@ -301,6 +300,7 @@ pub(crate) fn translate_lb_error(err: LbErr) -> FsError {
         LbErr::NotFound => FsError::NotFound,
         LbErr::NotARegularFile => FsError::IsDirectory,
         LbErr::NotASymlink => FsError::Unsupported("not_a_symlink"),
+        LbErr::NotASubvolume => FsError::Unsupported("not_a_subvolume"),
         LbErr::BadSuperblock(reason) => match reason {
             SuperblockReason::BadMagic => FsError::Corrupt("btrfs bad superblock magic"),
             SuperblockReason::BadCsum => FsError::Corrupt("btrfs superblock csum mismatch"),

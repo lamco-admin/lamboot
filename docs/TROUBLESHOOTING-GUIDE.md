@@ -59,7 +59,7 @@ sudo lamboot-diagnose
    ```
    Fix: Run `lamboot-install` to generate BLS entries, or ensure your distro writes them to the ESP.
 
-2. **`/boot` on an unreadable filesystem**: As of v0.16.0 LamBoot reads ext4, btrfs, XFS, exFAT, ZFS (single-disk/mirror/RAIDZ1 boot pools), and FAT natively in-binary, read-only — no firmware driver required — so a separate ext4/btrfs/xfs `/boot` is mounted directly. The bundled EfiFs `*.efi` drivers ship only as an inert fallback (the xfs/zfs ones are skipped at boot because the native readers cover those filesystems). If `/boot` is on an unsupported layout (e.g. an encrypted ZFS pool, RAIDZ2/3, or a multi-vdev pool), LamBoot rejects it cleanly rather than guessing.
+2. **`/boot` on an unreadable filesystem**: As of v0.16.0 LamBoot reads ext4, btrfs, XFS, exFAT, ZFS (single-disk/mirror/RAIDZ1 boot pools), and FAT natively in-binary, read-only — no firmware driver required — so a separate ext4/btrfs/xfs `/boot` is mounted directly. LamBoot ships no filesystem drivers from 0.17.0 on; for f2fs, NTFS or a standalone ISO 9660 `/boot`, put a UEFI driver in `EFI/LamBoot/drivers/` on the ESP (signed by a key your firmware or shim trusts, under Secure Boot), or move `/boot` to ext4. If `/boot` is on an unsupported layout (e.g. an encrypted ZFS pool, RAIDZ2/3, or a multi-vdev pool), LamBoot rejects it cleanly rather than guessing.
    ```bash
    ls /boot/efi/EFI/LamBoot/drivers/
    ```
@@ -103,6 +103,33 @@ Fix: Check that the kernel and initrd paths in the BLS entry point to files that
    ```
 4. **After VM snapshot restore**: The crash counter should auto-reset via vmgenid detection. If it doesn't, the vmgenid device may not be configured on the VM.
 
+### The machine powers off at boot with "Something has gone seriously wrong"
+
+Shim prints `Failed to start MokManager: Not Found` and `Something has gone
+seriously wrong: import_mok_state() failed`, then switches the machine off.
+A MOK request is pending, and the shim LamBoot's entry starts has no
+MokManager beside it, which is the case on installs made before 0.17.0. Boot
+the distribution's own entry from the firmware boot menu, then copy
+MokManager into place (`sudo cp /boot/efi/EFI/<distro>/mmx64.efi
+/boot/efi/EFI/LamBoot/`) or run `lamboot-install --update` from 0.17.0 or
+later. The MOK enrollment guide has the details.
+
+### "Verification failed: (0x1A) Security Violation" in a blue box
+
+Shim refused LamBoot: its signing certificate is neither an enrolled MOK nor
+in firmware db. The box waits for a key. After that, firmware goes on to the
+next boot entry. Enroll the certificate (`sudo mokutil --import
+/boot/efi/EFI/LamBoot/db.der`, reboot, confirm at MokManager). From 0.17.0 an
+unattended install or update no longer leaves a machine in this state: see
+"Unattended runs under Secure Boot" in the install reference.
+
+### "'Entry' failed to start" on the menu
+
+**Symptoms**: The menu comes back with a line such as `'Debian 6.12' failed to start (INVALID_PARAMETER).` and counts down to another entry, or waits without a countdown.
+
+**What happened**: The kernel or UKI didn't boot. It failed to load, or its EFI stub gave up and came back, for example because an initrd it names isn't there. LamBoot skips that entry for the rest of the boot and goes on to `fallback_order`, or to the first bootable entry that passed preflight. When every bootable entry has failed, the menu waits for you. The trust log has a `kernel_load_failed` event with the same status, and the console log shows the kernel's own messages just before it.
+
+**Fixes**: Check the entry's `linux`, `initrd` and `options` lines against the files on the boot volume, then boot the entry again from the menu.
 ### Black screen after selecting an entry
 
 **Symptoms**: Screen goes black after choosing a boot entry. System may or may not be booting.
@@ -264,7 +291,7 @@ If LamBoot is first in the boot order and you need to skip it:
 | `hypervisor` | Detected hypervisor (KVM, Hyper-V, etc.) |
 | `iommu` | IOMMU type (Intel VT-d or AMD-Vi) |
 | `iommu_units` | Number of IOMMU hardware units |
-| `boot_timing_ms` | Per-phase timing: health, drivers, discovery, total |
+| `boot_timing` | Per-phase timing in milliseconds: health, drivers, discovery, total (`boot_timing_ms` in 0.16.5 and earlier) |
 
 ### boot.log Phases
 
@@ -273,7 +300,7 @@ If LamBoot is first in the boot order and you need to skip it:
 | `Crash counter: N` | Health | Boot health assessment |
 | `System: ...` | SMBIOS | Hardware identification |
 | `Hypervisor: ...` | Detection | CPUID-based hypervisor detection |
-| `Loaded N filesystem driver(s)` | Drivers | Fallback EfiFs drivers; xfs/zfs skipped (native readers cover them) |
+| `Loaded N filesystem driver(s)` | Drivers | Drivers you added to `EFI/LamBoot/drivers/`; any for a filesystem LamBoot reads natively are skipped |
 | `Discovering boot entries...` | Discovery | BLS and ESP scanning |
 | `Found N boot entries` | Discovery | Entry count summary |
 | `Boot init: N ms` | Telemetry | Total init time |

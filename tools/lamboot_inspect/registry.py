@@ -79,7 +79,7 @@ REGISTRY: "list[Subcommand]" = [
         ),
         notes="Read-only. Parses /loader/boot-trust.log (SPEC-NATIVE-TRUST-CHAIN §6). --json emits the shared toolkit envelope; --format json emits the detailed event view.",
         see_also=("summary", "diagnose", "boot-log"),
-        doc_url="https://lamboot.dev/tools/inspect/trust-log",
+        doc_url="https://github.com/lamco-admin/lamboot-tools",
     ),
     Subcommand(
         name="boot-log",
@@ -98,7 +98,7 @@ REGISTRY: "list[Subcommand]" = [
         ),
         notes="Read-only. Parses /EFI/LamBoot/reports/boot.log with optional phase timing.",
         see_also=("trust-log", "summary"),
-        doc_url="https://lamboot.dev/tools/inspect/boot-log",
+        doc_url="https://github.com/lamco-admin/lamboot-tools",
     ),
     Subcommand(
         name="summary",
@@ -117,7 +117,7 @@ REGISTRY: "list[Subcommand]" = [
         ),
         notes="Read-only. Reads the trust log, boot log, boot.json, and audit.log when present.",
         see_also=("diagnose", "trust-log"),
-        doc_url="https://lamboot.dev/tools/inspect/summary",
+        doc_url="https://github.com/lamco-admin/lamboot-tools",
     ),
     Subcommand(
         name="verify",
@@ -135,7 +135,7 @@ REGISTRY: "list[Subcommand]" = [
         notes="Read-only. Checks each website claim against the code path that substantiates it (SDS-4 §8.1).",
         requires_root=False,
         see_also=("summary",),
-        doc_url="https://lamboot.dev/tools/inspect/verify",
+        doc_url="https://github.com/lamco-admin/lamboot-tools",
     ),
     Subcommand(
         name="dump",
@@ -153,7 +153,7 @@ REGISTRY: "list[Subcommand]" = [
         ),
         notes="Read-only with respect to system state. Collects the ESP diagnostic artefacts into one archive.",
         see_also=("summary",),
-        doc_url="https://lamboot.dev/tools/inspect/dump",
+        doc_url="https://github.com/lamco-admin/lamboot-tools",
     ),
     Subcommand(
         name="show",
@@ -170,7 +170,7 @@ REGISTRY: "list[Subcommand]" = [
         ),
         notes="Read-only. Prints every field of the matching event.",
         see_also=("trust-log",),
-        doc_url="https://lamboot.dev/tools/inspect/show",
+        doc_url="https://github.com/lamco-admin/lamboot-tools",
     ),
 ]
 

@@ -3,7 +3,7 @@
 //! `LamfoldBackend` — the one generic adapter from a lamfold `FoldFrontend`
 //! (node-addressed, over a `BlockSource`) to lamboot-core's path-based
 //! [`FsBackend`]. One adapter serves every Family-A frontend (iso / udf /
-//! squashfs / erofs / cramfs / romfs / cpio); each dispatch arm boxes a concrete
+//! squashfs / erofs / cramfs / romfs); each dispatch arm boxes a concrete
 //! `LamfoldBackend<SourceReader<…>, Erofs<…>>` etc., so the generic never leaks
 //! into `dyn FsBackend`. Read-only by construction — `read_only` is always
 //! `true` and `EspWriter` rejects every lamfold tag. `SPEC-LAMFOLD-INTEGRATION`

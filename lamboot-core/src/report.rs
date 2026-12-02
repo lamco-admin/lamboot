@@ -35,9 +35,13 @@ pub(crate) struct BootContext {
     pub telemetry_json: String,
     /// Secure Boot posture, for the boot.json `verified_via` field (#5).
     pub report_sb: crate::trust_log_pure::ReportSbState,
-    /// Whether `[loader].native_pe = "never"` is in effect, for the
-    /// boot.json `loader` field (#5).
-    pub native_pe_never: bool,
+    /// Whether a kernel boot would route through firmware `BS->LoadImage`,
+    /// computed from `boot::predicted_route_is_firmware` (the same
+    /// `choose_load_path` decision the real boot uses), for the boot.json
+    /// `loader` field (#5). Predicting from the route — not from
+    /// `native_pe = "never"` alone — keeps `Auto` + `ActiveDirect` (routed to
+    /// firmware for the `db` check) from being mislabeled as the native loader.
+    pub route_is_firmware: bool,
 }
 
 /// Get current timestamp as ISO 8601 string from UEFI RTC
@@ -144,10 +148,11 @@ pub(crate) fn write_boot_report(esp: &mut Volume, entry: &BootEntry, ctx: &BootC
     } else {
         crate::trust_log_pure::report_verified_via(ctx.report_sb)
     };
-    let loader = crate::trust_log_pure::report_loader(ctx.native_pe_never, is_chainload);
+    let loader = crate::trust_log_pure::report_loader(ctx.route_is_firmware, is_chainload);
 
     let json = format!(
         r#"{{
+  "schema_version": {},
   "lamboot_version": "{}",
   "lamboot_arch": "{}",
   "timestamp": "{}",
@@ -167,9 +172,10 @@ pub(crate) fn write_boot_report(esp: &mut Volume, entry: &BootEntry, ctx: &BootC
   "hypervisor": "{}",
   "iommu": "{}",
   "iommu_units": {},
-  "boot_timing_ms": {}
+  "boot_timing": {}
 }}
 "#,
+        crate::trust_log_pure::BOOT_REPORT_SCHEMA_VERSION,
         json_escape(crate::VERSION),
         json_escape(crate::BUILD_TARGET),
         json_escape(&get_timestamp()),

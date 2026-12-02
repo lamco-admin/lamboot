@@ -46,7 +46,7 @@ fi
 
 # --- Constants ---
 
-readonly LAMBOOT_VERSION="0.16.5"
+readonly LAMBOOT_VERSION="0.17.0"
 readonly LAMBOOT_LABEL="LamBoot"
 
 readonly EFI_DIR="EFI/LamBoot"
@@ -123,6 +123,10 @@ readonly KERNEL_INSTALL_DIR_BASE="/usr/lib/kernel/install.d"
 SYSTEMD_UNIT_DIR="$SYSTEMD_UNIT_DIR_BASE"
 KERNEL_INSTALL_DIR="$KERNEL_INSTALL_DIR_BASE"
 KERNEL_CMDLINE_PATH="/etc/kernel/cmdline"
+# Paths inside the target system; code prefixes them with ${OPT_ROOT}.
+readonly KERNEL_HOOK_TOOL="/usr/local/bin/lamboot-kernel-hook"
+readonly DEBIAN_POSTINST_HOOK="/etc/kernel/postinst.d/zz-lamboot"
+readonly DEBIAN_POSTRM_HOOK="/etc/kernel/postrm.d/zz-lamboot"
 
 readonly BLS_DIR="loader/entries"
 
@@ -177,6 +181,34 @@ emit_event() {
     fi
 }
 
+# JSON array of the native FS tokens the paired binary supports, filtered from
+# the full protocol set (fat/ext2/ext3/ext4/btrfs/xfs/exfat/zfs) by the binary's
+# compiled LAMBOOT_NATIVE_FS marker. Full set when the marker is absent.
+native_fs_json() {
+    local full='fat ext2 ext3 ext4 btrfs xfs exfat zfs' out='' tok
+    for tok in $full; do
+        if [ -z "$LAMBOOT_NATIVE_FS_COMPILED" ] || _fs_in_compiled_set "$tok"; then
+            out="${out:+$out,}\"$tok\""
+        fi
+    done
+    printf '[%s]' "$out"
+}
+
+# JSON array of the filesystems LamBoot reads only through a driver shipped in
+# the dist tree. Release packages carry no drivers since 0.17.0, so this is
+# empty unless someone has added one to the tree.
+via_driver_fs_json() {
+    local out='' fs
+    for fs in xfs zfs f2fs ntfs iso9660; do
+        is_filesystem_natively_covered "$fs" && continue
+        find_dist_file "EFI/LamBoot/drivers/${fs}_x64.efi" >/dev/null 2>&1 \
+            || find_dist_file "EFI/LamBoot/drivers/aarch64/${fs}_aa64.efi" >/dev/null 2>&1 \
+            || continue
+        out="${out:+$out,}\"$fs\""
+    done
+    printf '[%s]' "$out"
+}
+
 emit_capabilities() {
     # Read lamboot bootloader version from packaged metadata if available;
     # otherwise fall back to "unknown" so consumers can tell the difference.
@@ -186,8 +218,21 @@ emit_capabilities() {
     elif [[ -f "/usr/share/lamboot/EFI/LamBoot/.version" ]]; then
         lamboot_version=$(< /usr/share/lamboot/EFI/LamBoot/.version)
     fi
+    # native[] must reflect the PAIRED binary's compiled backends (the reduced
+    # Debian build drops xfs/exfat/zfs). Best-effort locate the binary and read
+    # its LAMBOOT_NATIVE_FS marker; report the full set if it can't be found.
+    # --capabilities runs from the early argument scan, before detect_arch, and
+    # the binary's name depends on the architecture.
+    [ -n "$ARCH" ] || detect_arch
+    if [ -z "$SRC_DIR" ]; then
+        SRC_DIR=$(find_source_dir 2>/dev/null) || SRC_DIR=""
+    fi
+    load_native_fs_compiled
+    local native_json via_driver_json
+    native_json=$(native_fs_json)
+    via_driver_json=$(via_driver_fs_json)
     cat <<EOF
-{"protocol_version":${LAMBOOT_INSTALLER_PROTOCOL_VERSION},"tool":"lamboot-install","tool_version":"${LAMBOOT_VERSION}","lamboot_version":"${lamboot_version}","filesystems":{"native":["fat","ext2","ext3","ext4","btrfs","xfs","exfat","zfs"],"via_driver":["f2fs","ntfs","iso9660"]},"signing_modes":{"signed_release":true,"signed_mok":true,"signed_db":true,"unsigned":true},"secure_boot":{"shim_chain_supported":true,"shim_search_paths":["/EFI/ubuntu/shimx64.efi","/EFI/debian/shimx64.efi","/EFI/fedora/shimx64.efi","/EFI/centos/shimx64.efi","/EFI/rhel/shimx64.efi","/EFI/rocky/shimx64.efi","/EFI/almalinux/shimx64.efi","/EFI/opensuse/shimx64.efi","/EFI/proxmox/shimx64.efi","/EFI/systemd/shim.efi","/EFI/BOOT/BOOTX64.EFI"],"detect_default_loader":true},"trust_log_tokens":["shim_mok","degraded_trust_sb_direct","degraded_trust_sb_off","firmware_loadimage"],"commands":["install","update","remove"],"flags":["--esp","--signed","--no-shim","--no-mok","--with-drivers","--with-drivers-legacy","--with-modules","--update","--remove","--dry-run","--force","--force-foreign-esp","--quiet","--verbose","--fallback","--no-fallback","--replace-fallback","--replace","--no-bls","--keep-entries","--keep-logs","--install-toolkit","--no-install-toolkit","--kernel-firmware-db-signed","--set-default","--no-make-default","--no-efi-entry","--protocol-version","--capabilities","--json","--no-prompt","--root","--proxmox-host","--replace-grub","--refresh","--repair-bls","--capcheck-json"],"exit_codes":{"ok":0,"error":1,"partial":2,"noop":3,"unsafe":4,"abort":5,"not_applicable":6,"prerequisite_missing":7}}
+{"protocol_version":${LAMBOOT_INSTALLER_PROTOCOL_VERSION},"tool":"lamboot-install","tool_version":"${LAMBOOT_VERSION}","lamboot_version":"${lamboot_version}","filesystems":{"native":${native_json},"via_driver":${via_driver_json}},"signing_modes":{"signed_release":true,"signed_mok":true,"signed_db":true,"unsigned":true},"secure_boot":{"shim_chain_supported":true,"shim_search_paths":["/EFI/ubuntu/shimx64.efi","/EFI/debian/shimx64.efi","/EFI/fedora/shimx64.efi","/EFI/centos/shimx64.efi","/EFI/rhel/shimx64.efi","/EFI/rocky/shimx64.efi","/EFI/almalinux/shimx64.efi","/EFI/opensuse/shimx64.efi","/EFI/proxmox/shimx64.efi","/EFI/systemd/shim.efi","/EFI/BOOT/BOOTX64.EFI"],"detect_default_loader":true},"trust_log_tokens":["shim_mok","degraded_trust_sb_direct","degraded_trust_sb_off","firmware_loadimage"],"commands":["install","update","remove"],"flags":["--esp","--signed","--no-shim","--no-mok","--with-drivers","--with-drivers-legacy","--with-modules","--update","--remove","--dry-run","--force","--force-foreign-esp","--quiet","--verbose","--fallback","--no-fallback","--replace-fallback","--replace","--no-bls","--keep-entries","--keep-logs","--install-toolkit","--no-install-toolkit","--kernel-firmware-db-signed","--set-default","--no-make-default","--no-efi-entry","--protocol-version","--capabilities","--json","--no-prompt","--root","--proxmox-host","--replace-grub","--refresh","--refresh-shim","--repair-bls","--capcheck-json"],"exit_codes":{"ok":0,"error":1,"partial":2,"noop":3,"unsafe":4,"abort":5,"not_applicable":6,"prerequisite_missing":7}}
 EOF
 }
 
@@ -197,6 +242,10 @@ OPT_ESP=""
 OPT_NO_EFI_ENTRY=0
 OPT_NO_EFI_ENTRY_EXPLICIT=0   # v0.11.9: distinguish operator-set vs auto-set
 OPT_SET_DEFAULT=1   # Install makes LamBoot the default boot entry; override with --no-make-default
+OPT_SET_DEFAULT_EXPLICIT=0   # operator passed --set-default, --make-default, --no-make-default or --replace
+# An install with --no-make-default leaves this behind, so the updates the
+# pacman and kernel hooks run (plain --update) don't make LamBoot first anyway.
+readonly NO_DEFAULT_MARKER="/etc/lamboot/no-make-default"
 OPT_FALLBACK=0
 OPT_FALLBACK_EXPLICIT=0   # v0.11.9: operator passed --fallback or --no-fallback
 OPT_FALLBACK_AUTO=0       # v0.11.9: auto-enabled by --root rule (for warning emission)
@@ -260,6 +309,9 @@ OPT_INSTALL_TOOLKIT=-1
 OPT_PROXMOX_HOST=0
 OPT_PROXMOX_HOST_REPLACE_GRUB=0
 OPT_REFRESH=0
+# OPT_REFRESH_SHIM = 1 is what the shim refresh hooks run: do_refresh_shim and
+# nothing else.
+OPT_REFRESH_SHIM=0
 # OPT_REPAIR_BLS = 1 turns --refresh from additive (preserve existing entries)
 # into a force-rebuild: re-derive /etc/kernel/cmdline from GRUB, overwrite every
 # ESP BLS entry, and prune entries for removed kernels. The explicit "fix it"
@@ -486,6 +538,22 @@ manifest_add() {
     MANIFEST_ENTRIES+=("sha256:${hash}  ${rel}")
 }
 
+# manifest_rehash REL FILE — record FILE's hash now for REL in the manifest on
+# the ESP, replacing REL's row or adding one. For a run that changes a file
+# without the full install that writes the manifest whole: The BootOrder guard
+# leaves BootOrder alone when a loader doesn't match its row.
+manifest_rehash() {
+    local rel="$1" file="$2" manifest="${ESP}/${MANIFEST_PATH}" hash
+    local tmp="${manifest}.lamboot-tmp.$$"
+    [ -f "$manifest" ] || return 1
+    hash=$(file_sha256 "$file")
+    awk -v r="$rel" -v h="$hash" '
+        index($0, "  ") && substr($0, index($0, "  ") + 2) == r { print "sha256:" h "  " r; done = 1; next }
+        { print }
+        END { if (!done) print "sha256:" h "  " r }' "$manifest" > "$tmp" \
+        && mv -f "$tmp" "$manifest" || { rm -f "$tmp"; return 1; }
+}
+
 # Record a BLS entry in the manifest, location-aware. ESP-staged entries keep
 # the historical ESP-relative path (`loader/entries/X.conf`). Read-in-place
 # entries live on a different partition (/boot), so they get a `boot:`-prefixed
@@ -632,29 +700,37 @@ is_genuine_shim() {
     # NULs first — `tr -d '\0'` collapses UTF-16LE-of-ASCII back to ASCII — which
     # is strings-free (no binutils dependency) and ALSO matches any ASCII copy.
     # This is the safety net for a pre-SBAT shim (no `.sbat` section at all) or a
-    # downstream that reworded its SBAT vendor field.
-    if tr -d '\0' < "$path" 2>/dev/null \
-        | grep -qE 'mmx64\.efi|mmaa64\.efi|MokManager' 2>/dev/null; then
+    # downstream that reworded its SBAT vendor field. grep reads from a process
+    # substitution, not a pipe: Under the installer's pipefail, tr is killed by
+    # SIGPIPE once grep stops reading a ~1 MB shim, and the pipeline would fail
+    # although grep matched.
+    if grep -qE 'mmx64\.efi|mmaa64\.efi|MokManager' < <(tr -d '\0' < "$path" 2>/dev/null) 2>/dev/null; then
         return 0
     fi
     return 1
 }
 
+# The distributions' shims on the ESP, in the order find_distro_shim tries
+# them. Also the last of the candidates vet_shim_against_db falls back to.
+distro_shim_esp_paths() {
+    printf '%s\n' \
+        "${ESP}/EFI/ubuntu/shimx64.efi" \
+        "${ESP}/EFI/debian/shimx64.efi" \
+        "${ESP}/EFI/fedora/shimx64.efi" \
+        "${ESP}/EFI/centos/shimx64.efi" \
+        "${ESP}/EFI/rhel/shimx64.efi" \
+        "${ESP}/EFI/rocky/shimx64.efi" \
+        "${ESP}/EFI/almalinux/shimx64.efi" \
+        "${ESP}/EFI/opensuse/shimx64.efi" \
+        "${ESP}/EFI/proxmox/shimx64.efi" \
+        "${ESP}/EFI/systemd/shim.efi" \
+        "${ESP}/EFI/BOOT/BOOTX64.EFI"
+}
+
 # Find the distro's shim binary for Secure Boot chain loading
 find_distro_shim() {
-    local shim_paths=(
-        "${ESP}/EFI/ubuntu/shimx64.efi"
-        "${ESP}/EFI/debian/shimx64.efi"
-        "${ESP}/EFI/fedora/shimx64.efi"
-        "${ESP}/EFI/centos/shimx64.efi"
-        "${ESP}/EFI/rhel/shimx64.efi"
-        "${ESP}/EFI/rocky/shimx64.efi"
-        "${ESP}/EFI/almalinux/shimx64.efi"
-        "${ESP}/EFI/opensuse/shimx64.efi"
-        "${ESP}/EFI/proxmox/shimx64.efi"
-        "${ESP}/EFI/systemd/shim.efi"
-        "${ESP}/EFI/BOOT/BOOTX64.EFI"
-    )
+    local -a shim_paths
+    mapfile -t shim_paths < <(distro_shim_esp_paths)
 
     local path
     for path in "${shim_paths[@]}"; do
@@ -676,6 +752,309 @@ find_distro_shim() {
 }
 
 SHIM_SOURCE=""
+# The distribution's shim find_distro_shim found, before the db check may pick
+# another: What the shim refresh path unit watches.
+DISTRO_SHIM=""
+
+# --- Does firmware db trust the shim? ---
+#
+# Firmware loads a shim only if one of its Authenticode signatures chains to a
+# certificate in db. Microsoft's UEFI CA 2011 expired in June 2026, and since
+# 2026-06-27 Microsoft signs shims with "Microsoft UEFI CA 2023" alone. Some
+# distributions ship dual-signed shims (one signature per CA) and some ship
+# only one, while older machines often have only the 2011 CA in db and newer
+# ones may have only the 2023 CA. Copying a distribution's shim without asking
+# db can therefore replace a shim that boots with one the firmware refuses, and
+# LamBoot's entry stops booting. Microsoft asks installers to detect which CA
+# db holds. The check compares the CNs that name the CAs, which is what tells
+# the Microsoft CAs apart, and it needs openssl and mokutil; without either,
+# or when db can't be read, the installer does what it did before.
+
+# _pe_le FILE OFFSET COUNT — the COUNT-byte little-endian integer at OFFSET.
+# Built from single bytes, so od's host byte order doesn't matter. Fails if
+# the file ends first.
+_pe_le() {
+    local -a bytes
+    read -ra bytes < <(od -An -tu1 -j"$2" -N"$3" "$1" 2>/dev/null)
+    (( ${#bytes[@]} == $3 )) || return 1
+    local v=0 i
+    for (( i = $3 - 1; i >= 0; i-- )); do
+        v=$(( v * 256 + bytes[i] ))
+    done
+    printf '%s\n' "$v"
+}
+
+# _dn_cn DN — the CN in a distinguished name as openssl and mokutil print it
+# ("C=US, O=Microsoft Corporation, CN=Microsoft UEFI CA 2023", the same with
+# " = ", or "/C=US/.../CN=..."), without an attribute printed after it (the
+# "/emailAddress=..." OpenSSL appends in its compatibility format).
+_dn_cn() {
+    local cn="$1"
+    case "$cn" in
+        *"CN = "*) cn=${cn##*CN = } ;;
+        *"CN="*)   cn=${cn##*CN=} ;;
+        *)         return 1 ;;
+    esac
+    cn=${cn%%/[A-Za-z]*=*}
+    cn=${cn%%, [A-Za-z]*=*}
+    cn=${cn%$'\r'}
+    [ -n "$cn" ] || return 1
+    printf '%s\n' "$cn"
+}
+
+# _pkcs7_names FILE OFFSET LENGTH — for the DER PKCS#7 SignedData at OFFSET in
+# FILE, one tab-separated line: The CN of the CA that issued the signing
+# certificate (from the SignerInfo), then the CNs of every certificate the
+# signature carries and of each one's issuer. Firmware accepts a signature if
+# any certificate on its chain is in db, so callers match the whole line; the
+# first field is what messages name. openssl reads the bytes through a process
+# substitution, so a tail killed by SIGPIPE can't fail a pipeline under the
+# installer's pipefail.
+_pkcs7_names() {
+    local dump
+    dump=$(openssl pkcs7 -inform DER -print -noout \
+        < <(tail -c +$(( $2 + 1 )) "$1" 2>/dev/null | head -c "$3") 2>/dev/null) || return 1
+
+    local line section="" want_issuer=0 cn signer="" chain=""
+    while IFS= read -r line; do
+        if [[ $line =~ ^[[:space:]]*(cert|crl|signer_info):[[:space:]]*$ ]]; then
+            section=${BASH_REMATCH[1]}
+            continue
+        fi
+        case "$section" in
+            cert)
+                [[ $line =~ ^[[:space:]]*(issuer|subject):[[:space:]](.*)$ ]] || continue
+                cn=$(_dn_cn "${BASH_REMATCH[2]}") && chain+=$'\t'"$cn"
+                ;;
+            signer_info)
+                # Only the issuer inside issuer_and_serial names the signer's
+                # CA; the attributes printed after it are other structures.
+                if [[ $line =~ ^[[:space:]]*issuer_and_serial: ]]; then
+                    want_issuer=1
+                    continue
+                fi
+                (( want_issuer )) || continue
+                [[ $line =~ ^[[:space:]]*issuer:[[:space:]](.*)$ ]] || continue
+                want_issuer=0
+                cn=$(_dn_cn "${BASH_REMATCH[1]}") || continue
+                [ -n "$signer" ] || signer=$cn
+                chain+=$'\t'"$cn"
+                ;;
+        esac
+    done <<< "$dump"
+
+    [ -n "$signer" ] || return 1
+    printf '%s%s\n' "$signer" "$chain"
+}
+
+# pe_signers PE — one line per Authenticode signature on PE, as _pkcs7_names
+# prints it, so `cut -f1` lists who signed it. The signatures are the
+# WIN_CERTIFICATE entries (u32 dwLength, u16 wRevision, u16 wCertificateType,
+# then the PKCS#7 SignedData; each entry padded to 8 bytes) in the table that
+# the optional header's security directory (data directory 4) locates by file
+# offset. A dual-signed shim has two. Read with od, tail and head, as the rest
+# of this file reads binaries, so binutils isn't needed. An unsigned PE prints
+# nothing and returns 0. Returns 1 when openssl is missing, PE isn't a PE this
+# can read, or an entry can't be read, so a caller can tell "signed by nothing
+# db holds" from "couldn't tell"; what could be read is printed either way.
+pe_signers() {
+    local pe="$1"
+    command -v openssl >/dev/null 2>&1 || return 1
+
+    local size lfanew opt magic dirs count sec_off sec_len
+    size=$(stat -c %s "$pe" 2>/dev/null) || return 1
+    lfanew=$(_pe_le "$pe" 60 4) || return 1
+    [ "$(od -An -tx1 -j"$lfanew" -N4 "$pe" 2>/dev/null | tr -d ' \n')" = "50450000" ] || return 1
+    opt=$(( lfanew + 24 ))
+    magic=$(_pe_le "$pe" "$opt" 2) || return 1
+    case "$magic" in
+        267) dirs=$(( opt + 96 )) ;;     # 0x10b, PE32
+        523) dirs=$(( opt + 112 )) ;;    # 0x20b, PE32+
+        *)   return 1 ;;
+    esac
+    # NumberOfRvaAndSizes, the field just before the directories.
+    count=$(_pe_le "$pe" $(( dirs - 4 )) 4) || return 1
+    (( count > 4 )) || return 0
+    sec_off=$(_pe_le "$pe" $(( dirs + 32 )) 4) || return 1
+    sec_len=$(_pe_le "$pe" $(( dirs + 36 )) 4) || return 1
+    (( sec_len > 0 )) || return 0
+    (( sec_off > 0 && sec_off + sec_len <= size )) || return 1
+
+    local pos=$sec_off end=$(( sec_off + sec_len )) len type names rc=0
+    while (( pos + 8 <= end )); do
+        len=$(_pe_le "$pe" "$pos" 4) || return 1
+        type=$(_pe_le "$pe" $(( pos + 6 )) 2) || return 1
+        (( len > 8 && pos + len <= end )) || return 1
+        # 2 is WIN_CERT_TYPE_PKCS_SIGNED_DATA, what sbsign and pesign write.
+        # Another type is one this can't read, so the answer is "can't tell".
+        if (( type == 2 )) && names=$(_pkcs7_names "$pe" $(( pos + 8 )) $(( len - 8 ))); then
+            printf '%s\n' "$names"
+        else
+            rc=1
+        fi
+        pos=$(( pos + (len + 7) / 8 * 8 ))
+    done
+    return "$rc"
+}
+
+# firmware_db_cas — the CN of each certificate in firmware db, one per line,
+# from `mokutil --db`. Only the Subject lines name what db holds; the Issuer
+# lines in the same dump name who signed those certificates, which db needn't
+# hold. The list is read in full before it's parsed, for the reason
+# mokutil_lists_lamboot gives; a db dump runs to tens of KB.
+firmware_db_cas() {
+    command -v mokutil >/dev/null 2>&1 || return 1
+    local db subjects line cn
+    db=$(mokutil --db 2>/dev/null)
+    subjects=$(grep -E '^[[:space:]]*Subject:' <<< "$db")
+    while IFS= read -r line; do
+        [[ $line =~ ^[[:space:]]*Subject:[[:space:]]*(.*)$ ]] || continue
+        cn=$(_dn_cn "${BASH_REMATCH[1]}") && printf '%s\n' "$cn"
+    done <<< "$subjects"
+}
+
+# db is the same for every shim weighed in a run, so it's read once.
+FIRMWARE_DB_CAS=""
+_FIRMWARE_DB_READ=0
+SHIM_SIGNED_BY=""
+
+# shim_db_trust SHIM [WHAT] — 0 if firmware db holds a certificate on one of
+# SHIM's signature chains, 1 if SHIM's signatures were all read and none does
+# (or it has none), 2 if that can't be told here. Sets SHIM_SIGNED_BY to the
+# CAs that issued SHIM's signing certificates, ", "-joined, for the messages.
+# WHAT names the binary in them (Shim unless given); the same test tells
+# whether firmware will load LamBoot itself.
+shim_db_trust() {
+    local shim="$1" what="${2:-Shim}"
+    SHIM_SIGNED_BY=""
+    # The live machine's db is the wrong one to ask when the target may boot
+    # on other hardware.
+    if (( IS_CHROOT )) || [[ -n "$OPT_ROOT" && "$OPT_ROOT" != "/" ]]; then
+        detail "${what} not checked against firmware db: Under --root or in a chroot, this machine's db may not be the one the target boots with"
+        return 2
+    fi
+    if ! command -v openssl >/dev/null 2>&1; then
+        detail "${what} not checked against firmware db: openssl isn't installed"
+        return 2
+    fi
+    if ! command -v mokutil >/dev/null 2>&1; then
+        detail "${what} not checked against firmware db: mokutil isn't installed"
+        return 2
+    fi
+    if ! (( _FIRMWARE_DB_READ )); then
+        FIRMWARE_DB_CAS=$(firmware_db_cas)
+        _FIRMWARE_DB_READ=1
+    fi
+    if [ -z "$FIRMWARE_DB_CAS" ]; then
+        detail "${what} not checked against firmware db: mokutil --db listed no certificates"
+        return 2
+    fi
+
+    local sigs rc=0 line name trusted=0
+    local -a names
+    sigs=$(pe_signers "$shim") || rc=1
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        IFS=$'\t' read -ra names <<< "$line"
+        SHIM_SIGNED_BY+="${SHIM_SIGNED_BY:+, }${names[0]}"
+        for name in "${names[@]}"; do
+            grep -qxF -- "$name" <<< "$FIRMWARE_DB_CAS" && trusted=1
+        done
+    done <<< "$sigs"
+
+    (( trusted )) && return 0
+    if (( rc )); then
+        detail "${what} not checked against firmware db: Couldn't read every signature on ${shim}"
+        return 2
+    fi
+    return 1
+}
+
+# Debian's and Ubuntu's shim-signed install the ESP's shim from these. Ubuntu's
+# package can carry more than one build (.latest, .previous), and one of them
+# may be signed by a CA db holds when the copy on the ESP isn't.
+SHIM_PACKAGE_DIR="/usr/lib/shim"
+distro_shim_package_paths() {
+    printf '%s\n' \
+        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shimx64.efi.signed.latest" \
+        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shimx64.efi.signed" \
+        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shimx64.efi.signed.previous"
+}
+
+# vet_shim_against_db SHIM_DST — make sure the shim about to be copied to
+# SHIM_DST (SHIM_SOURCE) is one the firmware will load. If db doesn't trust
+# it, use another shim the distribution provides that db does trust; failing
+# that, keep the shim already at SHIM_DST rather than replace it with one that
+# can't boot; failing that too, clear SHIM_SOURCE so the entry points at
+# LamBoot directly, as it does when no shim is found. Returns 1 in that last
+# case. When db can't be asked, SHIM_SOURCE stands, as before this check.
+vet_shim_against_db() {
+    local shim_dst="$1" refused="$SHIM_SOURCE" rc
+    shim_db_trust "$refused"
+    rc=$?
+    if (( rc == 0 )); then
+        detail "Firmware db trusts the shim (signed by ${SHIM_SIGNED_BY})"
+        return 0
+    fi
+    (( rc == 1 )) || return 0
+
+    local signed_by="$SHIM_SIGNED_BY" db="${FIRMWARE_DB_CAS//$'\n'/, }"
+    local fix
+    if [ -n "$signed_by" ]; then
+        warn "Secure Boot on this machine will refuse ${refused}: It's signed by ${signed_by}, and firmware db holds ${db}."
+        # Any one of a dual-signed shim's CAs is enough.
+        fix="add ${signed_by//, / or } to db (with a firmware update, or fwupd's UEFI db update), or install a shim signed by a CA db holds"
+    else
+        warn "Secure Boot on this machine will refuse ${refused}: It isn't signed."
+        fix="reinstall the distribution's signed shim package"
+    fi
+
+    local -a candidates
+    mapfile -t candidates < <(distro_shim_package_paths; distro_shim_esp_paths)
+    local cand
+    for cand in "${candidates[@]}"; do
+        [ "$cand" = "$refused" ] && continue
+        [ -f "$cand" ] || continue
+        is_genuine_shim "$cand" || continue
+        shim_db_trust "$cand" || continue
+        ok "Using ${cand} instead, signed by ${SHIM_SIGNED_BY}"
+        emit_event shim_not_trusted_by_db install \
+            "shim=${refused}" "signed_by=${signed_by}" "firmware_db=${db}" \
+            "action=used_alternative" "alternative=${cand}"
+        SHIM_SOURCE="$cand"
+        return 0
+    done
+
+    PARTIAL_FAILURE=1
+    if [ -f "$shim_dst" ]; then
+        local kept="No other shim the distribution provides is signed by a CA in db, so LamBoot keeps the shim it installed before (${shim_dst})"
+        # Say so when the kept copy can't boot either (an earlier run copied
+        # it before this check existed): The entry is already broken.
+        shim_db_trust "$shim_dst"
+        if (( $? == 1 )); then
+            warn "${kept}, which db doesn't trust either: LamBoot's entry won't boot until db holds a CA that signed it."
+        else
+            warn "${kept}."
+        fi
+        warn "To use the distribution's shim, ${fix}, then run lamboot-install --update."
+        emit_event shim_not_trusted_by_db install \
+            "shim=${refused}" "signed_by=${signed_by}" "firmware_db=${db}" \
+            "action=kept_previous"
+        SHIM_SOURCE="$shim_dst"
+        return 0
+    fi
+
+    warn "No shim the distribution provides is signed by a CA in db, so the UEFI entry will point directly at LamBoot."
+    warn "Firmware loads LamBoot directly only if LamBoot's signing cert is in db; with the cert only in MOK, this machine won't boot LamBoot."
+    # An --update never repoints an existing entry, so the entry made now
+    # has to go before the next run can make one that starts the shim.
+    warn "To boot LamBoot through a shim, ${fix}, then delete LamBoot's boot entry (efibootmgr -b <num> -B) and run lamboot-install --update."
+    emit_event shim_not_trusted_by_db install \
+        "shim=${refused}" "signed_by=${signed_by}" "firmware_db=${db}" \
+        "action=direct_loader" "risk=unbootable if LamBoot is MOK-only-signed"
+    SHIM_SOURCE=""
+    return 1
+}
 
 # Inspect a shim binary and return the .efi filename it chainloads by
 # default. Upstream shim hardcodes "grubx64.efi"; SUSE's downstream
@@ -1277,6 +1656,43 @@ phase1_detect_environment() {
 # Phase 2: Filesystem Driver Assessment
 # ============================================================================
 
+# The native FS backends the PAIRED lamboot binary was actually compiled with.
+# xfs/exfat/zfs are cargo-feature-gated in lamboot-core; the reduced Debian
+# build (--no-default-features) drops them, so the installer must not claim
+# native coverage the binary lacks (e.g. read-in-place for an XFS /boot a
+# reduced binary cannot read). Read once from the greppable LAMBOOT_NATIVE_FS=
+# marker that lamboot-core/src/version.rs bakes into the .efi. Empty after a
+# load attempt => marker not found (pre-marker binary or non-standard layout)
+# => fall back to the full static reference set, preserving prior behavior for
+# the flagship full build.
+LAMBOOT_NATIVE_FS_COMPILED=""
+LAMBOOT_NATIVE_FS_LOADED=0
+load_native_fs_compiled() {
+    [ "$LAMBOOT_NATIVE_FS_LOADED" = 1 ] && return 0
+    LAMBOOT_NATIVE_FS_LOADED=1
+    local efi marker
+    efi=$(find_dist_file "EFI/LamBoot/lambootx64.efi") \
+        || efi=$(find_dist_file "EFI/LamBoot/lambootaa64.efi") || return 0
+    [ -n "$efi" ] && [ -r "$efi" ] || return 0
+    # grep -a: read the PE as text — no binutils dependency, matching the
+    # od/grep-a style the shim detection above already relies on.
+    marker=$(LC_ALL=C grep -a -o 'LAMBOOT_NATIVE_FS=[a-z0-9,]*' "$efi" 2>/dev/null | head -1)
+    [ -n "$marker" ] && LAMBOOT_NATIVE_FS_COMPILED="${marker#LAMBOOT_NATIVE_FS=}"
+    return 0
+}
+
+# Is $1 (an fstype token) in the paired binary's compiled native-FS set?
+# Normalizes vfat/fat32 -> fat to match the marker vocabulary. Only meaningful
+# once load_native_fs_compiled has run and found a marker.
+_fs_in_compiled_set() {
+    local fs="$1"
+    case "$fs" in vfat|fat32) fs=fat ;; esac
+    case ",${LAMBOOT_NATIVE_FS_COMPILED}," in
+        *",${fs},"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # SDS-6: is a filesystem natively covered by a LamBoot backend compiled
 # into the bootloader binary (i.e. do we NOT need a legacy UEFI FS
 # driver for it)? MUST mirror lamboot-core/src/drivers.rs::filesystem_natively_covered.
@@ -1291,6 +1707,14 @@ phase1_detect_environment() {
 #     zfs driver is load-bearing: a loaded driver attaches BY_DRIVER and
 #     shadows the native backend, so the partition mis-enumerates as FAT.
 is_filesystem_natively_covered() {
+    # Build-stamped restriction: if the paired binary published a compiled
+    # native-FS set (reduced builds drop xfs/exfat/zfs) and this fs is not in
+    # it, it is NOT natively covered — regardless of the reference set below.
+    # Marker absent => full static set, so nothing changes for the full build.
+    load_native_fs_compiled
+    if [ -n "$LAMBOOT_NATIVE_FS_COMPILED" ] && ! _fs_in_compiled_set "$1"; then
+        return 1
+    fi
     case "$1" in
         ext2|ext3|ext4|btrfs|vfat|fat|fat32|xfs|zfs) return 0 ;;
         *) return 1 ;;
@@ -1327,22 +1751,52 @@ driver_files_for_arch() {
     esac
 }
 
+# fstab_fstype FSTAB MOUNTPOINT — the filesystem type FSTAB records for
+# MOUNTPOINT, or nothing.
+fstab_fstype() {
+    [ -r "$1" ] || return 0
+    awk -v mp="$2" '$1 !~ /^#/ && $2 == mp { print $3; exit }' "$1"
+}
+
 phase2_assess_drivers() {
     msg "Phase 2: Assessing filesystem drivers..."
 
-    if mountpoint -q /boot 2>/dev/null; then
-        BOOT_FSTYPE=$(findmnt -n -o FSTYPE /boot 2>/dev/null)
+    # Under --root the /boot that counts is the target's. Up to 0.16.5 this
+    # asked about the live system's own /boot, so a Calamares or archinstall
+    # run judged the installer image: a target with f2fs /boot was never told
+    # it needed a driver, and a live image's overlay root drew a warning that
+    # no driver exists for overlay.
+    local root_mp="/" boot_mp="/boot"
+    if [[ -n "$OPT_ROOT" && "$OPT_ROOT" != "/" ]]; then
+        root_mp="$OPT_ROOT"
+        boot_mp="${OPT_ROOT}/boot"
+    fi
+
+    if mountpoint -q "$boot_mp" 2>/dev/null; then
+        BOOT_FSTYPE=$(findmnt -n -o FSTYPE "$boot_mp" 2>/dev/null)
         local boot_src esp_src
-        boot_src=$(findmnt -n -o SOURCE /boot 2>/dev/null)
+        boot_src=$(findmnt -n -o SOURCE "$boot_mp" 2>/dev/null)
         esp_src=$(findmnt -n -o SOURCE "$ESP" 2>/dev/null)
         if [ "$boot_src" = "$esp_src" ]; then
             NEED_FS_DRIVER=0
         elif [ "$BOOT_FSTYPE" != "vfat" ]; then
             NEED_FS_DRIVER=1
         fi
-    else
-        BOOT_FSTYPE=$(findmnt -n -o FSTYPE / 2>/dev/null)
+    elif [ "$root_mp" = "/" ] || mountpoint -q "$root_mp" 2>/dev/null; then
+        BOOT_FSTYPE=$(findmnt -n -o FSTYPE "$root_mp" 2>/dev/null)
         if [ "$BOOT_FSTYPE" != "vfat" ]; then
+            NEED_FS_DRIVER=1
+        fi
+    else
+        # An image tree under --root with nothing of it mounted: its fstab is
+        # the only record of the filesystem /boot will be on.
+        local fstab="${OPT_ROOT}/etc/fstab"
+        BOOT_FSTYPE=$(fstab_fstype "$fstab" /boot)
+        [ -n "$BOOT_FSTYPE" ] || BOOT_FSTYPE=$(fstab_fstype "$fstab" /)
+        if [ -z "$BOOT_FSTYPE" ]; then
+            warn "Can't tell which filesystem the target's /boot is on: nothing under ${OPT_ROOT} is mounted and ${fstab} doesn't say."
+            warn "If LamBoot can't read it itself, put a UEFI driver for it in ${ESP}/${EFI_DIR}/drivers/."
+        elif [ "$BOOT_FSTYPE" != "vfat" ]; then
             NEED_FS_DRIVER=1
         fi
     fi
@@ -1394,31 +1848,52 @@ phase2_assess_drivers() {
     # btrfs_x64.efi driver that no longer ships nor is needed.
     if (( OPT_WITH_DRIVERS == 1 )) \
        && [ "$OPT_WITH_DRIVERS_LEGACY" != "none" ] \
+       && [ -n "$BOOT_FSTYPE" ] \
        && ! is_filesystem_natively_covered "$BOOT_FSTYPE"; then
         NEED_FS_DRIVER=1
     fi
 
     if (( NEED_FS_DRIVER )); then
         detail "/boot filesystem: ${BOOT_FSTYPE} (driver required)"
-        local drivers
+        local drivers drv missing=""
         drivers=$(driver_files_for_arch)
         if [ -z "$drivers" ]; then
             warn "Filesystem driver needed for ${BOOT_FSTYPE} but none available."
             warn "LamBoot may not be able to read kernels on /boot."
         else
-            ok "Filesystem driver: ${BOOT_FSTYPE} (will install)"
+            while IFS= read -r drv; do
+                if esp_driver_source_for "$SRC_DIR" "$drv" "$OPT_SIGNED" >/dev/null 2>&1; then
+                    ok "Filesystem driver: ${drv} (will install)"
+                elif [ -f "${ESP}/${EFI_DIR}/drivers/${drv}" ]; then
+                    ok "Filesystem driver: ${drv} (already on the ESP, keeping it)"
+                else
+                    missing="${missing:+$missing }${drv}"
+                fi
+            done <<< "$drivers"
         fi
-    else
-        detail "/boot filesystem: ${BOOT_FSTYPE:-vfat} (no driver needed)"
+        # Release packages ship no third-party filesystem drivers (0.17.0 on),
+        # but LamBoot still loads one the user puts in the drivers directory.
+        if [ -n "$missing" ]; then
+            warn "LamBoot can't read ${BOOT_FSTYPE} itself and ships no filesystem drivers."
+            warn "Put a UEFI driver for it at ${ESP}/${EFI_DIR}/drivers/${missing} and LamBoot loads it at boot;"
+            warn "under Secure Boot it must be signed by a key your firmware or shim trusts."
+            warn "Otherwise move /boot to a filesystem LamBoot reads natively, such as ext4."
+        fi
+    elif [ -n "$BOOT_FSTYPE" ]; then
+        detail "/boot filesystem: ${BOOT_FSTYPE} (no driver needed)"
     fi
 }
 
 # SDS-6: prune now-unneeded legacy drivers from an existing install.
-# Called during --update when a previous v0.8.x install deployed
-# ext4_x64.efi / ext2_x64.efi to the ESP. Those are now natively
-# covered by ext4-view (SDS-2); leaving them on the ESP doesn't hurt
-# (lamboot-core's Auto mode skips them at boot) but it wastes ESP
-# space and confuses audit reads. Remove them.
+# A driver for a filesystem LamBoot reads natively is never loaded
+# (lamboot-core's Auto mode skips it at boot), so leaving it on the ESP
+# only wastes space and confuses audit reads. That covers the ext2/3/4
+# and btrfs drivers v0.8.x deployed and the xfs and zfs ones from before
+# the 0.16.0 native readers. Coverage comes from
+# is_filesystem_natively_covered, so a reduced build without the xfs/zfs
+# readers keeps those drivers. Driver files are named <fs>_<arch>.efi,
+# the prefix drivers.rs matches on. Once no driver is left, the licence
+# files earlier releases put beside them go too.
 #
 # Runs only in "auto" mode + during --update (not --remove, which
 # cleans everything manifest-listed anyway). Never touches drivers
@@ -1431,12 +1906,12 @@ prune_natively_covered_drivers() {
     [ -d "$drivers_dir" ] || return 0
 
     local removed=0
-    local pruned
-    for pruned in ext4_x64.efi ext2_x64.efi ext3_x64.efi btrfs_x64.efi \
-                  ext4_x64-signed.efi ext2_x64-signed.efi ext3_x64-signed.efi btrfs_x64-signed.efi \
-                  aarch64/ext4_aa64.efi aarch64/ext2_aa64.efi aarch64/ext3_aa64.efi aarch64/btrfs_aa64.efi; do
-        local f="${drivers_dir}/${pruned}"
-        if [ -f "$f" ]; then
+    local f pruned fs
+    for f in "$drivers_dir"/*.efi "$drivers_dir"/aarch64/*.efi; do
+        pruned="${f#"${drivers_dir}/"}"
+        fs=$(basename "$f")
+        fs="${fs%%_*}"
+        if [ -f "$f" ] && is_filesystem_natively_covered "$fs"; then
             # The `run` wrapper takes a description first, then the
             # command — matching every other call site in this file
             # (see lines 186, 189, 930, etc.). Pre-fix the call was
@@ -1450,15 +1925,48 @@ prune_natively_covered_drivers() {
                 fail "Failed to remove ${pruned} (continuing)"
                 continue
             }
-            ok "Pruned ${pruned} (natively covered by LamBoot SDS-2)"
+            ok "Pruned ${pruned} (LamBoot reads ${fs} natively)"
             removed=$((removed + 1))
         fi
     done
 
     if (( removed > 0 )); then
-        msg "Pruned ${removed} legacy filesystem driver(s); native backend supersedes them."
-        msg "If you need them back, run: lamboot-install --update --with-drivers-legacy=all"
+        msg "Pruned ${removed} legacy filesystem driver(s); LamBoot skipped them at boot because it reads those filesystems itself."
     fi
+
+    if compgen -G "${drivers_dir}/*.efi" >/dev/null \
+       || compgen -G "${drivers_dir}/aarch64/*.efi" >/dev/null; then
+        return 0
+    fi
+    local lic
+    for lic in LICENSE-GPL-2.0.txt NOTICE COPYING-GPL-2.0 COPYING-GPL-3.0; do
+        [ -f "${drivers_dir}/${lic}" ] || continue
+        run "rm ${drivers_dir}/${lic}" rm -f "${drivers_dir}/${lic}" || continue
+        detail "Removed drivers/${lic}: no driver left for it to cover"
+    done
+}
+
+# Since 0.17.0 the packages carry no filesystem drivers, so --update no longer
+# re-installs a driver an earlier release put on the ESP. write_manifest keeps
+# only this run's entries, so without this that driver, and the licence file
+# beside it, would drop out of the manifest and --remove would leave them
+# behind. Only files the previous manifest lists are carried over: a driver the
+# user added stays theirs.
+retrack_installed_driver_files() {
+    local manifest="${ESP}/${MANIFEST_PATH}"
+    [ -f "$manifest" ] || return 0
+    local line rel entry tracked
+    while IFS= read -r line; do
+        case "$line" in sha256:*) ;; *) continue ;; esac
+        rel="${line#*  }"
+        case "$rel" in *..*) continue ;; "${EFI_DIR}/drivers/"*) ;; *) continue ;; esac
+        [ -f "${ESP}/${rel}" ] || continue
+        tracked=0
+        for entry in "${MANIFEST_ENTRIES[@]}"; do
+            [ "${entry#*  }" = "$rel" ] && { tracked=1; break; }
+        done
+        (( tracked )) || manifest_add "$rel"
+    done < "$manifest"
 }
 
 # ============================================================================
@@ -1489,17 +1997,19 @@ synthesize_cmdline_from_mount() {
         return $?
     fi
 
+    # In a chroot without --root the target is this process's own root.
+    local target="${OPT_ROOT:-/}"
     local root_info
-    root_info=$(findmnt -no SOURCE,UUID,FSTYPE,OPTIONS --target "$OPT_ROOT" 2>/dev/null)
+    root_info=$(findmnt -no SOURCE,UUID,FSTYPE,OPTIONS --target "$target" 2>/dev/null)
     [ -n "$root_info" ] || {
-        detail "findmnt found no mount for ${OPT_ROOT}; cmdline synthesis skipped"
+        detail "findmnt found no mount for ${target}; cmdline synthesis skipped"
         return 1
     }
 
     local root_src root_uuid root_type root_opts
     read -r root_src root_uuid root_type root_opts <<<"$root_info"
 
-    detail "live mount for ${OPT_ROOT}: src=${root_src} uuid=${root_uuid} type=${root_type}"
+    detail "live mount for ${target}: src=${root_src} uuid=${root_uuid} type=${root_type}"
 
     # Prefer UUID= (stable across reboots) over device path. Fall back
     # to device source if filesystem reports no UUID (uncommon).
@@ -1678,30 +2188,68 @@ ensure_root_in_kernel_cmdline() {
     fi
 }
 
+# in_foreign_root — true when this process's root isn't PID 1's, as for an
+# installer that runs lamboot-install inside the target's chroot without --root
+# (Calamares' bootloader module does, through check_target_env_call). Unlike
+# detect_chroot it doesn't look at /sys/firmware/efi, because an installer's
+# chroot usually has the live system's /sys bind-mounted. When PID 1's root
+# can't be read it answers false, which keeps the host behavior.
+in_foreign_root() {
+    local self pid1
+    self=$(stat -c %d:%i / 2>/dev/null) || return 1
+    pid1=$(stat -c %d:%i /proc/1/root 2>/dev/null) || return 1
+    [ "$self" != "$pid1" ]
+}
+
 get_kernel_cmdline() {
     if [ -r "$KERNEL_CMDLINE_PATH" ]; then
         KERNEL_CMDLINE=$(cat "$KERNEL_CMDLINE_PATH")
-    elif [ -r /proc/cmdline ] && [[ -z "$OPT_ROOT" || "$OPT_ROOT" == "/" ]]; then
-        # Host's /proc/cmdline is only meaningful when installing on the host
-        # itself.
-        KERNEL_CMDLINE=$(sed 's/\bBOOT_IMAGE=[^ ]* *//;s/\binitrd=[^ ]* *//' /proc/cmdline)
     elif [[ -n "$OPT_ROOT" && "$OPT_ROOT" != "/" ]]; then
         # v0.11.11 — under --root, query live mount table at $OPT_ROOT.
         # Authoritative regardless of distro-installer fstab-write timing.
         synthesize_cmdline_from_mount || true
+    elif in_foreign_root; then
+        # In an installer's chroot, /proc/cmdline is the live system's command
+        # line (a live ISO's archisolabel= and the like), not the target's, so
+        # the target's root mount decides instead.
+        detail "running in a chroot: deriving the kernel cmdline from the target's root mount, not /proc/cmdline"
+        synthesize_cmdline_from_mount || true
+    elif [ -r /proc/cmdline ]; then
+        # Host's /proc/cmdline is only meaningful when installing on the host
+        # itself.
+        KERNEL_CMDLINE=$(sed 's/\bBOOT_IMAGE=[^ ]* *//;s/\binitrd=[^ ]* *//' /proc/cmdline)
     fi
     KERNEL_CMDLINE=$(echo "$KERNEL_CMDLINE" | xargs)
     ensure_root_in_kernel_cmdline
 }
 
+# target_machine_id — the machine ID of the system being installed (the
+# target's under --root), or nothing while it has none: an empty file and
+# systemd's "uninitialized" both mean first boot makes a new one.
+target_machine_id() {
+    local mid
+    mid=$(cat "${OPT_ROOT}/etc/machine-id" 2>/dev/null)
+    [[ "$mid" =~ ^[0-9a-f]{32}$ ]] && echo "$mid"
+    return 0
+}
+
+# The token names the system's BLS entries, so it comes from the system being
+# installed. Up to 0.16.5 it came from the live system's files even under
+# --root. The target image is untrusted: its os-release is parsed as data,
+# never sourced, and a token that isn't a plain file name is ignored, since it
+# becomes part of the entry's path.
 get_entry_token() {
-    if [ -r /etc/kernel/entry-token ]; then
-        ENTRY_TOKEN=$(cat /etc/kernel/entry-token)
-    elif [ -r /etc/os-release ]; then
-        # shellcheck source=/dev/null
-        ENTRY_TOKEN=$(. /etc/os-release && echo "${IMAGE_ID:-${ID}}")
+    local etc="/etc" tok=""
+    [[ -n "$OPT_ROOT" && "$OPT_ROOT" != "/" ]] && etc="${OPT_ROOT}/etc"
+    ENTRY_TOKEN=""
+    if [ -r "${etc}/kernel/entry-token" ]; then
+        read -r tok < "${etc}/kernel/entry-token" || true
+    elif [ -r "${etc}/os-release" ]; then
+        tok=$(read_keyval_field "${etc}/os-release" IMAGE_ID)
+        [ -n "$tok" ] || tok=$(read_keyval_field "${etc}/os-release" ID)
     fi
-    ENTRY_TOKEN="${ENTRY_TOKEN:-$(cat /etc/machine-id 2>/dev/null)}"
+    [[ "$tok" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && ENTRY_TOKEN="$tok"
+    ENTRY_TOKEN="${ENTRY_TOKEN:-$(target_machine_id)}"
     ENTRY_TOKEN="${ENTRY_TOKEN:-linux}"
 }
 
@@ -1900,6 +2448,88 @@ remove_stale_our_bls_entries() {
             ok "Removed stale BLS entry: ${entry}"
         fi
     done
+}
+
+# Print the token (filename prefix) of a BLS entry LamBoot's own writers made
+# and that lacks a sort-key; fail for anything else. lamboot-kernel-hook up to
+# v0.11.20 wrote entries without `sort-key`, while the installer's entries
+# carried one, and the Boot Loader Specification sorts every entry with a
+# sort-key ahead of every entry without, so a newer hook-written kernel fell
+# below older ones in the menu (procedure bug 3acf249c). Our writers' entries
+# are recognised by their shape, so entries other tools wrote are never
+# touched: Named ${token}-${version}.conf after their own `version` field, the
+# first three lines `title`, `version`, `machine-id` in that order, and this
+# machine's id.
+lamboot_entry_missing_sort_key() {
+    local f="$1" machine_id="$2"; shift 2
+    local base l1 l2 l3 ver mid tok
+    base=$(basename "$f" .conf)
+    { IFS= read -r l1; IFS= read -r l2; IFS= read -r l3; } < "$f" || return 1
+    [[ "$l1" =~ ^title[[:space:]] ]] || return 1
+    [[ "$l2" =~ ^version[[:space:]]+([^[:space:]]+)[[:space:]]*$ ]] || return 1
+    ver="${BASH_REMATCH[1]}"
+    [[ "$l3" =~ ^machine-id[[:space:]]+([^[:space:]]+)[[:space:]]*$ ]] || return 1
+    mid="${BASH_REMATCH[1]}"
+    [ "$mid" = "$machine_id" ] || return 1
+    grep -q '^sort-key[[:space:]]' "$f" && return 1
+    for tok in "$@"; do
+        [ -n "$tok" ] && [ "$base" = "${tok}-${ver}" ] && { printf '%s' "$tok"; return 0; }
+    done
+    return 1
+}
+
+# Give LamBoot-written entries that lack one the sort-key our writers use now
+# (their filename prefix), inserted after `machine-id`. Every other byte of the
+# entry stays as it was. Where the on-ESP manifest records the entry, its hash
+# is refreshed in the same step so the manifest never disagrees with the file.
+add_missing_sort_keys() {
+    local machine_id
+    machine_id=$(cat "${OPT_ROOT}/etc/machine-id" 2>/dev/null)
+    [ -n "$machine_id" ] || return 0
+
+    local -a dirs=("${ESP}/${BLS_DIR}") toks=("$ENTRY_TOKEN")
+    [ "$BLS_INSTALL_DIR" != "${ESP}/${BLS_DIR}" ] && dirs+=("$BLS_INSTALL_DIR")
+    [ "$DISTRO_ID" != "$ENTRY_TOKEN" ] && toks+=("$DISTRO_ID")
+
+    local manifest="${ESP}/${MANIFEST_PATH}" dir f tok name rel tmp hash fixed=0
+    for dir in "${dirs[@]}"; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/*.conf; do
+            [ -f "$f" ] || continue
+            tok=$(lamboot_entry_missing_sort_key "$f" "$machine_id" "${toks[@]}") || continue
+            name=$(basename "$f")
+            # The entry must continue past machine-id, or there's no line end
+            # to insert after (an entry also needs its linux/efi line).
+            [ "$(head -n 3 "$f" | wc -l)" -eq 3 ] && [ "$(wc -l < "$f")" -ge 4 ] || continue
+            if (( OPT_DRY_RUN )); then
+                msg "  [dry-run] add sort-key ${tok} to ${name}"
+                fixed=$((fixed+1))
+                continue
+            fi
+            tmp="${f}.lamboot-tmp.$$"
+            { head -n 3 "$f"; printf 'sort-key   %s\n' "$tok"; tail -n +4 "$f"; } > "$tmp" \
+                && { chmod --reference="$f" "$tmp" 2>/dev/null || true; } \
+                && mv -f "$tmp" "$f" \
+                || { rm -f "$tmp"; warn "Couldn't add sort-key to ${name}"; continue; }
+            fixed=$((fixed+1))
+            detail "Added sort-key ${tok} to ${name}"
+            emit_event bls_sort_key_added bls "entry=${name}" "sort_key=${tok}"
+
+            if [ "$dir" = "${ESP}/${BLS_DIR}" ]; then rel="${BLS_DIR}/${name}"; else rel="boot:${BLS_DIR}/${name}"; fi
+            if [ -f "$manifest" ] && grep -qF "  ${rel}" "$manifest"; then
+                manifest_rehash "$rel" "$f" || warn "Couldn't refresh the manifest hash for ${name}"
+            fi
+        done
+    done
+    (( fixed > 0 )) || return 0
+    local what
+    what="${fixed} entr$( (( fixed == 1 )) && echo y || echo ies ) written by an older LamBoot kernel hook"
+    if (( OPT_DRY_RUN )); then
+        msg "  [dry-run] would add sort-key to ${what}"
+    else
+        ok "Added sort-key to ${what}"
+    fi
+    return 0
 }
 
 scan_existing_uki() {
@@ -2251,8 +2881,11 @@ install_fallback() {
         esac
     fi
 
-    # Backup existing fallback if not ours
-    if [ -f "$dst" ] && [ ! -f "$backup" ]; then
+    # Backup existing fallback if not ours. An older LamBoot there isn't kept:
+    # --remove puts the backup back, and that would leave LamBoot as the
+    # fallback after removing it.
+    if [ -f "$dst" ] && [ ! -f "$backup" ] \
+       && [ "$(identify_bootloader "$dst")" != "lamboot" ]; then
         local dst_hash src_hash
         dst_hash=$(file_sha256 "$dst")
         src_hash=$(file_sha256 "$src")
@@ -2268,6 +2901,34 @@ install_fallback() {
     manifest_add "${FALLBACK_DIR}/$(fallback_name)"
 }
 
+# The install manifest is how LamBoot remembers that it owns the firmware
+# fallback path: --fallback and --root installs record it there. write_manifest
+# keeps only this run's entries, so a plain --update (the pacman hook, the
+# first-boot script) dropped it, and with it the guard's restore, --remove's
+# cleanup and the refresh that keeps the copy in step with the loader. A path the
+# previous manifest records stays LamBoot's: It's refreshed while it holds
+# LamBoot or is gone, and its line is carried over unchanged if another loader
+# is there now, which leaves that loader alone (--remove deletes a file only
+# when its hash still matches). --no-fallback stops tracking it.
+carry_over_fallback() {
+    (( OPT_FALLBACK )) && return 0
+    (( OPT_FALLBACK_EXPLICIT )) && return 0
+    local manifest="${ESP}/${MANIFEST_PATH}"
+    [ -f "$manifest" ] || return 0
+    local rel="${FALLBACK_DIR}/$(fallback_name)"
+    local line
+    line=$(awk -v r="$rel" '$1 ~ /^sha256:/ && $2 == r { print; exit }' "$manifest")
+    [ -n "$line" ] || return 0
+    local dst="${ESP}/${rel}"
+    if [ ! -f "$dst" ] || [ "$(identify_bootloader "$dst")" = "lamboot" ]; then
+        detail "The install manifest records LamBoot's fallback loader; refreshing it"
+        OPT_FALLBACK=1
+        return 0
+    fi
+    warn "\\${rel//\//\\} isn't LamBoot any more; leaving it. --fallback --replace-fallback puts LamBoot back there."
+    MANIFEST_ENTRIES+=("$line")
+}
+
 install_drivers() {
     (( NEED_FS_DRIVER )) || return 0
 
@@ -2281,8 +2942,9 @@ install_drivers() {
         # rule in the shared lib. Destination filename is always the
         # canonical (unsigned) name so LamBoot's driver-load code finds it.
         local src
-        if ! src=$(esp_driver_source_for "$SRC_DIR" "$drv" "$OPT_SIGNED"); then
-            warn "Driver not found: $drv (canonical or signed)"
+        if ! src=$(esp_driver_source_for "$SRC_DIR" "$drv" "$OPT_SIGNED" 2>/dev/null); then
+            # Phase 2 already said what to do about a missing one.
+            detail "No ${drv} in ${SRC_DIR}; not installing it"
             continue
         fi
         local dst="${ESP}/${EFI_DIR}/drivers/${drv}"
@@ -2294,16 +2956,6 @@ install_drivers() {
         fi
         manifest_add "${EFI_DIR}/drivers/${drv}"
     done <<< "$drivers"
-
-    local lic_src="${SRC_DIR}/EFI/LamBoot/drivers/LICENSE-GPL-2.0.txt"
-    local lic_dst="${ESP}/${EFI_DIR}/drivers/LICENSE-GPL-2.0.txt"
-    if [ -f "$lic_src" ]; then
-        atomic_copy "$lic_src" "$lic_dst" 2>/dev/null || true
-        # Manifest-track so --remove cleans it up. Without this, the file
-        # was orphaned: do_remove() did rm-by-manifest and then rmdir on
-        # drivers/, which silently no-op'd against the non-empty dir.
-        manifest_add "${EFI_DIR}/drivers/LICENSE-GPL-2.0.txt"
-    fi
 }
 
 install_modules() {
@@ -2357,6 +3009,48 @@ install_modules() {
     done
 }
 
+# Up to 0.16 the example policy every install copied said, under [watchdog]:
+#     # Watchdog grace period in seconds
+#     grace_seconds = 15
+# and the bootloader never read the key. From 0.17 it is the watchdog's
+# period, with a floor of 120 seconds, so that line would now ask for less
+# than the floor on every machine that kept the shipped file. Rewrite exactly
+# that pair of lines to the new default. A value the operator chose (any other
+# number, or the 15 without the shipped comment above it) is theirs: it stays,
+# and below 120 the bootloader raises it and says so in the trust log.
+migrate_policy_watchdog_period() {
+    local policy="$1"
+    [ -f "$policy" ] || return 0
+    awk 'prev == "# Watchdog grace period in seconds" && $0 == "grace_seconds = 15" { found = 1 }
+         { prev = $0 }
+         END { exit found ? 0 : 1 }' "$policy" || {
+        local low
+        low=$(awk -F= '/^\[/ { sec = $0 }
+                       sec == "[watchdog]" && $1 ~ /^[[:space:]]*grace_seconds[[:space:]]*$/ {
+                           v = $2; gsub(/[^0-9]/, "", v); if (v != "" && v + 0 < 120) print v + 0 }' "$policy" | head -1)
+        [ -n "$low" ] && detail "policy.toml sets [watchdog] grace_seconds = ${low}; LamBoot uses 120, the least it accepts"
+        return 0
+    }
+    if (( OPT_DRY_RUN )); then
+        msg "  [dry-run] policy.toml: the shipped grace_seconds = 15 would become 300"
+        return 0
+    fi
+    local tmp="${policy}.lamboot-tmp"
+    if awk 'prev == "# Watchdog grace period in seconds" && $0 == "grace_seconds = 15" {
+                print "# (0.17: the key now sets the period, 120 to 300; the shipped 15 never applied)"
+                print "grace_seconds = 300"; prev = $0; next }
+            { print; prev = $0 }' "$policy" > "$tmp" && [ -s "$tmp" ]; then
+        cp -f -- "$policy" "${policy}.bak-watchdog-period" 2>/dev/null || true
+        mv -f -- "$tmp" "$policy"
+        ok "policy.toml: the shipped [watchdog] grace_seconds = 15 is now 300 (the key takes effect from 0.17)"
+        emit_event policy_migrated update "key=watchdog.grace_seconds" "was=15" "now=300"
+    else
+        rm -f -- "$tmp"
+        warn "Couldn't rewrite ${policy}; LamBoot will treat its grace_seconds = 15 as 120"
+    fi
+    return 0
+}
+
 install_policy() {
     local src="${SRC_DIR}/EFI/LamBoot/policy.toml"
     local dst="${ESP}/${EFI_DIR}/policy.toml"
@@ -2364,6 +3058,7 @@ install_policy() {
     [ -f "$src" ] || return 0
 
     if [ -f "$dst" ]; then
+        migrate_policy_watchdog_period "$dst"
         local new="${dst}.new"
         if needs_update "$src" "$dst"; then
             atomic_copy "$src" "$new" || true
@@ -2448,9 +3143,12 @@ phase4_install_files() {
     done
     run "mkdir -p ${ESP}/${BLS_DIR}" mkdir -p "${ESP}/${BLS_DIR}"
 
+    refuse_unattended_update_shim_would_reject
+    note_prev_lamboot_trust
     install_efi_binary
     install_secure_boot_chain
     install_mok_enrollment
+    carry_over_fallback
     install_fallback
     # SDS-6: prune legacy drivers that SDS-2's native backend now covers
     # BEFORE installing (so re-install of a natively-covered driver on
@@ -2459,6 +3157,7 @@ phase4_install_files() {
     # cleanup).
     prune_natively_covered_drivers
     install_drivers
+    retrack_installed_driver_files
     install_modules
     install_policy
 }
@@ -2474,6 +3173,28 @@ install_secure_boot_chain() {
 
     # Find the distro's shim for chain loading
     if ! find_distro_shim; then
+        # Without shim the entry starts LamBoot directly, which boots when db
+        # trusts LamBoot, so that's a complete install, not a partial one. An
+        # owner who signs LamBoot with their own db key (sbctl on Arch) has no
+        # shim, and their pacman hook runs --update on every kernel update
+        # before sbctl signs the new copy: When db trusted the copy this run
+        # replaced, the install is as complete as it was, and the default is
+        # kept with a warning to sign the new one.
+        local lamboot_bin trust=2
+        lamboot_bin="${ESP}/${EFI_DIR}/$(efi_binary)"
+        if direct_entry_in_play; then
+            shim_db_trust "$lamboot_bin" LamBoot
+            trust=$?
+        fi
+        if (( trust == 0 )); then
+            detail "No shim on the ESP: Firmware db trusts LamBoot (signed by ${SHIM_SIGNED_BY}), so its entry starts LamBoot directly"
+            return 0
+        fi
+        if (( trust == 1 && PREV_LAMBOOT_DB_TRUSTED )); then
+            detail "No shim on the ESP: LamBoot's entry starts LamBoot directly, and db trusted the copy this run replaced (signed by ${PREV_LAMBOOT_SIGNED_BY})"
+            hold_default_for_untrusted_direct_entry
+            return 0
+        fi
         warn "Secure Boot is enabled but no genuine shim binary found on ESP."
         warn "The UEFI entry will point directly at LamBoot. On a host where"
         warn "LamBoot is signed only with an enrolled MOK (not firmware db),"
@@ -2487,18 +3208,31 @@ install_secure_boot_chain() {
             "reason=Secure Boot on but no genuine shim found; NVRAM will point directly at LamBoot" \
             "risk=unbootable if LamBoot is MOK-only-signed"
         PARTIAL_FAILURE=1
+        # Asked again inside only when db said no: Its "not checked" reason
+        # was given above.
+        (( trust == 1 )) && hold_default_for_untrusted_direct_entry
         return 0
     fi
+    DISTRO_SHIM="$SHIM_SOURCE"
 
     detail "Secure Boot enabled — setting up shim chain"
+
+    # Install and --update (which the pacman hook runs) both come through
+    # here, and a distribution's shim update can bring a shim signed only by a
+    # CA this machine's db lacks; copying it would break an entry that boots.
+    local shim_dst="${ESP}/${EFI_DIR}/shimx64.efi"
+    if ! vet_shim_against_db "$shim_dst"; then
+        hold_default_for_untrusted_direct_entry
+        return 0
+    fi
     detail "Using shim: ${SHIM_SOURCE}"
 
     # Copy shim to LamBoot's directory
-    local shim_dst="${ESP}/${EFI_DIR}/shimx64.efi"
     if needs_update "$SHIM_SOURCE" "$shim_dst"; then
         atomic_copy "$SHIM_SOURCE" "$shim_dst" || warn "Failed to copy shim"
     fi
     manifest_add "${EFI_DIR}/shimx64.efi"
+    install_mokmanager "$SHIM_SOURCE"
 
     # Deploy LamBoot as shim's expected chainload target. Upstream shim
     # looks for grubx64.efi; SUSE's downstream shim looks for grub.efi.
@@ -2536,6 +3270,170 @@ install_secure_boot_chain() {
     ok "Secure Boot shim chain configured"
 
     set_shim_retain_protocol
+}
+
+# install_mokmanager SHIM — put the MokManager that belongs to SHIM beside
+# LamBoot's copy of shim. Shim starts MokManager from its own directory, by
+# name. LamBoot's entry starts LamBoot's copy of shim, so without this a
+# pending enrollment met "Failed to open \EFI\LamBoot\mmx64.efi" and could
+# only be completed by booting the distribution's own entry (VM 133,
+# 2026-12-02).
+install_mokmanager() {
+    local src_dir name src
+    src_dir=$(dirname "$1")
+    for name in mmx64.efi mmaa64.efi; do
+        for src in "${src_dir}/${name}" "${src_dir}/${name}.signed"; do
+            [ -f "$src" ] || continue
+            if needs_update "$src" "${ESP}/${EFI_DIR}/${name}"; then
+                atomic_copy "$src" "${ESP}/${EFI_DIR}/${name}" \
+                    || { warn "Failed to copy MokManager (${src})"; return 0; }
+            fi
+            (( OPT_DRY_RUN )) || manifest_add "${EFI_DIR}/${name}"
+            detail "MokManager: ${src} -> ${EFI_DIR}/${name}"
+            return 0
+        done
+    done
+    detail "No MokManager beside ${1}; a MOK enrollment has to be completed from the distribution's own boot entry"
+    return 0
+}
+
+# Whether shim on this machine would start the release-signed LamBoot: its
+# cert is enrolled as a MOK or is in firmware db. A pending request doesn't
+# count; nothing is trusted until someone confirms it at MokManager.
+lamboot_cert_trusted_by_shim() {
+    mokutil_lists_lamboot --list-enrolled && return 0
+    mokutil_lists_lamboot --db && return 0
+    return 1
+}
+
+# An unattended run can't enroll a MOK: mokutil wants a password typed, and
+# the enrollment itself is confirmed at the console on the next boot. Where
+# shim doesn't trust LamBoot's cert yet, an unattended --update would replace
+# a LamBoot that boots with one shim refuses. The next boot then stops at
+# shim's "Verification failed" box until a key is pressed (VM 133,
+# 2026-12-02, updating a LamBoot signed with the owner's own MOK). So that
+# update is refused before anything on the ESP changes.
+refuse_unattended_update_shim_would_reject() {
+    (( OPT_UPDATE )) && (( OPT_NO_PROMPT )) || return 0
+    (( SECURE_BOOT )) && (( OPT_SIGNED )) || return 0
+    (( OPT_NO_SHIM )) || (( OPT_NO_MOK )) && return 0
+    [[ -z "$OPT_ROOT" ]] || return 0
+    command -v mokutil >/dev/null 2>&1 || return 0
+    [ -f "${ESP}/${EFI_DIR}/$(efi_binary)" ] || return 0
+    lamboot_cert_trusted_by_shim && return 0
+
+    # The one thing this run does do: put MokManager beside LamBoot's copy of
+    # shim. An install from before 0.17.0 has none there, and then a pending
+    # request is passed over without a word on every boot of LamBoot's entry
+    # (VM 133: mokutil --import, reboot, no blue screen, still not enrolled).
+    if [ -f "${ESP}/${EFI_DIR}/shimx64.efi" ] && find_distro_shim; then
+        install_mokmanager "$SHIM_SOURCE"
+    fi
+
+    local cert="${SRC_DIR}/EFI/LamBoot/db.der" msg
+    msg="Secure Boot is on and shim doesn't trust LamBoot's signing certificate yet, so the updated LamBoot wouldn't start. LamBoot itself was left as it is. Enroll the certificate first: run 'mokutil --import ${cert}', reboot, confirm it at the blue MokManager screen, then run this update again. (--no-mok skips this check.)"
+    emit_event update_refused_cert_untrusted install \
+        "reason=LamBoot's signing cert is in neither MOK nor firmware db; an unattended run can't enroll it" \
+        "cert=${cert}"
+    if (( OPT_JSON )); then
+        printf '{"event":"error","msg":"%s","exit_code":%d,"ts":%d}\n' \
+            "$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g')" \
+            "$EXIT_PREREQUISITE_MISSING" "$(date +%s)"
+        printf '{"event":"done","exit_code":%d,"exit_name":"prerequisite_missing","ts":%d}\n' \
+            "$EXIT_PREREQUISITE_MISSING" "$(date +%s)"
+    else
+        printf 'ERROR: %s\n' "$msg" >&2
+    fi
+    exit "$EXIT_PREREQUISITE_MISSING"
+}
+
+# The loader path (\EFI\...\X.efi) boot entry NUM starts, from efibootmgr's
+# listing; empty when this efibootmgr doesn't print device paths.
+efi_entry_loader() {
+    local line re='File\(([^)]*)\)'
+    line=$(efibootmgr 2>/dev/null | grep -E "^Boot$1[* ]") || return 0
+    [[ $line =~ $re ]] && printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# Whether firmware db trusted the LamBoot binary this run is about to replace,
+# and who signed it. An owner who signs LamBoot with their own db key (sbctl on
+# Arch, whose pacman hook runs after LamBoot's) has every update replace that
+# copy with the release-signed one, which db doesn't trust until they sign it
+# again, so the binary's trust after the copy says nothing about theirs.
+PREV_LAMBOOT_DB_TRUSTED=0
+PREV_LAMBOOT_SIGNED_BY=""
+note_prev_lamboot_trust() {
+    (( SECURE_BOOT )) || return 0
+    (( OPT_NO_SHIM )) && return 0
+    local bin="${ESP}/${EFI_DIR}/$(efi_binary)"
+    [ -f "$bin" ] || return 0
+    shim_db_trust "$bin" LamBoot || return 0
+    PREV_LAMBOOT_DB_TRUSTED=1
+    PREV_LAMBOOT_SIGNED_BY="$SHIM_SIGNED_BY"
+}
+
+# Whether LamBoot's entry starts LamBoot directly, or will once this run makes
+# it: There's an entry to make (no --no-efi-entry), and no existing one that
+# starts something else, such as the shim LamBoot copied earlier, which an
+# --update never repoints.
+direct_entry_in_play() {
+    (( OPT_NO_EFI_ENTRY )) && return 1
+    local existing loader direct
+    existing=$(find_lamboot_entry)
+    [ -n "$existing" ] || return 0
+    direct=$(efi_loader_path)
+    loader=$(efi_entry_loader "$existing")
+    [ "${loader,,}" = "${direct,,}" ]
+}
+
+# With no shim to start, LamBoot's entry points straight at LamBoot, and under
+# Secure Boot firmware loads it only if db trusts it: A cert that's only in MOK
+# counts for nothing without shim. When db can be read and doesn't trust the
+# binary, making that entry the default, and guarding it there, puts first an
+# entry firmware refuses at every boot. So unless --make-default asked for it,
+# LamBoot isn't made the default and gets no BootOrder guard. Nothing is
+# recorded: The next run asks db again, and makes LamBoot the default once db
+# trusts it. An existing entry that starts the shim LamBoot copied earlier
+# doesn't depend on this, since an --update never repoints it. When db trusted
+# the copy this run replaced, the owner signs LamBoot with a key db holds, and
+# the new copy is only waiting for their signature: The default stays, with a
+# warning that it needs one.
+hold_default_for_untrusted_direct_entry() {
+    (( OPT_SET_DEFAULT )) || return 0
+    direct_entry_in_play || return 0
+    local direct
+    direct=$(efi_loader_path)
+
+    local bin="${ESP}/${EFI_DIR}/$(efi_binary)" rc
+    shim_db_trust "$bin" LamBoot
+    rc=$?
+    (( rc == 1 )) || return 0
+
+    if (( PREV_LAMBOOT_DB_TRUSTED )); then
+        local how="Sign it again before the next boot"
+        if command -v sbctl >/dev/null 2>&1; then
+            how="If sbctl signs it (sbctl sign -s), its pacman hook signs it again once this transaction ends; after an update run by hand, run sbctl sign-all before the next boot"
+        fi
+        warn "The ${direct} this run replaced was signed by ${PREV_LAMBOOT_SIGNED_BY}, which db trusts, and the new one isn't signed by it yet. ${how}."
+        return 0
+    fi
+
+    local db="${FIRMWARE_DB_CAS//$'\n'/, }" why
+    if [ -n "$SHIM_SIGNED_BY" ]; then
+        why="Firmware db doesn't trust ${direct} (signed by ${SHIM_SIGNED_BY}; db holds ${db}), so its entry won't boot"
+    else
+        why="${direct} isn't signed, and firmware db holds ${db}, so its entry won't boot"
+    fi
+    if (( OPT_SET_DEFAULT_EXPLICIT )); then
+        warn "${why}. It's still made the default, as --make-default asked."
+        return 0
+    fi
+    OPT_SET_DEFAULT=0
+    warn "${why}. LamBoot isn't made the default boot entry and gets no BootOrder guard."
+    warn "Once db trusts LamBoot (its cert enrolled in db, or ${bin} signed with a key db holds, as sbctl sign -s does), lamboot-install --update makes it the default."
+    emit_event lamboot_not_trusted_by_db install \
+        "loader=${direct}" "signed_by=${SHIM_SIGNED_BY}" "firmware_db=${db}" \
+        "action=not_made_default"
 }
 
 # Pre-populate ShimRetainProtocol NVRAM variable so shim 15.8+ retains its
@@ -2577,6 +3475,18 @@ set_shim_retain_protocol() {
     fi
 }
 
+# mokutil_lists_lamboot LIST — whether `mokutil LIST` (--list-enrolled,
+# --list-new or --db) shows a LamBoot signing cert. Both certs LamBoot is
+# signed with carry this name. The list is read in full before matching:
+# piped into grep -q under the installer's pipefail, mokutil dies of SIGPIPE
+# once grep stops reading, and the pipeline fails even though grep matched
+# (VM 120's --db is 22 KB, with LamBoot's cert third of five).
+mokutil_lists_lamboot() {
+    local keys
+    keys=$(mokutil "$1" 2>/dev/null)
+    grep -qF "LamBoot Release Signing" <<< "$keys"
+}
+
 # Copy LamBoot's public signing cert to the ESP and offer MOK enrollment.
 # Only meaningful in Config 3 (shim + MOK) — skipped for --no-shim.
 install_mok_enrollment() {
@@ -2611,12 +3521,22 @@ install_mok_enrollment() {
     fi
 
     # Skip re-import if this exact cert is already staged or enrolled
-    if mokutil --list-enrolled 2>/dev/null | grep -qF "LamBoot Release Signing"; then
+    if mokutil_lists_lamboot --list-enrolled; then
         detail "LamBoot signing cert already enrolled in MOK — skipping import"
         return 0
     fi
-    if mokutil --list-new 2>/dev/null | grep -qF "LamBoot Release Signing"; then
+    if mokutil_lists_lamboot --list-new; then
         detail "LamBoot signing cert already staged for enrollment on next reboot"
+        return 0
+    fi
+    # Shim trusts firmware db as well as MOK, so a machine whose db already
+    # holds LamBoot's cert (a Proxmox VM made from LamBoot's OVMF vars, or an
+    # owner who enrolled it there) needs no MOK entry, and staging one only
+    # stops the next boot at MokManager. Under --root the live system may not
+    # be the machine the target boots on, so the first-boot script asks the
+    # target's firmware.
+    if [[ -z "$OPT_ROOT" ]] && mokutil_lists_lamboot --db; then
+        detail "LamBoot signing cert already in firmware db; no MOK enrollment needed"
         return 0
     fi
 
@@ -2658,16 +3578,32 @@ install_mok_enrollment() {
     # under --root the NVRAM target is wrong anyway (chroot doesn't own
     # the host's MokAuth variable). Stage the cert for the first-boot
     # script and emit a structured warning. SPEC §6.3, §7.
-    if (( OPT_NO_PROMPT )) || [[ -n "$OPT_ROOT" ]]; then
+    if [[ -n "$OPT_ROOT" ]]; then
         local stage_dir="${OPT_ROOT}/var/lib/lamboot"
         mkdir -p "$stage_dir"
         cp -f "$cert_dst" "${stage_dir}/pending-mok.der"
         chmod 0644 "${stage_dir}/pending-mok.der"
         emit_event mok_enrollment_deferred install \
-            "reason=--no-prompt or --root; mokutil --import deferred to first boot" \
+            "reason=--root; mokutil --import deferred to first boot" \
             "staged_cert=/var/lib/lamboot/pending-mok.der"
         warn "MOK enrollment deferred to first boot (staged at ${stage_dir}/pending-mok.der)"
         warn "The first-boot script at /etc/lamboot/first-boot-nvram.sh will run mokutil --import on next boot."
+        return 0
+    fi
+    if (( OPT_NO_PROMPT )); then
+        # No first-boot script exists outside --root, though this used to say
+        # one would run. Nothing will enroll the cert, shim will refuse
+        # LamBoot until someone does, and an entry shim refuses stops the boot
+        # at an error box. So LamBoot isn't put first unless that was asked
+        # for by name.
+        warn "LamBoot's signing certificate isn't enrolled, and an unattended run can't enroll it. Shim will refuse LamBoot until you run 'mokutil --import ${cert_dst}', reboot, and confirm at the MokManager screen."
+        PARTIAL_FAILURE=1
+        emit_event mok_enrollment_not_done install \
+            "reason=--no-prompt; mokutil --import needs a password typed" "cert=${cert_dst}"
+        if (( OPT_SET_DEFAULT )) && ! (( OPT_SET_DEFAULT_EXPLICIT )); then
+            OPT_SET_DEFAULT=0
+            warn "LamBoot isn't made the default boot entry and gets no BootOrder guard. After the enrollment, lamboot-install --update makes it the default."
+        fi
         return 0
     fi
 
@@ -2682,6 +3618,22 @@ install_mok_enrollment() {
 # ============================================================================
 # Phase 5: BLS Entry Generation
 # ============================================================================
+
+# target_boot_is_separate — whether the installed system's /boot is its own
+# partition. Under --root that's the target's /boot, mounted for the install
+# or, in an image tree with nothing mounted, listed in its fstab. Up to 0.16.5
+# the live system's /boot answered, and live images rarely mount one, so a
+# target with a separate /boot got entries naming /boot/vmlinuz-*, a path
+# that partition doesn't have.
+target_boot_is_separate() {
+    if [[ -z "$OPT_ROOT" || "$OPT_ROOT" == "/" ]]; then
+        mountpoint -q /boot 2>/dev/null
+        return
+    fi
+    mountpoint -q "${OPT_ROOT}/boot" 2>/dev/null && return 0
+    mountpoint -q "$OPT_ROOT" 2>/dev/null && return 1
+    [ -n "$(fstab_fstype "${OPT_ROOT}/etc/fstab" /boot)" ]
+}
 
 kernel_esp_path() {
     local hpath="$1"
@@ -2717,7 +3669,7 @@ kernel_esp_path() {
 
     # If /boot is a separate mount point (its own partition),
     # the path is relative to that partition's root
-    if mountpoint -q /boot 2>/dev/null; then
+    if target_boot_is_separate; then
         echo "/${hpath#/boot/}"
         return
     fi
@@ -2746,8 +3698,11 @@ generate_bls_entry() {
     linux_rel=$(kernel_esp_path "$kpath")
     initrd_rel=$(kernel_esp_path "$ipath")
 
+    # The target's ID under --root: entries carrying the live system's ID
+    # were later taken for another machine's, and --update left them alone.
     local machine_id
-    machine_id=$(cat /etc/machine-id 2>/dev/null || echo "unknown")
+    machine_id=$(target_machine_id)
+    machine_id="${machine_id:-unknown}"
 
     # v0.11.13 — skip the `initrd` line entirely when empty (UKI-style
     # entries don't have one; writing an empty `initrd ` would have a
@@ -2808,6 +3763,10 @@ phase5_generate_bls() {
         EXISTING_BLS=()
         scan_existing_bls
     fi
+
+    # Before the gap-fill below re-records our entries in the manifest, so the
+    # recorded hashes are of the fixed files.
+    add_missing_sort_keys
 
     if (( ${#KERNEL_VERSIONS[@]} == 0 )); then
         detail "No kernels discovered; skipping BLS generation"
@@ -2926,12 +3885,67 @@ find_lamboot_entry() {
     # LamBoot entry never matched and --update/--remove mishandled it. `[* ] `
     # matches both forms (and is consistent with the first-boot grep + the
     # label-strip sed elsewhere in this file).
-    local re tab
+    #
+    # An active entry wins over an inactive one with the same label (the
+    # BootOrder guard picks the same way), so a stale disabled duplicate isn't
+    # the one updated, promoted or kept. The list is read once, in full.
+    local re tab list hit
+    tab=$(printf '\t')
+    re='^Boot\([0-9A-Fa-f]\{4\}\)\([* ]\) '"$LAMBOOT_LABEL"' *\('"$tab"'.*\)\{0,1\}$'
+    list=$(efibootmgr 2>/dev/null) || return 0
+    hit=$(printf '%s\n' "$list" | sed -n "s/${re}/\1\2/p" | grep '\*$' | head -1)
+    [ -n "$hit" ] || hit=$(printf '%s\n' "$list" | sed -n "s/${re}/\1\2/p" | head -1)
+    [ -n "$hit" ] && printf '%s\n' "${hit:0:4}"
+    return 0
+}
+
+# Every boot entry labelled $LAMBOOT_LABEL, one number per line. An install
+# that ran twice against firmware which hid the first entry, or a first-boot
+# retry, can leave two; --remove has to take both, or the survivor still
+# points firmware at a loader that's gone.
+find_lamboot_entries() {
+    local re tab list
     tab=$(printf '\t')
     re='^Boot\([0-9A-Fa-f]\{4\}\)[* ] '"$LAMBOOT_LABEL"' *\('"$tab"'.*\)\{0,1\}$'
-    efibootmgr 2>/dev/null \
-        | sed -n "s/${re}/\1/p" \
-        | head -1
+    list=$(efibootmgr 2>/dev/null) || return 0
+    printf '%s\n' "$list" | sed -n "s/${re}/\1/p"
+    return 0
+}
+
+# The BootOrder to restore on --remove, from the one recorded at install
+# ($1, comma-separated). Entries deleted since then are left out, because
+# firmware either refuses a BootOrder naming a missing Boot#### or keeps a dead
+# slot. Entries created since then (a second OS, a firmware update's entry)
+# keep their current relative order after the recorded ones, instead of
+# dropping out of BootOrder and becoming unbootable from the menu. Prints
+# nothing when the firmware's entry list can't be read.
+bootorder_to_restore() {
+    local prior="$1" list existing current out="" n
+    list=$(efibootmgr 2>/dev/null) || return 0
+    existing=$(printf '%s\n' "$list" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)[* ] .*/\1/p' | tr 'a-f' 'A-F')
+    [ -n "$existing" ] || return 0
+    current=$(printf '%s\n' "$list" | grep '^BootOrder:' | cut -d: -f2 | tr -d ' ' | tr 'a-f' 'A-F')
+    local IFS=','
+    for n in $(printf '%s' "$prior" | tr 'a-f' 'A-F') $current; do
+        [ -n "$n" ] || continue
+        grep -qx "$n" <<< "$existing" || continue
+        case ",${out}," in *",${n},"*) continue ;; esac
+        out="${out:+${out},}${n}"
+    done
+    printf '%s\n' "$out"
+}
+
+# The ESP-relative files the firmware Boot#### entry traverses to reach LamBoot,
+# one per line. Shared by the NVRAM gate below and the BootOrder guard's
+# settings, so both check the same chain.
+nvram_loader_rels() {
+    printf '%s\n' "${EFI_DIR}/$(efi_binary)"
+    # Mirror efi_loader_path: if the entry will point at the shim chain, the
+    # shim and the grubx64.efi chain target are equally load-bearing. These
+    # names match what install_secure_boot_chain writes.
+    if (( SECURE_BOOT )) && [ -n "$SHIM_SOURCE" ] && ! (( OPT_NO_SHIM )); then
+        printf '%s\n' "${EFI_DIR}/shimx64.efi" "${EFI_DIR}/grubx64.efi"
+    fi
 }
 
 # Phase-ordering guard for the NVRAM mutation (two-phase commit). Confirms every
@@ -2944,13 +3958,8 @@ find_lamboot_entry() {
 # just the loader (efi_loader_path / install_secure_boot_chain). Where an
 # in-memory manifest hash exists for a file, the on-disk bytes must also match.
 verify_loader_present_for_nvram() {
-    local rels=("${EFI_DIR}/$(efi_binary)")
-    # Mirror efi_loader_path: if the entry will point at the shim chain, the
-    # shim and the grubx64.efi chain target are equally load-bearing. These
-    # names match what install_secure_boot_chain writes.
-    if (( SECURE_BOOT )) && [ -n "$SHIM_SOURCE" ] && ! (( OPT_NO_SHIM )); then
-        rels+=("${EFI_DIR}/shimx64.efi" "${EFI_DIR}/grubx64.efi")
-    fi
+    local -a rels
+    mapfile -t rels < <(nvram_loader_rels)
 
     local rel abs entry want got
     for rel in "${rels[@]}"; do
@@ -3102,6 +4111,21 @@ create_efi_entry() {
 
     if (( OPT_SET_DEFAULT )); then
         set_default_entry "$existing"
+    fi
+}
+
+# Keep the operator's --no-make-default for later updates, and forget it once
+# they ask for LamBoot to be the default again. Only an explicit choice on this
+# run changes what's recorded.
+record_default_choice() {
+    (( OPT_SET_DEFAULT_EXPLICIT )) || return 0
+    local marker="${OPT_ROOT}${NO_DEFAULT_MARKER}"
+    if (( OPT_SET_DEFAULT )); then
+        [ -e "$marker" ] || return 0
+        run "forget --no-make-default" rm -f -- "$marker" || true
+    else
+        run "remember --no-make-default" install -Dm 644 /dev/null "$marker" \
+            || warn "Couldn't record --no-make-default; a later --update would make LamBoot the default"
     fi
 }
 
@@ -3273,7 +4297,7 @@ fi
 
 # Idempotency: skip Boot#### creation if LamBoot entry already exists
 if command -v efibootmgr >/dev/null 2>&1 \
-   && efibootmgr 2>/dev/null | grep -qE "^Boot[0-9A-Fa-f]{4}[* ] LamBoot(${_TAB}|$)"; then
+   && grep -qE "^Boot[0-9A-Fa-f]{4}[* ] LamBoot(${_TAB}|$)" <<< "$(efibootmgr 2>/dev/null)"; then
     echo "UEFI Boot entry 'LamBoot' already present; skipping create"
     entry_ok=1
 else
@@ -3294,7 +4318,7 @@ else
         "$LBI" --update $SIGNED_FLAG --no-mok 2>&1 \
             || echo "lamboot-install --update returned nonzero"
         if command -v efibootmgr >/dev/null 2>&1 \
-           && efibootmgr 2>/dev/null | grep -qE "^Boot[0-9A-Fa-f]{4}[* ] LamBoot(${_TAB}|$)"; then
+           && grep -qE "^Boot[0-9A-Fa-f]{4}[* ] LamBoot(${_TAB}|$)" <<< "$(efibootmgr 2>/dev/null)"; then
             echo "UEFI Boot entry 'LamBoot' created"
             entry_ok=1
         else
@@ -3309,8 +4333,16 @@ fi
 if [ ! -f "$ONETIME_MARKER" ]; then
 # MOK enrollment (if staged)
 if [[ -f /var/lib/lamboot/pending-mok.der ]]; then
-    if mokutil --test-key /var/lib/lamboot/pending-mok.der 2>/dev/null | grep -q 'already enrolled'; then
+    # Each list is read in full before it's matched, so the check can't fail
+    # on a SIGPIPE if this script ever gains pipefail (the installer's own MOK
+    # check did, on a 22 KB `mokutil --db`).
+    if grep -q 'already enrolled' <<< "$(mokutil --test-key /var/lib/lamboot/pending-mok.der 2>/dev/null)"; then
         echo "MOK already enrolled; removing staged cert"
+        rm -f /var/lib/lamboot/pending-mok.der
+    elif grep -qF "LamBoot Release Signing" <<< "$(mokutil --db 2>/dev/null)"; then
+        # Shim trusts firmware db too; enrolling would only stop the next
+        # boot at MokManager.
+        echo "LamBoot signing cert already in firmware db; no MOK enrollment needed, removing staged cert"
         rm -f /var/lib/lamboot/pending-mok.der
     else
         PW=$(openssl rand -hex 8)
@@ -3409,7 +4441,7 @@ UNIT_EOF
 
     # Enable: create the .wants/ symlink directly (we can't call systemctl
     # against the chroot reliably)
-    ln -sf "../../../usr/lib/systemd/system/lamboot-first-boot.service" \
+    ln -sf "${SYSTEMD_UNIT_DIR_BASE}/lamboot-first-boot.service" \
         "${wants_dir}/lamboot-first-boot.service" 2>/dev/null || true
 
     emit_event first_boot_script_staged install \
@@ -3459,7 +4491,7 @@ install_mark_success_service() {
         # multi-user.target.wants/.
         local wants="${OPT_ROOT}/etc/systemd/system/multi-user.target.wants"
         mkdir -p "$wants"
-        ln -sf "../../../usr/lib/systemd/system/lamboot-mark-success.service" \
+        ln -sf "${SYSTEMD_UNIT_DIR_BASE}/lamboot-mark-success.service" \
             "${wants}/lamboot-mark-success.service" 2>/dev/null \
             || warn "Failed to enable lamboot-mark-success.service via wants symlink"
         detail "Enabled lamboot-mark-success.service via wants/ symlink (chroot mode)"
@@ -3503,7 +4535,7 @@ install_kernel_hook_tool() {
     # systemd kernel-install plugin (90-lamboot.install calls it). Install it
     # whenever either mechanism is present. Only genuinely irrelevant when the
     # host has neither — no automatic kernel-event integration at all.
-    if [ ! -d /etc/kernel/postinst.d ] && [ ! -d "$KERNEL_INSTALL_DIR" ]; then
+    if [ ! -d "${OPT_ROOT}/etc/kernel/postinst.d" ] && [ ! -d "$KERNEL_INSTALL_DIR" ]; then
         detail "No kernel-event mechanism (postinst.d or kernel-install) — skipping lamboot-kernel-hook"
         return 0
     fi
@@ -3517,14 +4549,52 @@ install_kernel_hook_tool() {
             return 0
         }
 
-    run "install kernel hook tool" install -m 755 -- "$src" /usr/local/bin/lamboot-kernel-hook \
+    run "install kernel hook tool" install -Dm 755 -- "$src" "${OPT_ROOT}${KERNEL_HOOK_TOOL}" \
         || warn "Failed to install lamboot-kernel-hook"
     ok "Installed lamboot-kernel-hook"
 }
 
+# lamboot-trust-rotate keeps the trust log on the ESP bounded. The
+# mark-success unit runs it after each good boot, so it goes wherever that
+# unit does.
+readonly TRUST_ROTATE_TOOL="/usr/local/bin/lamboot-trust-rotate"
+readonly TRUST_ARCHIVE_DIR="/var/log/lamboot"
+install_trust_rotate_tool() {
+    has_systemd || return 0
+    local src
+    src=$(find_dist_file "../tools/lamboot-trust-rotate" 2>/dev/null) \
+        || src=$(find_dist_file "lamboot-trust-rotate" 2>/dev/null) \
+        || {
+            warn "lamboot-trust-rotate not found in the install tree; the trust log on the ESP won't be trimmed"
+            return 0
+        }
+    run "install trust-log rotation" install -Dm 755 -- "$src" "${OPT_ROOT}${TRUST_ROTATE_TOOL}" \
+        || { warn "Failed to install lamboot-trust-rotate"; return 0; }
+    detail "Installed lamboot-trust-rotate"
+}
+
+# The tool always goes. The archives are logs: --keep-logs keeps them.
+remove_trust_rotate() {
+    local f="${OPT_ROOT}${TRUST_ROTATE_TOOL}"
+    if [ -e "$f" ]; then
+        run "remove ${TRUST_ROTATE_TOOL}" rm -f -- "$f" || warn "Failed to remove ${TRUST_ROTATE_TOOL}"
+        detail "Removed: ${TRUST_ROTATE_TOOL}"
+    fi
+    (( OPT_KEEP_LOGS )) && return 0
+    local a
+    for a in "${OPT_ROOT}${TRUST_ARCHIVE_DIR}"/boot-trust.*.log; do
+        [ -f "$a" ] || continue
+        run "remove ${a#"$OPT_ROOT"}" rm -f -- "$a" || warn "Failed to remove ${a#"$OPT_ROOT"}"
+    done
+    if ! (( OPT_DRY_RUN )); then
+        rmdir "${OPT_ROOT}${TRUST_ARCHIVE_DIR}" 2>/dev/null || true
+    fi
+    return 0
+}
+
 install_debian_kernel_hooks() {
     # Only install on Debian/Ubuntu-style systems with /etc/kernel/postinst.d/
-    if [ ! -d /etc/kernel/postinst.d ]; then
+    if [ ! -d "${OPT_ROOT}/etc/kernel/postinst.d" ]; then
         detail "No /etc/kernel/postinst.d/, skipping Debian kernel hooks"
         return 0
     fi
@@ -3537,11 +4607,679 @@ install_debian_kernel_hooks() {
         || postrm_src=$(find_dist_file "../kernel-hooks/zz-lamboot-postrm" 2>/dev/null) \
         || { detail "postrm hook not found"; return 0; }
 
-    run "install postinst hook" install -m 755 -- "$postinst_src" /etc/kernel/postinst.d/zz-lamboot \
+    run "install postinst hook" install -Dm 755 -- "$postinst_src" "${OPT_ROOT}${DEBIAN_POSTINST_HOOK}" \
         || warn "Failed to install postinst hook"
-    run "install postrm hook" install -m 755 -- "$postrm_src" /etc/kernel/postrm.d/zz-lamboot \
+    run "install postrm hook" install -Dm 755 -- "$postrm_src" "${OPT_ROOT}${DEBIAN_POSTRM_HOOK}" \
         || warn "Failed to install postrm hook"
     ok "Installed Debian/Ubuntu kernel hooks"
+}
+
+# Undo install_debian_kernel_hooks and install_kernel_hook_tool. Left behind,
+# the next kernel package would still run lamboot-kernel-hook and write LamBoot
+# entries onto an ESP LamBoot no longer boots from. Only our own files go: the
+# distro's other postinst.d and postrm.d hooks stay.
+remove_kernel_hooks() {
+    local f
+    for f in "$DEBIAN_POSTINST_HOOK" "$DEBIAN_POSTRM_HOOK" "$KERNEL_HOOK_TOOL"; do
+        [ -e "${OPT_ROOT}${f}" ] || continue
+        run "remove ${f}" rm -f "${OPT_ROOT}${f}" || warn "Failed to remove ${f}"
+        detail "Removed: ${f}"
+    done
+}
+
+# The line lamboot-kernel-hook puts first in every entry it writes. The hook's
+# entries aren't in the install manifest (they appear with each kernel, long
+# after the install), so this is how --remove knows them.
+readonly HOOK_ENTRY_MARK="# Written by lamboot-kernel-hook"
+
+# Remove the entries lamboot-kernel-hook wrote, wherever it wrote them (the
+# ESP, or a /boot LamBoot reads in place). Entries from before the hook marked
+# its files can't be told from the distribution's own, so they stay and are
+# counted for the operator.
+remove_hook_written_entries() {
+    (( OPT_KEEP_ENTRIES )) && return 0
+    local dir f first removed=0
+    for dir in "${ESP}/${BLS_DIR}" "${OPT_ROOT}/boot/${BLS_DIR}"; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/*.conf; do
+            [ -f "$f" ] || continue
+            IFS= read -r first < "$f" || true
+            [ "$first" = "$HOOK_ENTRY_MARK" ] || continue
+            run "remove hook-written entry ${f}" rm -f -- "$f" \
+                || { warn "Failed to remove ${f}"; continue; }
+            detail "Removed: ${f}"
+            removed=$((removed + 1))
+        done
+    done
+    (( removed )) && ok "Removed ${removed} boot entr$( (( removed == 1 )) && echo y || echo ies ) written by LamBoot's kernel hook"
+    return 0
+}
+
+# Undo stage_first_boot_script and what its script leaves. An unfinished
+# first-boot unit left enabled reinstalls LamBoot on the next boot, after the
+# operator removed it.
+remove_first_boot_artifacts() {
+    local unit="lamboot-first-boot.service"
+    local wants="${OPT_ROOT}/etc/systemd/system/multi-user.target.wants/${unit}"
+    if command -v systemctl >/dev/null 2>&1 && ! (( IS_CHROOT )) \
+        && [ -e "${OPT_ROOT}${SYSTEMD_UNIT_DIR_BASE}/${unit}" ]; then
+        run "disable ${unit}" systemctl disable "$unit" 2>/dev/null || true
+    fi
+    local f
+    for f in "$wants" \
+             "${OPT_ROOT}${SYSTEMD_UNIT_DIR_BASE}/${unit}" \
+             "${OPT_ROOT}/etc/lamboot/first-boot-nvram.sh" \
+             "${OPT_ROOT}/var/lib/lamboot/first-boot-done" \
+             "${OPT_ROOT}/var/lib/lamboot/first-boot-attempts" \
+             "${OPT_ROOT}/var/lib/lamboot/pending-mok.der"; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        run "remove ${f#"$OPT_ROOT"}" rm -f -- "$f" || warn "Failed to remove ${f#"$OPT_ROOT"}"
+        detail "Removed: ${f#"$OPT_ROOT"}"
+    done
+    if ! (( OPT_KEEP_LOGS )) && [ -f "${OPT_ROOT}/var/log/lamboot-first-boot.log" ]; then
+        run "remove /var/log/lamboot-first-boot.log" rm -f -- "${OPT_ROOT}/var/log/lamboot-first-boot.log" || true
+    fi
+    if ! (( OPT_DRY_RUN )); then
+        rmdir "${OPT_ROOT}/var/lib/lamboot" 2>/dev/null || true
+        rmdir "${OPT_ROOT}/etc/lamboot" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Withdraw a MOK import of LamBoot's certificate that's still waiting for the
+# next reboot. Left pending, MokManager would offer to enroll the key of a
+# bootloader that's no longer installed. mokutil can only withdraw the whole
+# request, so that's done only when LamBoot's certificate is all it holds.
+revoke_pending_mok_import() {
+    (( IS_CHROOT )) && return 0
+    command -v mokutil >/dev/null 2>&1 || return 0
+    local pending count
+    pending=$(mokutil --list-new 2>/dev/null) || return 0
+    grep -qF "LamBoot Release Signing" <<< "$pending" || return 0
+    count=$(grep -c '^\[key [0-9]*\]' <<< "$pending") || count=0
+    if [ "$count" -gt 1 ]; then
+        warn "A MOK import of LamBoot's certificate is waiting for the next reboot, together with ${count} keys in all. mokutil can only withdraw the whole request, so it's left; decline LamBoot's key in MokManager, or run 'mokutil --revoke-import' and import the others again."
+        return 0
+    fi
+    if run "withdraw the pending MOK import" mokutil --revoke-import; then
+        ok "Withdrew the pending MOK import of LamBoot's certificate"
+    else
+        warn "Couldn't withdraw the pending MOK import; run 'mokutil --revoke-import'"
+    fi
+    return 0
+}
+
+# Take back the layout=bls line normalize_kernel_install_layout added. Only a
+# line carrying the installer's own mark goes: one the operator wrote, or one
+# from an install before the mark existed, is theirs to keep or drop.
+readonly LAYOUT_MARK="# layout=bls set by lamboot-install"
+restore_kernel_install_layout() {
+    local conf="${OPT_ROOT}/etc/kernel/install.conf"
+    [ -f "$conf" ] || return 0
+    if ! grep -qxF "$LAYOUT_MARK" "$conf"; then
+        if grep -qE '^[[:space:]]*layout=bls[[:space:]]*$' "$conf"; then
+            detail "${conf#"$OPT_ROOT"} sets layout=bls without LamBoot's mark; left as it is"
+        fi
+        return 0
+    fi
+    if (( OPT_DRY_RUN )); then
+        msg "  [dry-run] remove layout=bls from ${conf#"$OPT_ROOT"}"
+        return 0
+    fi
+    local tmp="${conf}.lamboot-tmp"
+    if awk -v mark="$LAYOUT_MARK" '
+            $0 == mark { held = 1; next }
+            held && /^[[:space:]]*layout=bls[[:space:]]*$/ { held = 0; next }
+            { held = 0; print }' "$conf" > "$tmp"; then
+        if [ -s "$tmp" ]; then
+            mv -f "$tmp" "$conf"
+        else
+            rm -f "$tmp" "$conf"
+        fi
+        ok "Removed layout=bls from ${conf#"$OPT_ROOT"}"
+    else
+        rm -f "$tmp"
+        warn "Couldn't rewrite ${conf#"$OPT_ROOT"}; it still sets layout=bls"
+    fi
+    return 0
+}
+
+install_arch_pacman_hook() {
+    # Arch drives kernel updates entirely through alpm hooks: the `linux` package
+    # drops /boot/vmlinuz-* and /usr/lib/modules/<ver>/vmlinuz, then
+    # 90-mkinitcpio-install.hook rebuilds the initramfs. Nothing in that pipeline
+    # calls `kernel-install`, so 90-lamboot.install never fires and neither does
+    # the distro's own 90-loaderentry.install. Setting layout=bls in
+    # /etc/kernel/install.conf does not help for the same reason. An Arch host
+    # therefore keeps whatever BLS entries existed at install time forever: the
+    # `version` and `title` fields go stale on the first kernel upgrade, and the
+    # .install-manifest sha256s stop matching the kernel actually on the ESP.
+    #
+    # The AUR lamboot-bin package already ships this hook. Hosts installed from a
+    # release tarball or a dev checkout did not get it, which is the gap this
+    # closes.
+    if [ ! -d "${OPT_ROOT}/usr/share/libalpm/hooks" ]; then
+        detail "No /usr/share/libalpm/hooks/, skipping Arch pacman hook"
+        return 0
+    fi
+
+    local src
+    src=$(find_dist_file "pacman-hooks/95-lamboot.hook" 2>/dev/null) \
+        || src=$(find_dist_file "../pacman-hooks/95-lamboot.hook" 2>/dev/null) \
+        || src=""
+    if [ -z "$src" ] && [ -f "${OPT_ROOT}/usr/share/libalpm/hooks/95-lamboot.hook" ]; then
+        # The package (AUR lamboot-bin) installed the hook itself and owns it.
+        detail "95-lamboot.hook already installed by the package"
+        return 0
+    fi
+    [ -n "$src" ] \
+        || {
+            warn "95-lamboot.hook not found in dist — kernel upgrades on this Arch host will NOT refresh LamBoot BLS entries or manifest hashes, so the boot menu will show stale kernel versions and the audit log will report false tamper warnings. This is a packaging defect (pacman-hooks/95-lamboot.hook missing from the build)."
+            PARTIAL_FAILURE=1
+            return 0
+        }
+
+    # The hook execs /usr/bin/lamboot-install. Installing it where that path does
+    # not resolve would fail on every single kernel upgrade, and pacman surfaces
+    # hook failures as transaction errors, so a broken hook is worse than none.
+    if [ ! -x "${OPT_ROOT}/usr/bin/lamboot-install" ]; then
+        warn "Skipping 95-lamboot.hook: it execs /usr/bin/lamboot-install, which is not present. Install LamBoot via the AUR package (lamboot / lamboot-bin), or place lamboot-install at /usr/bin, then re-run --update. Without the hook, kernel upgrades leave BLS entries and manifest hashes stale."
+        return 0
+    fi
+
+    run "install pacman hook" install -Dm 644 -- "$src" \
+        "${OPT_ROOT}/usr/share/libalpm/hooks/95-lamboot.hook" \
+        || { warn "Failed to install 95-lamboot.hook"; PARTIAL_FAILURE=1; return 1; }
+    ok "Installed 95-lamboot.hook pacman hook"
+}
+
+# ---------------------------------------------------------------------------
+# BootOrder guard
+# ---------------------------------------------------------------------------
+# On Debian, Ubuntu and Proxmox, shim-signed and grub-efi-* run grub-install
+# from their postinst on every upgrade while GRUB stays installed, and with
+# debconf grub2/update_nvram=true (the default) grub-install puts GRUB first in
+# BootOrder again. Ubuntu's grub-install also copies its shim over
+# \EFI\BOOT\BOOTX64.EFI. Three countermeasures, installed only when LamBoot is
+# the default (not --no-make-default, not --no-efi-entry, not Proxmox coexist):
+#   1. Debian family: grub2/update_nvram=false, so Debian's grub-efi postinst
+#      passes --no-nvram. The prior value is kept in GRUB_NVRAM_PRIOR and
+#      restored by --remove. Ubuntu's shim-signed and grub-efi-amd64-signed go
+#      through grub-multi-install, which never reads the question, so this alone
+#      isn't enough there.
+#   2. Debian family: an apt DPkg::Post-Invoke hook running
+#      lamboot-bootorder-guard after every dpkg run.
+#   3. Wherever systemd is present: lamboot-bootorder-guard.service runs the same
+#      guard once per boot, for takeovers outside apt (a manual grub-install,
+#      dpkg-reconfigure, another OS, firmware setup).
+# The guard moves the existing LamBoot entry back to the front and, when the
+# install manifest records LamBoot's fallback loader, restores that file if
+# something replaced it. It never creates or deletes an entry and never fails
+# the apt run or the boot.
+readonly GUARD_APT_CONF="/etc/apt/apt.conf.d/99lamboot-bootorder-guard"
+readonly GUARD_TOOL="/usr/local/bin/lamboot-bootorder-guard"
+readonly GUARD_CONF="/etc/lamboot/bootorder-guard.conf"
+readonly GUARD_UNIT="lamboot-bootorder-guard.service"
+readonly GRUB_NVRAM_PRIOR="/etc/lamboot/grub-update-nvram.prior"
+
+is_debian_family() {
+    [ -d "${OPT_ROOT}/etc/apt/apt.conf.d" ] && [ -d "${OPT_ROOT}/var/lib/dpkg" ]
+}
+
+bootorder_guard_wanted() {
+    (( OPT_SET_DEFAULT )) && ! (( OPT_NO_EFI_ENTRY )) && [ -z "$_LAMBOOT_TMP_ESP_MOUNT" ]
+}
+
+# Is the target booted by systemd? The unit directory is the same test the
+# mark-success service relies on.
+has_systemd() {
+    [ -d "$SYSTEMD_UNIT_DIR" ] || [ -d "${OPT_ROOT}/lib/systemd/system" ]
+}
+
+install_bootorder_guard_unit() {
+    local src="$1" dst="${SYSTEMD_UNIT_DIR}/${GUARD_UNIT}"
+    run "install BootOrder guard unit" install -Dm 644 -- "$src" "$dst" \
+        || { warn "Failed to install ${GUARD_UNIT}"; PARTIAL_FAILURE=1; return 1; }
+    if (( IS_CHROOT )); then
+        # Under --root we can't talk to the target's systemd, so enable it the
+        # way systemctl would, with the wants/ symlink.
+        local wants="${OPT_ROOT}/etc/systemd/system/multi-user.target.wants"
+        if (( OPT_DRY_RUN )); then
+            detail "[dry-run] would enable ${GUARD_UNIT} via ${wants}"
+        elif ! { mkdir -p "$wants" && ln -sf "${SYSTEMD_UNIT_DIR_BASE}/${GUARD_UNIT}" "${wants}/${GUARD_UNIT}"; }; then
+            warn "Failed to enable ${GUARD_UNIT} via its wants/ symlink"
+        fi
+    elif command -v systemctl >/dev/null 2>&1; then
+        run "reload systemd" systemctl daemon-reload 2>/dev/null || true
+        run "enable BootOrder guard unit" systemctl enable "$GUARD_UNIT" 2>/dev/null \
+            || { warn "Failed to enable ${GUARD_UNIT}"; PARTIAL_FAILURE=1; }
+    fi
+    ok "Installed boot-time BootOrder guard (${GUARD_UNIT})"
+}
+
+remove_bootorder_guard_unit() {
+    local dst="${SYSTEMD_UNIT_DIR}/${GUARD_UNIT}"
+    local wants="${OPT_ROOT}/etc/systemd/system/multi-user.target.wants/${GUARD_UNIT}"
+    [ -e "$dst" ] || [ -L "$wants" ] || return 0
+    if ! (( IS_CHROOT )) && command -v systemctl >/dev/null 2>&1; then
+        run "disable BootOrder guard unit" systemctl disable "$GUARD_UNIT" 2>/dev/null || true
+    fi
+    if [ -L "$wants" ]; then
+        run "remove ${GUARD_UNIT} wants/ symlink" rm -f "$wants" || true
+    fi
+    if [ -e "$dst" ]; then
+        run "remove ${GUARD_UNIT}" rm -f "$dst" || warn "Failed to remove ${dst}"
+    fi
+    if ! (( IS_CHROOT )) && command -v systemctl >/dev/null 2>&1; then
+        run "reload systemd" systemctl daemon-reload 2>/dev/null || true
+    fi
+}
+
+# Run a debconf tool against the target system (the chroot under --root).
+debconf_run() {
+    if [[ -n "$OPT_ROOT" && "$OPT_ROOT" != "/" ]]; then
+        chroot "$OPT_ROOT" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Print grub2/update_nvram's current value (true/false). Fails when the
+# question doesn't exist, which is the normal state once GRUB's EFI package is
+# purged (nothing then runs grub-install on upgrades).
+grub_update_nvram_get() {
+    local reply
+    command -v debconf-communicate >/dev/null 2>&1 \
+        || [ -x "${OPT_ROOT}/usr/bin/debconf-communicate" ] || return 1
+    reply=$(echo "GET grub2/update_nvram" | DEBIAN_FRONTEND=noninteractive debconf_run debconf-communicate 2>/dev/null)
+    case "$reply" in
+        "0 true"|"0 false") printf '%s' "${reply#0 }" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Print the package that owns grub2/update_nvram (grub-efi-amd64 on amd64).
+grub_update_nvram_owner() {
+    local reply
+    reply=$(echo "METAGET grub2/update_nvram owners" | DEBIAN_FRONTEND=noninteractive debconf_run debconf-communicate 2>/dev/null)
+    case "$reply" in
+        "0 "?*) reply=${reply#0 }; printf '%s' "${reply%%,*}" ;;
+        *) return 1 ;;
+    esac
+}
+
+grub_update_nvram_set() {
+    local owner="$1" value="$2"
+    printf '%s grub2/update_nvram boolean %s\n' "$owner" "$value" \
+        | DEBIAN_FRONTEND=noninteractive debconf_run debconf-set-selections
+}
+
+set_grub_update_nvram_false() {
+    local current owner
+    if ! current=$(grub_update_nvram_get); then
+        detail "debconf grub2/update_nvram not present (GRUB's EFI package isn't installed); nothing to set"
+        return 0
+    fi
+    owner=$(grub_update_nvram_owner) || owner=""
+    [ -n "$owner" ] || { warn "Couldn't find the package that owns debconf grub2/update_nvram; leaving it at ${current}"; return 0; }
+
+    local prior="${OPT_ROOT}${GRUB_NVRAM_PRIOR}"
+    # First install wins, as with .bootorder-backup: after we've set it to
+    # false, recording again would bury the operator's original value.
+    if [ ! -f "$prior" ]; then
+        if (( OPT_DRY_RUN )); then
+            detail "[dry-run] would record debconf grub2/update_nvram=${current} (owner ${owner}) in ${GRUB_NVRAM_PRIOR}"
+        else
+            mkdir -p "$(dirname "$prior")" \
+                && printf 'OWNER=%s\nVALUE=%s\n' "$owner" "$current" > "$prior" \
+                || warn "Couldn't record the prior grub2/update_nvram value; --remove won't restore it"
+        fi
+    fi
+
+    if [ "$current" = false ]; then
+        detail "debconf grub2/update_nvram already false"
+        return 0
+    fi
+    if (( OPT_DRY_RUN )); then
+        msg "  [dry-run] set debconf grub2/update_nvram=false (was ${current}, owner ${owner})"
+        return 0
+    fi
+    if grub_update_nvram_set "$owner" false && [ "$(grub_update_nvram_get)" = false ]; then
+        ok "Set debconf grub2/update_nvram=false so GRUB upgrades don't reorder BootOrder"
+        emit_event bootorder_guard debconf "question=grub2/update_nvram" "was=${current}" "now=false" "owner=${owner}"
+    else
+        warn "Couldn't set debconf grub2/update_nvram=false; the apt hook still restores BootOrder"
+    fi
+}
+
+restore_grub_update_nvram() {
+    local prior="${OPT_ROOT}${GRUB_NVRAM_PRIOR}"
+    [ -f "$prior" ] || return 0
+    local owner value current
+    owner=$(read_keyval_field "$prior" OWNER)
+    value=$(read_keyval_field "$prior" VALUE)
+    case "$value" in true|false) ;; *) value="" ;; esac
+    if [ -n "$owner" ] && [ -n "$value" ] && current=$(grub_update_nvram_get); then
+        if [ "$current" = "$value" ]; then
+            detail "debconf grub2/update_nvram already ${value}"
+        elif (( OPT_DRY_RUN )); then
+            msg "  [dry-run] restore debconf grub2/update_nvram=${value} (now ${current})"
+        elif grub_update_nvram_set "$owner" "$value" && [ "$(grub_update_nvram_get)" = "$value" ]; then
+            ok "Restored debconf grub2/update_nvram=${value}"
+        else
+            # The record is the only copy of the operator's value. Keep it, so
+            # a second --remove (or the operator) can still put it back.
+            warn "Couldn't restore debconf grub2/update_nvram=${value}; it's still ${current}. The value is kept in ${GRUB_NVRAM_PRIOR}. Set it with: echo '${owner} grub2/update_nvram boolean ${value}' | debconf-set-selections"
+            return 0
+        fi
+    fi
+    run "remove ${GRUB_NVRAM_PRIOR}" rm -f "$prior" || true
+}
+
+install_bootorder_guard() {
+    local apt=0 boot=0
+    is_debian_family && apt=1
+    has_systemd && boot=1
+    if ! (( apt || boot )); then
+        detail "Neither apt nor systemd here; no BootOrder guard"
+        return 0
+    fi
+    if [ -n "$_LAMBOOT_TMP_ESP_MOUNT" ]; then
+        # The guard checks LamBoot's files on the ESP before it reorders
+        # anything, so it needs the ESP where the running system mounts it.
+        # This run mounted it under /tmp for itself, and that path is gone
+        # once it exits.
+        warn "The ESP isn't mounted on this system (it was mounted only for this run), so the BootOrder guard can't check it and isn't installed. Mount the ESP permanently and run lamboot-install --update to add it."
+        return 0
+    fi
+    if ! bootorder_guard_wanted; then
+        detail "LamBoot isn't the default boot entry; no BootOrder guard"
+        remove_bootorder_guard
+        return 0
+    fi
+
+    local tool_src conf_src="" unit_src=""
+    tool_src=$(find_dist_file "../tools/lamboot-bootorder-guard" 2>/dev/null) \
+        || tool_src=$(find_dist_file "lamboot-bootorder-guard" 2>/dev/null) \
+        || tool_src=""
+    if (( apt )); then
+        conf_src=$(find_dist_file "apt-hooks/99lamboot-bootorder-guard" 2>/dev/null) \
+            || conf_src=$(find_dist_file "../apt-hooks/99lamboot-bootorder-guard" 2>/dev/null) \
+            || conf_src=""
+    fi
+    if (( boot )); then
+        unit_src=$(find_dist_file "systemd/${GUARD_UNIT}" 2>/dev/null) \
+            || unit_src=$(find_dist_file "../systemd/${GUARD_UNIT}" 2>/dev/null) \
+            || unit_src=""
+    fi
+    if [ -z "$tool_src" ] || { (( apt )) && [ -z "$conf_src" ]; } || { (( boot )) && [ -z "$unit_src" ]; }; then
+        warn "lamboot-bootorder-guard, its apt hook or its systemd unit isn't in dist; another bootloader's upgrade can make it the default again. This is a packaging defect."
+        PARTIAL_FAILURE=1
+    else
+        # Paths in the settings file are as the running system sees them, so
+        # strip --root's prefix from the ESP mountpoint.
+        local esp_target="${ESP#"${OPT_ROOT%/}"}" loaders
+        loaders=$(nvram_loader_rels | tr '\n' ' ')
+        loaders=${loaders% }
+        run "install BootOrder guard" install -Dm 755 -- "$tool_src" "${OPT_ROOT}${GUARD_TOOL}" \
+            || { warn "Failed to install ${GUARD_TOOL}"; PARTIAL_FAILURE=1; }
+        if (( OPT_DRY_RUN )); then
+            detail "[dry-run] would write ${GUARD_CONF} (ESP=${esp_target} LABEL=${LAMBOOT_LABEL} LOADERS=${loaders})"
+        else
+            mkdir -p "${OPT_ROOT}/etc/lamboot" && {
+                printf '# Written by lamboot-install; removed by lamboot-install --remove.\n'
+                printf 'ESP=%s\nLABEL=%s\nMANIFEST=%s\nLOADERS=%s\n' \
+                    "$esp_target" "$LAMBOOT_LABEL" "$MANIFEST_PATH" "$loaders"
+            } > "${OPT_ROOT}${GUARD_CONF}" \
+                || { warn "Failed to write ${GUARD_CONF}"; PARTIAL_FAILURE=1; }
+        fi
+        if (( apt )); then
+            run "install apt BootOrder hook" install -Dm 644 -- "$conf_src" "${OPT_ROOT}${GUARD_APT_CONF}" \
+                || { warn "Failed to install ${GUARD_APT_CONF}"; PARTIAL_FAILURE=1; }
+            ok "Installed apt BootOrder guard (${GUARD_APT_CONF})"
+        fi
+        (( boot )) && install_bootorder_guard_unit "$unit_src"
+    fi
+
+    (( apt )) && set_grub_update_nvram_false
+    return 0
+}
+
+remove_bootorder_guard() {
+    local f
+    remove_bootorder_guard_unit
+    for f in "$GUARD_APT_CONF" "$GUARD_CONF" "$GUARD_TOOL"; do
+        [ -e "${OPT_ROOT}${f}" ] || continue
+        run "remove ${f}" rm -f "${OPT_ROOT}${f}" || warn "Failed to remove ${f}"
+    done
+    restore_grub_update_nvram
+}
+
+# ---------------------------------------------------------------------------
+# Shim refresh
+# ---------------------------------------------------------------------------
+# Under Secure Boot, LamBoot's entry starts LamBoot's own copy of the
+# distribution's shim, \EFI\LamBoot\shimx64.efi. A shim update replaces the
+# distribution's copy and leaves LamBoot's at the old version until the next
+# --update, and once the new shim has run from the distribution's own entry and
+# raised the machine's SBAT level, firmware can refuse the old one. So wherever
+# LamBoot's entry starts its shim copy, a hook runs lamboot-install
+# --refresh-shim after the distribution's shim changes: On the Debian family an
+# apt hook after every dpkg run, since shim-signed's postinst updates the shim
+# on the ESP through grub-install while GRUB is installed (without GRUB nothing
+# updates or runs that shim, so LamBoot's copy stays valid); elsewhere a systemd path unit watching that shim, which shim-x64
+# writes to the ESP directly on Fedora and RHEL. Both run
+# /usr/bin/lamboot-install, where LamBoot's packages put it.
+readonly SHIM_REFRESH_APT_CONF="/etc/apt/apt.conf.d/99lamboot-shim-refresh"
+readonly SHIM_REFRESH_PATH_UNIT="lamboot-shim-refresh.path"
+readonly SHIM_REFRESH_SERVICE="lamboot-shim-refresh.service"
+# The hash of a distribution shim the db check turned down, so a hook that runs
+# after every dpkg run warns about it once, not every time. --refresh-shim runs
+# on the live system, where db is asked, so the tests move this rather than
+# use --root.
+SHIM_REFRESH_REFUSED="/var/lib/lamboot/shim-refresh.refused"
+
+# Whether LamBoot's entry starts LamBoot's shim copy. When there's no entry to
+# read, or efibootmgr's listing has no loader path in it (under --root),
+# whether this run set the shim chain up.
+shim_refresh_wanted() {
+    local entry loader=""
+    [ -f "${ESP}/${EFI_DIR}/shimx64.efi" ] || return 1
+    entry=$(find_lamboot_entry)
+    [ -n "$entry" ] && loader=$(efi_entry_loader "$entry")
+    if [ -n "$loader" ]; then
+        [ "${loader,,}" = '\efi\lamboot\shimx64.efi' ]
+        return
+    fi
+    (( SECURE_BOOT )) && [ -n "$SHIM_SOURCE" ] && ! (( OPT_NO_SHIM ))
+}
+
+install_shim_refresh_hooks() {
+    if ! shim_refresh_wanted; then
+        remove_shim_refresh_hooks
+        return 0
+    fi
+    local apt=0
+    is_debian_family && apt=1
+    if ! (( apt )) && ! has_systemd; then
+        detail "Neither apt nor systemd here; lamboot-install --update refreshes LamBoot's copy of shim"
+        return 0
+    fi
+    # As with the pacman hook: A hook that runs a missing program does nothing.
+    if [ ! -x "${OPT_ROOT}/usr/bin/lamboot-install" ]; then
+        warn "LamBoot's copy of shim won't follow shim updates: The refresh hook runs /usr/bin/lamboot-install, which isn't installed. Install LamBoot's package, or place lamboot-install at /usr/bin and re-run --update. Until then, run lamboot-install --update after each shim update."
+        return 0
+    fi
+    if (( apt )); then
+        local conf="${OPT_ROOT}${SHIM_REFRESH_APT_CONF}"
+        if (( OPT_DRY_RUN )); then
+            detail "[dry-run] would write ${SHIM_REFRESH_APT_CONF}"
+        elif mkdir -p "$(dirname "$conf")" && printf '%s\n' \
+            '// Installed by lamboot-install; removed by lamboot-install --remove.' \
+            "// After every dpkg run, copy the distribution's shim over LamBoot's copy when" \
+            '// it has changed and firmware db will load it. It never fails the apt run.' \
+            'DPkg::Post-Invoke { "if [ -x /usr/bin/lamboot-install ]; then /usr/bin/lamboot-install --refresh-shim --quiet || true; fi"; };' \
+            > "$conf"; then
+            ok "Installed apt shim refresh hook (${SHIM_REFRESH_APT_CONF})"
+        else
+            warn "Failed to install ${SHIM_REFRESH_APT_CONF}"
+            PARTIAL_FAILURE=1
+        fi
+        return 0
+    fi
+    install_shim_refresh_units
+}
+
+install_shim_refresh_units() {
+    local path_unit="${SYSTEMD_UNIT_DIR}/${SHIM_REFRESH_PATH_UNIT}"
+    local service="${SYSTEMD_UNIT_DIR}/${SHIM_REFRESH_SERVICE}"
+    # The unit watches the shim where the running system mounts the ESP, so
+    # --root's prefix comes off, and a run that mounted the ESP for itself
+    # has no such path to give it.
+    if [ -z "$DISTRO_SHIM" ] || [ -n "$_LAMBOOT_TMP_ESP_MOUNT" ]; then
+        if [ -f "$path_unit" ]; then
+            detail "Keeping ${SHIM_REFRESH_PATH_UNIT}: This run found no distribution shim to watch instead"
+        else
+            warn "LamBoot's copy of shim won't follow shim updates: This run found no distribution shim on the ESP, as the running system mounts it, for ${SHIM_REFRESH_PATH_UNIT} to watch. Run lamboot-install --update after each shim update."
+        fi
+        return 0
+    fi
+    local watched="${DISTRO_SHIM#"${OPT_ROOT%/}"}"
+    if (( OPT_DRY_RUN )); then
+        detail "[dry-run] would install ${SHIM_REFRESH_PATH_UNIT} watching ${watched}"
+        return 0
+    fi
+    if ! mkdir -p "$SYSTEMD_UNIT_DIR" || ! printf '%s\n' \
+        '[Unit]' \
+        "Description=Watch the distribution's shim for LamBoot" \
+        'Documentation=https://lamco.ai/products/lamboot/docs/' \
+        '# Installed by lamboot-install where LamBoot'"'"'s entry starts its copy of shim;' \
+        '# removed by lamboot-install --remove.' \
+        '' \
+        '[Path]' \
+        "PathChanged=${watched}" \
+        "Unit=${SHIM_REFRESH_SERVICE}" \
+        '' \
+        '[Install]' \
+        'WantedBy=paths.target' > "$path_unit" \
+        || ! printf '%s\n' \
+        '[Unit]' \
+        "Description=Refresh LamBoot's copy of shim" \
+        'Documentation=https://lamco.ai/products/lamboot/docs/' \
+        '# Copies the distribution'"'"'s shim over LamBoot'"'"'s copy when it has changed' \
+        '# and firmware db will load it. Started by lamboot-shim-refresh.path.' \
+        'ConditionFirmware=uefi' \
+        'ConditionPathExists=/usr/bin/lamboot-install' \
+        '' \
+        '[Service]' \
+        'Type=oneshot' \
+        'ExecStart=/usr/bin/lamboot-install --refresh-shim --quiet' > "$service"; then
+        warn "Failed to install ${SHIM_REFRESH_PATH_UNIT}"
+        PARTIAL_FAILURE=1
+        return 0
+    fi
+    if (( IS_CHROOT )); then
+        local wants="${OPT_ROOT}/etc/systemd/system/paths.target.wants"
+        if ! { mkdir -p "$wants" && ln -sf "${SYSTEMD_UNIT_DIR_BASE}/${SHIM_REFRESH_PATH_UNIT}" "${wants}/${SHIM_REFRESH_PATH_UNIT}"; }; then
+            warn "Failed to enable ${SHIM_REFRESH_PATH_UNIT} via its wants/ symlink"
+        fi
+    elif command -v systemctl >/dev/null 2>&1; then
+        run "reload systemd" systemctl daemon-reload 2>/dev/null || true
+        run "enable shim refresh path unit" systemctl enable --now "$SHIM_REFRESH_PATH_UNIT" 2>/dev/null \
+            || { warn "Failed to enable ${SHIM_REFRESH_PATH_UNIT}"; PARTIAL_FAILURE=1; }
+    fi
+    ok "Installed ${SHIM_REFRESH_PATH_UNIT} watching ${watched}"
+}
+
+remove_shim_refresh_hooks() {
+    local path_unit="${SYSTEMD_UNIT_DIR}/${SHIM_REFRESH_PATH_UNIT}"
+    local wants="${OPT_ROOT}/etc/systemd/system/paths.target.wants/${SHIM_REFRESH_PATH_UNIT}"
+    local live=0 units=0 f
+    ! (( IS_CHROOT )) && command -v systemctl >/dev/null 2>&1 && live=1
+    [ -e "$path_unit" ] && units=1
+    if (( units && live )); then
+        run "disable shim refresh path unit" systemctl disable --now "$SHIM_REFRESH_PATH_UNIT" 2>/dev/null || true
+    fi
+    for f in "$wants" "$path_unit" "${SYSTEMD_UNIT_DIR}/${SHIM_REFRESH_SERVICE}" \
+        "${OPT_ROOT}${SHIM_REFRESH_APT_CONF}" "${OPT_ROOT}${SHIM_REFRESH_REFUSED}"; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        run "remove ${f}" rm -f "$f" || warn "Failed to remove ${f}"
+    done
+    if (( units && live )); then
+        run "reload systemd" systemctl daemon-reload 2>/dev/null || true
+    fi
+}
+
+# --refresh-shim. It reads nothing from the dist files, so the lamboot-install a
+# package put at /usr/bin does it whatever release installed LamBoot.
+do_refresh_shim() {
+    detect_arch
+    detect_chroot
+    detect_firmware_mode
+    find_esp
+    local shim_dst="${ESP}/${EFI_DIR}/shimx64.efi"
+    if [ ! -f "$shim_dst" ]; then
+        detail "LamBoot has no copy of shim on ${ESP}; nothing to refresh"
+        return 0
+    fi
+    if ! find_distro_shim; then
+        detail "No distribution shim on ${ESP}; LamBoot's copy stays as it is"
+        return 0
+    fi
+    if ! needs_update "$SHIM_SOURCE" "$shim_dst"; then
+        detail "LamBoot's copy of shim matches ${SHIM_SOURCE}"
+        return 0
+    fi
+
+    local refused="${OPT_ROOT}${SHIM_REFRESH_REFUSED}" offered="$SHIM_SOURCE" hash
+    hash=$(file_sha256 "$offered")
+    if [ -f "$refused" ] && [ "$(cat "$refused" 2>/dev/null)" = "$hash" ]; then
+        detail "${offered} is the shim the db check turned down before; LamBoot's copy stays as it is"
+        return 0
+    fi
+    # LamBoot's copy exists, so this never clears SHIM_SOURCE: It's the offered
+    # shim, another the distribution provides that db trusts, or LamBoot's copy.
+    vet_shim_against_db "$shim_dst"
+    if ! (( OPT_DRY_RUN )); then
+        if [ "$SHIM_SOURCE" != "$offered" ]; then
+            mkdir -p "$(dirname "$refused")" && printf '%s\n' "$hash" > "$refused" \
+                || warn "Couldn't record ${SHIM_REFRESH_REFUSED}; the next refresh warns again"
+        elif [ -f "$refused" ]; then
+            rm -f "$refused"
+        fi
+    fi
+    if [ "$SHIM_SOURCE" = "$shim_dst" ] || ! needs_update "$SHIM_SOURCE" "$shim_dst"; then
+        return 0
+    fi
+
+    atomic_copy "$SHIM_SOURCE" "$shim_dst" \
+        || { warn "Couldn't copy ${SHIM_SOURCE} over LamBoot's copy of shim"; PARTIAL_FAILURE=1; return 0; }
+    (( OPT_DRY_RUN )) && return 0
+    manifest_rehash "${EFI_DIR}/shimx64.efi" "$shim_dst" \
+        || warn "Couldn't record the new shim in the install manifest; the BootOrder guard leaves BootOrder alone until lamboot-install --update"
+    ok "Refreshed LamBoot's copy of shim from ${SHIM_SOURCE}"
+    # MokManager is signed with the shim it ships with; keep the pair together.
+    local mm
+    for mm in mmx64.efi mmaa64.efi; do
+        [ -f "$(dirname "$SHIM_SOURCE")/${mm}" ] || continue
+        atomic_copy "$(dirname "$SHIM_SOURCE")/${mm}" "${ESP}/${EFI_DIR}/${mm}" \
+            && manifest_rehash "${EFI_DIR}/${mm}" "${ESP}/${EFI_DIR}/${mm}" \
+            || warn "Couldn't refresh ${mm} beside LamBoot's copy of shim"
+    done
+    emit_event shim_refreshed refresh_shim "source=${SHIM_SOURCE}" "sha256=$(file_sha256 "$shim_dst")"
+
+    # A shim that starts its second stage under another name needs LamBoot
+    # there too, as install_secure_boot_chain places it.
+    local loader
+    loader=$(detect_shim_default_loader "$SHIM_SOURCE")
+    [ -n "$loader" ] && [ ! -f "${ESP}/${EFI_DIR}/${loader}" ] || return 0
+    if atomic_copy "${ESP}/${EFI_DIR}/$(efi_binary)" "${ESP}/${EFI_DIR}/${loader}"; then
+        manifest_rehash "${EFI_DIR}/${loader}" "${ESP}/${EFI_DIR}/${loader}" || true
+        ok "The new shim starts ${loader}, so LamBoot is placed there too"
+    else
+        warn "The new shim starts ${loader}, and LamBoot couldn't be placed there: Run lamboot-install --update"
+        PARTIAL_FAILURE=1
+    fi
 }
 
 # v0.11.19 — On a plain systemd-kernel-install distro where `kernel-install
@@ -3567,7 +5305,7 @@ normalize_kernel_install_layout() {
         return 0
     fi
     mkdir -p "$(dirname "$conf")" 2>/dev/null || true
-    if printf 'layout=bls\n' >> "$conf"; then
+    if printf '%s\nlayout=bls\n' "$LAYOUT_MARK" >> "$conf"; then
         ok "Set layout=bls in ${conf} (native kernel-install was using 'other')"
     else
         warn "Failed to write ${conf}; native kernel-install may keep using layout=other"
@@ -3601,6 +5339,8 @@ relabel_selinux_files() {
         /usr/lib/systemd/system/lamboot-first-boot.service \
         /usr/lib/kernel/install.d/90-lamboot.install \
         /usr/local/bin/lamboot-kernel-hook \
+        /usr/local/bin/lamboot-bootorder-guard \
+        /usr/local/bin/lamboot-trust-rotate \
         >/dev/null 2>&1 || true
     detail "restorecon: relabeled installed files for SELinux"
 }
@@ -3609,6 +5349,7 @@ phase7_systemd_integration() {
     msg "Phase 7: Systemd integration..."
 
     install_mark_success_service
+    install_trust_rotate_tool
 
     # PATH C coexist: GRUB chainloads us; we don't drive the kernel-load
     # flow on this host, so the kernel-install plugin and Debian
@@ -3621,8 +5362,12 @@ phase7_systemd_integration() {
         install_kernel_install_plugin
         install_kernel_hook_tool
         install_debian_kernel_hooks
+        install_arch_pacman_hook
         normalize_kernel_install_layout
     fi
+
+    install_bootorder_guard
+    install_shim_refresh_hooks
 
     relabel_selinux_files
 }
@@ -3812,10 +5557,28 @@ phase8_verify() {
         # FUTURE coverage: an ongoing kernel-event hook must be present so
         # newly-installed kernels get entries automatically (not just the
         # ones backfilled today).
-        if [ -f "${KERNEL_INSTALL_DIR}/90-lamboot.install" ] \
-           || [ -f "/etc/kernel/postinst.d/zz-lamboot" ] \
+        # On Arch the kernel-install plugin is NOT coverage: pacman drives kernel
+        # updates through alpm hooks and never invokes kernel-install, so
+        # 90-lamboot.install can be present and still never run. Require the alpm
+        # hook there instead, or this check reports success on a host whose BLS
+        # entries will silently go stale at the next `pacman -Syu`.
+        local kernel_hook_ok=0
+        if [ -d "${OPT_ROOT}/usr/share/libalpm/hooks" ]; then
+            [ -f "${OPT_ROOT}/usr/share/libalpm/hooks/95-lamboot.hook" ] && kernel_hook_ok=1
+        elif [ -f "${KERNEL_INSTALL_DIR}/90-lamboot.install" ] \
+           || [ -f "${OPT_ROOT}/etc/kernel/postinst.d/zz-lamboot" ] \
            || [ "$NATIVE_ENTRY_MANAGER" = "proxmox-boot-tool" ]; then
+            kernel_hook_ok=1
+        fi
+
+        if (( kernel_hook_ok )); then
             ok "Future kernels covered (kernel-event hook installed: ${NATIVE_ENTRY_MANAGER})"
+        elif [ -d "${OPT_ROOT}/usr/share/libalpm/hooks" ]; then
+            warn "No pacman hook installed — pacman never calls kernel-install, so FUTURE kernel upgrades will leave BLS entries and manifest hashes stale (the menu will show the old kernel version and the audit log will report false tamper warnings)."
+            emit_event kernel_hook_missing verify \
+                "manager=pacman" \
+                "remedy=install /usr/share/libalpm/hooks/95-lamboot.hook (shipped by the AUR package, or re-run --update with lamboot-install at /usr/bin)"
+            PARTIAL_FAILURE=1
         else
             warn "No kernel-event hook installed — FUTURE kernel installs may not get boot entries."
             emit_event kernel_hook_missing verify \
@@ -3836,6 +5599,34 @@ phase8_verify() {
     if [ -f "${KERNEL_INSTALL_DIR}/90-lamboot.install" ]; then
         ok "90-lamboot.install kernel-install plugin"
     fi
+    if is_debian_family && bootorder_guard_wanted && ! (( OPT_DRY_RUN )); then
+        if [ -f "${OPT_ROOT}${GUARD_APT_CONF}" ] && [ -x "${OPT_ROOT}${GUARD_TOOL}" ] \
+           && [ -f "${OPT_ROOT}${GUARD_CONF}" ]; then
+            ok "apt BootOrder guard installed"
+        else
+            warn "apt BootOrder guard missing; a GRUB or shim upgrade can make GRUB the default again"
+            emit_event bootorder_guard_missing verify "guard=apt" \
+                "remedy=re-run lamboot-install --update from a complete release tree"
+            PARTIAL_FAILURE=1
+        fi
+    fi
+    if has_systemd && bootorder_guard_wanted && ! (( OPT_DRY_RUN )); then
+        if [ -f "${SYSTEMD_UNIT_DIR}/${GUARD_UNIT}" ] && [ -x "${OPT_ROOT}${GUARD_TOOL}" ] \
+           && [ -f "${OPT_ROOT}${GUARD_CONF}" ]; then
+            if (( IS_CHROOT )) || ! command -v systemctl >/dev/null 2>&1 \
+               || systemctl is-enabled "$GUARD_UNIT" >/dev/null 2>&1; then
+                ok "boot-time BootOrder guard installed"
+            else
+                warn "${GUARD_UNIT} is installed but not enabled; a takeover outside apt won't be undone"
+                PARTIAL_FAILURE=1
+            fi
+        else
+            warn "boot-time BootOrder guard missing; a takeover outside apt won't be undone"
+            emit_event bootorder_guard_missing verify "guard=boot" \
+                "remedy=re-run lamboot-install --update from a complete release tree"
+            PARTIAL_FAILURE=1
+        fi
+    fi
 
     msg ""
     if (( errors == 0 )); then
@@ -3851,7 +5642,7 @@ phase8_verify() {
         current_label=$(efibootmgr 2>/dev/null | grep "^Boot${current_default}" | sed 's/^Boot[0-9A-Fa-f]*[* ] //') || true
         if [ -n "$current_label" ] && ! echo "$current_label" | grep -qi 'lamboot'; then
             msg "Preserved existing default bootloader: ${current_label}"
-            msg "To make LamBoot the default later: lamboot-install --update (without --no-make-default)"
+            msg "To make LamBoot the default later: lamboot-install --update --make-default"
         fi
     fi
     if (( OPT_PROXMOX_HOST )) && ! (( OPT_PROXMOX_HOST_REPLACE_GRUB )); then
@@ -4033,29 +5824,42 @@ do_remove() {
     # Remove UEFI boot entry
     if ! (( OPT_NO_EFI_ENTRY )) && ! (( IS_CHROOT )); then
         local bootnum
-        bootnum=$(find_lamboot_entry)
-        if [ -n "$bootnum" ]; then
-            run "remove UEFI boot entry Boot${bootnum}" \
-                efibootmgr -b "$bootnum" -B --quiet \
-                || warn "Failed to remove UEFI boot entry Boot${bootnum}"
-            ok "Removed UEFI boot entry Boot${bootnum}"
-        fi
+        while IFS= read -r bootnum; do
+            [ -n "$bootnum" ] || continue
+            if run "remove UEFI boot entry Boot${bootnum}" \
+                efibootmgr -b "$bootnum" -B --quiet; then
+                ok "Removed UEFI boot entry Boot${bootnum}"
+            else
+                warn "Failed to remove UEFI boot entry Boot${bootnum}"
+            fi
+        done < <(find_lamboot_entries)
 
         # Two-phase rollback: if install recorded the pre-LamBoot BootOrder,
-        # restore it so removal returns NVRAM to its exact prior state. The
-        # marker was captured BEFORE LamBoot mutated BootOrder (and strips our
-        # own bootnum), so it names only entries that predate us — safe to
-        # restore verbatim. The marker file itself is deleted unconditionally in
-        # the directory cleanup below, so it is removed even under --no-efi-entry.
+        # put that order back. The marker was captured BEFORE LamBoot mutated
+        # BootOrder (and strips our own bootnum), but the firmware's entries
+        # may have changed since, so it's read against the current list (see
+        # bootorder_to_restore). The marker file itself is deleted
+        # unconditionally in the directory cleanup below, so it is removed even
+        # under --no-efi-entry.
         local bo_marker="${ESP}/${EFI_DIR}/.bootorder-backup"
         if [ -f "$bo_marker" ] && [ -d /sys/firmware/efi/efivars ]; then
-            local prior
+            local prior restore
             prior=$(tr -d ' \n' < "$bo_marker" 2>/dev/null)
-            if [ -n "$prior" ]; then
-                run "restore prior BootOrder ${prior}" \
-                    efibootmgr --bootorder "$prior" --quiet \
-                    && ok "Restored pre-install BootOrder: ${prior}" \
-                    || warn "Could not restore prior BootOrder (entries may have changed since install)"
+            restore=""
+            [ -n "$prior" ] && restore=$(bootorder_to_restore "$prior")
+            if [ -n "$restore" ]; then
+                if run "restore BootOrder ${restore}" \
+                    efibootmgr --bootorder "$restore" --quiet; then
+                    if [ "$restore" = "$(printf '%s' "$prior" | tr 'a-f' 'A-F')" ]; then
+                        ok "Restored pre-install BootOrder: ${restore}"
+                    else
+                        ok "Restored BootOrder: ${restore} (recorded at install: ${prior}; entries added or deleted since are accounted for)"
+                    fi
+                else
+                    warn "Could not restore BootOrder ${restore}"
+                fi
+            elif [ -n "$prior" ]; then
+                warn "Could not read the firmware's boot entries; BootOrder is left as it is (recorded at install: ${prior})"
             fi
         fi
     fi
@@ -4114,6 +5918,21 @@ do_remove() {
 
     run "remove kernel-install plugin" \
         rm -f "${KERNEL_INSTALL_DIR}/90-lamboot.install" 2>/dev/null || true
+    run "remove pacman hook" \
+        rm -f "${OPT_ROOT}/usr/share/libalpm/hooks/95-lamboot.hook" 2>/dev/null || true
+    remove_kernel_hooks
+    remove_hook_written_entries
+    restore_kernel_install_layout
+    # The BootOrder guard (apt hook, boot-time unit, settings) and the debconf
+    # grub2/update_nvram value it set.
+    remove_bootorder_guard
+    remove_shim_refresh_hooks
+    revoke_pending_mok_import
+    remove_first_boot_artifacts
+    remove_trust_rotate
+    remove_lamboot_efi_variables
+    remove_other_installer_copies
+    run "remove ${NO_DEFAULT_MARKER}" rm -f -- "${OPT_ROOT}${NO_DEFAULT_MARKER}" 2>/dev/null || true
 
     # Remove runtime-generated forensic logs from reports/. These files are
     # written by LamBoot at boot time (see lamboot-core/src/{bootlog,report}.rs),
@@ -4157,6 +5976,8 @@ do_remove() {
     # even in a preview run, leaving the install unremovable on a real re-run.
     run "remove install manifest" rm -f "${ESP}/${MANIFEST_PATH}" || true
 
+    remove_esp_side_files
+
     # Clean up the now-empty LamBoot subdirectories (bottom-up; rmdir no-ops on
     # non-empty dirs). Skipped entirely under --dry-run so a preview never
     # mutates the ESP tree.
@@ -4166,9 +5987,40 @@ do_remove() {
             [ -d "${lb_dir}/${d}" ] && rmdir "${lb_dir}/${d}" 2>/dev/null || true
         done
         rmdir "$lb_dir" 2>/dev/null || true
+        # The entries directory and its parent, when LamBoot's entries were the
+        # only thing in them. Another loader's entries keep both.
+        rmdir "${ESP}/${BLS_DIR}" 2>/dev/null || true
+        rmdir "${ESP}/$(dirname "$BLS_DIR")" 2>/dev/null || true
+        if [ -d "$lb_dir" ]; then
+            local left
+            left=$(ls -A "$lb_dir" 2>/dev/null | tr '\n' ' ')
+            warn "Left in ${EFI_DIR}, because the installer didn't put them there: ${left}"
+        fi
     fi
 
     ok "LamBoot removed."
+}
+
+# Files beside the manifest's that the installer and the bootloader write and
+# the manifest doesn't list: the policy template written next to a kept
+# policy.toml, the copy made before the watchdog-period rewrite, and the trust
+# log, which the bootloader appends to at /loader/boot-trust.log (or under
+# reports/ on firmware that needs it there). --keep-logs keeps the logs.
+# Backups an operator made by hand (other *.bak-* names) are theirs and stay.
+remove_esp_side_files() {
+    local lb_dir="${ESP}/${EFI_DIR}" f
+    for f in "${lb_dir}/policy.toml.new" "${lb_dir}/policy.toml.bak-watchdog-period"; do
+        [ -f "$f" ] || continue
+        run "remove ${f#"${ESP}/"}" rm -f -- "$f" || warn "Failed to remove ${f#"${ESP}/"}"
+    done
+    if (( OPT_KEEP_LOGS )); then
+        return 0
+    fi
+    for f in "${ESP}/$(dirname "$BLS_DIR")/boot-trust.log" "${lb_dir}/reports/trust.log"; do
+        [ -f "$f" ] || continue
+        run "remove ${f#"${ESP}/"}" rm -f -- "$f" || warn "Failed to remove ${f#"${ESP}/"}"
+    done
+    return 0
 }
 
 # ============================================================================
@@ -4188,12 +6040,6 @@ do_remove() {
 readonly PROXMOX_GRUB_CUSTOM_FILE="/etc/grub.d/40_custom"
 readonly PROXMOX_GRUB_BEGIN_MARK="### BEGIN lamboot-install --proxmox-host ###"
 readonly PROXMOX_GRUB_END_MARK="### END lamboot-install --proxmox-host ###"
-# Reserved for the v0.12+ dpkg-divert step that swaps /EFI/PROXMOX/grubx64.efi
-# with lambootx64.efi so Proxmox's shim chainloads LamBoot directly. v0.11.0
-# stops short of that — `--replace-grub` ships the BLS-generation + cmdline-sync
-# pieces but keeps the 40_custom chainload menuentry as the entry point.
-# shellcheck disable=SC2034  # planned use in v0.12
-readonly PROXMOX_GRUB_DIVERT_PATH="/usr/share/grub/x86_64-efi/lamboot-divert-installed"
 readonly PROXMOX_KERNEL_CMDLINE="/etc/kernel/cmdline"
 readonly PROXMOX_CMDLINE_SYNC_SCRIPT="/etc/kernel/install.d/00-lamboot-cmdline-sync"
 readonly PROXMOX_DEFAULT_GRUB="/etc/default/grub"
@@ -4885,6 +6731,30 @@ proxmox_enable_units() {
     fi
 }
 
+# Undo proxmox_install_marker and proxmox_install_observability. While the
+# marker exists the trigger runs lamboot-install --refresh after every kernel
+# install, which would write LamBoot's entries back after a removal. No
+# Debian package of ours ships these paths, so on Proxmox they're ours alone.
+proxmox_remove_observability() {
+    if [[ -z "$OPT_ROOT" || "$OPT_ROOT" == "/" ]] && command -v systemctl >/dev/null 2>&1; then
+        run "disable lamboot-host-sampler.timer" systemctl disable --now lamboot-host-sampler.timer 2>/dev/null || true
+        run "disable lamboot-bls-amend.service" systemctl disable lamboot-bls-amend.service 2>/dev/null || true
+    fi
+    local f
+    for f in /etc/systemd/system/timers.target.wants/lamboot-host-sampler.timer \
+             /etc/systemd/system/multi-user.target.wants/lamboot-bls-amend.service \
+             /usr/lib/systemd/system/lamboot-host-sampler.timer \
+             /usr/lib/systemd/system/lamboot-host-sampler.service \
+             /usr/lib/systemd/system/lamboot-bls-amend.service \
+             /usr/bin/lamboot-host-sampler \
+             /etc/kernel/postinst.d/zzzz-lamboot-proxmox \
+             /etc/lamboot/proxmox-host.conf; do
+        [ -e "${OPT_ROOT}${f}" ] || [ -L "${OPT_ROOT}${f}" ] || continue
+        run "remove ${f}" rm -f "${OPT_ROOT}${f}" || warn "Failed to remove ${f}"
+        detail "Removed: ${f}"
+    done
+}
+
 phase7b_proxmox_hooks() {
     # v0.11.13: PATH C and PATH A both get the observability stack + marker.
     # cmdline-sync stays PATH-A-only because GRUB-cmdline parsing only
@@ -5067,6 +6937,12 @@ docs/proxmox-host-install/research/INDEX.md for the path framework):
                     preserved. Skips binary install, NVRAM ops, and
                     verification. Called by the kernel hooks after each
                     kernel install.
+  --refresh-shim    Hook callback mode (not for direct operator use): when
+                    LamBoot's entry starts LamBoot's copy of shim, copy the
+                    distribution's shim over it once it has changed, after the
+                    same firmware db check an install makes. Changes nothing
+                    else. Run by an apt hook (Debian family) or a systemd path
+                    unit (elsewhere) after the distribution's shim changes.
   --repair-bls      Force-rebuild the ESP BLS entries: re-derive
                     /etc/kernel/cmdline from /etc/default/grub, OVERWRITE every
                     entry, and prune entries for removed kernels. This is the
@@ -5124,9 +7000,9 @@ parse_options() {
         case "$1" in
             --esp)          [ -n "${2:-}" ] || die "--esp requires a path argument"; OPT_ESP="$2"; shift ;;
             --no-efi-entry) OPT_NO_EFI_ENTRY=1; OPT_NO_EFI_ENTRY_EXPLICIT=1 ;;
-            --set-default)    OPT_SET_DEFAULT=1 ;;
-            --no-make-default) OPT_SET_DEFAULT=0 ;;
-            --make-default)   OPT_SET_DEFAULT=1 ;;
+            --set-default)    OPT_SET_DEFAULT=1; OPT_SET_DEFAULT_EXPLICIT=1 ;;
+            --no-make-default) OPT_SET_DEFAULT=0; OPT_SET_DEFAULT_EXPLICIT=1 ;;
+            --make-default)   OPT_SET_DEFAULT=1; OPT_SET_DEFAULT_EXPLICIT=1 ;;
             --fallback)     OPT_FALLBACK=1; OPT_FALLBACK_EXPLICIT=1 ;;
             --no-fallback)  OPT_FALLBACK=0; OPT_FALLBACK_EXPLICIT=1 ;;
             --replace-fallback) OPT_REPLACE_FALLBACK=1 ;;
@@ -5166,7 +7042,7 @@ parse_options() {
             --keep-logs)    OPT_KEEP_LOGS=1 ;;
             --quiet)        OPT_QUIET=1 ;;
             --verbose)      OPT_VERBOSE=1 ;;
-            --replace)      OPT_REPLACE=1; OPT_SET_DEFAULT=1 ;;
+            --replace)      OPT_REPLACE=1; OPT_SET_DEFAULT=1; OPT_SET_DEFAULT_EXPLICIT=1 ;;
             --signed)       OPT_SIGNED=1 ;;
             --no-shim)      OPT_NO_SHIM=1 ;;
             --no-mok)       OPT_NO_MOK=1 ;;
@@ -5187,6 +7063,7 @@ parse_options() {
             --proxmox-host)            OPT_PROXMOX_HOST=1 ;;
             --replace-grub)            OPT_PROXMOX_HOST=1; OPT_PROXMOX_HOST_REPLACE_GRUB=1 ;;
             --refresh)                 OPT_REFRESH=1 ;;
+            --refresh-shim)            OPT_REFRESH_SHIM=1 ;;
             # Force-rebuild ESP BLS entries (re-derive cmdline, overwrite all,
             # prune removed). Routes through the refresh short-circuit.
             --repair-bls)              OPT_REPAIR_BLS=1; OPT_REFRESH=1; OPT_PROXMOX_HOST=1 ;;
@@ -5208,6 +7085,13 @@ parse_options() {
         (( OPT_UPDATE ))      && die "--remove and --update are mutually exclusive."
     fi
     (( OPT_QUIET && OPT_VERBOSE )) && die "--quiet and --verbose are mutually exclusive."
+
+    # An earlier install chose not to make LamBoot the default; without a new
+    # choice on this run, keep to it.
+    if ! (( OPT_REMOVE )) && ! (( OPT_SET_DEFAULT_EXPLICIT )) \
+        && [ -e "${OPT_ROOT}${NO_DEFAULT_MARKER}" ]; then
+        OPT_SET_DEFAULT=0
+    fi
 
     # v0.11.0 — Proxmox-host mode behavior modifiers.
     #
@@ -5239,6 +7123,12 @@ parse_options() {
         (( OPT_REMOVE ))  && die "--refresh and --remove are mutually exclusive."
         (( OPT_UPDATE ))  && die "--refresh and --update are mutually exclusive."
         (( OPT_REPLACE )) && die "--refresh and --replace are mutually exclusive."
+    fi
+    if (( OPT_REFRESH_SHIM )); then
+        (( OPT_REMOVE ))  && die "--refresh-shim and --remove are mutually exclusive."
+        (( OPT_UPDATE ))  && die "--refresh-shim and --update are mutually exclusive."
+        (( OPT_REPLACE )) && die "--refresh-shim and --replace are mutually exclusive."
+        (( OPT_REFRESH )) && die "--refresh-shim and --refresh are mutually exclusive."
     fi
 
     # v0.11.9 — auto-enable --fallback under --root.
@@ -5317,9 +7207,96 @@ run_phase() {
     fi
 }
 
+# Other copies of lamboot-install on this system, one per line: files named
+# lamboot-install in the usual directories that are this tool (by its header
+# line) and aren't the file now running. A hand install from a tarball years
+# ago leaves one in /usr/local/sbin, which root's PATH searches before
+# /usr/bin, so after the package is installed the operator's shell still runs
+# the old script while the units and hooks run the packaged one by path.
+other_installer_copies() {
+    local self d f real seen=" "
+    self=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null) || self=""
+    for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin; do
+        f="${OPT_ROOT}${d}/lamboot-install"
+        [ -f "$f" ] || continue
+        real=$(readlink -f -- "$f" 2>/dev/null) || real="$f"
+        [ "$real" = "$self" ] && continue
+        # Where /usr/sbin is a link to /usr/bin (Arch, Fedora), one file has
+        # two names; it's one copy.
+        case "$seen" in *" ${real} "*) continue ;; esac
+        seen="${seen}${real} "
+        sed -n '2p' "$f" 2>/dev/null | grep -q '^# lamboot-install ' || continue
+        printf '%s\n' "$f"
+    done
+}
+
+installer_copy_version() {
+    sed -n 's/^\(readonly \)\{0,1\}LAMBOOT_VERSION="\([^"]*\)".*/\2/p' "$1" 2>/dev/null | head -1
+}
+
+# Say so when another, different lamboot-install would be found first.
+warn_other_installer_copies() {
+    local f v
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        v=$(installer_copy_version "$f")
+        [ "$v" = "$LAMBOOT_VERSION" ] && continue
+        warn "Another lamboot-install is installed at ${f#"$OPT_ROOT"} (version ${v:-unknown}; this one is ${LAMBOOT_VERSION}). If that directory comes first on PATH, 'lamboot-install' runs the old one. Remove it, or call this one by its full path."
+    done < <(other_installer_copies)
+    return 0
+}
+
+# On --remove, take away the copies under /usr/local. Those are hand installs;
+# a copy in /usr/bin or /usr/sbin belongs to a package and is the package
+# manager's to remove.
+remove_other_installer_copies() {
+    local f
+    while IFS= read -r f; do
+        case "${f#"$OPT_ROOT"}" in
+            /usr/local/*) ;;
+            *) continue ;;
+        esac
+        run "remove ${f#"$OPT_ROOT"}" rm -f -- "$f" || warn "Failed to remove ${f#"$OPT_ROOT"}"
+        detail "Removed: ${f#"$OPT_ROOT"}"
+    done < <(other_installer_copies)
+    return 0
+}
+
+# LamBoot's own EFI variables: boot state, crash counter, the last entry and
+# the rest, all under LamBoot's vendor GUID. --remove left them behind (eight
+# on VM 372), and a later install then started from the old machine state, a
+# stale crash counter included. Variables under other GUIDs (the Boot Loader
+# Interface ones, ShimRetainProtocol) belong to interfaces LamBoot shares and
+# are left alone. Under --root the variables on hand are the host's, not the
+# target's.
+readonly LAMBOOT_EFI_VENDOR_GUID="4c414d42-4f4f-5400-0000-000000000001"
+LAMBOOT_EFIVARS_DIR="/sys/firmware/efi/efivars"
+remove_lamboot_efi_variables() {
+    [[ -z "$OPT_ROOT" ]] && ! (( IS_CHROOT )) || return 0
+    [ -d "$LAMBOOT_EFIVARS_DIR" ] || return 0
+    local var n=0
+    for var in "$LAMBOOT_EFIVARS_DIR"/LamBoot*-"$LAMBOOT_EFI_VENDOR_GUID"; do
+        [ -e "$var" ] || continue
+        if (( OPT_DRY_RUN )); then
+            msg "  [dry-run] delete EFI variable $(basename "$var")"
+            continue
+        fi
+        # efivarfs marks variables immutable; the flag has to go first.
+        chattr -i "$var" 2>/dev/null || true
+        if rm -f -- "$var" 2>/dev/null; then
+            n=$((n + 1))
+        else
+            warn "Couldn't delete EFI variable $(basename "$var")"
+        fi
+    done
+    (( n > 0 )) && detail "Removed ${n} LamBoot EFI variable(s)"
+    return 0
+}
+
 main() {
     parse_options "$@"
     resolve_target_paths
+    (( OPT_REMOVE )) || warn_other_installer_copies
 
     # v0.11.2 — Consult capcheck JSON if provided. May imply --signed and
     # may abort on critical quirks. Runs BEFORE the protocol event so the
@@ -5351,6 +7328,7 @@ main() {
         if is_proxmox_host; then
             run_phase proxmox_grub_remove proxmox_remove_menuentry
             run_phase proxmox_cmdline_sync_remove proxmox_remove_cmdline_sync
+            run_phase proxmox_observability_remove proxmox_remove_observability
             run_phase proxmox_update_grub proxmox_update_grub
         fi
         _emit_done
@@ -5362,6 +7340,12 @@ main() {
     # way after every Proxmox kernel install/remove.
     if (( OPT_REFRESH )); then
         run_phase refresh proxmox_do_refresh
+        _emit_done
+        exit $(( PARTIAL_FAILURE ? EXIT_PARTIAL : EXIT_OK ))
+    fi
+
+    if (( OPT_REFRESH_SHIM )); then
+        run_phase refresh_shim do_refresh_shim
         _emit_done
         exit $(( PARTIAL_FAILURE ? EXIT_PARTIAL : EXIT_OK ))
     fi
@@ -5430,6 +7414,7 @@ main() {
     fi
 
     run_phase uefi_entry  phase6_efi_boot_entry
+    record_default_choice
     run_phase systemd     phase7_systemd_integration
 
     # PATH A: install the cmdline-sync hook that re-runs us in

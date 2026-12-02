@@ -59,7 +59,7 @@ use crate::{
 
 /// Backend tag surfaced via `FsBackend::tag()`. Update lockstep with the Cargo
 /// dep version — exact-pinned `=0.1.0`, same discipline as `XFS_BACKEND_TAG`.
-pub(crate) const EXFAT_BACKEND_TAG: BackendTag = "lamexfat@0.1.0";
+pub(crate) const EXFAT_BACKEND_TAG: BackendTag = concat!("lamexfat@", env!("LAMBOOT_DEP_LAMEXFAT"));
 
 /// A mounted exFAT volume. Generic over the [`BlockSource`] beneath it:
 /// `BlockIoSource` for a whole partition.

@@ -37,6 +37,20 @@ SBAT_CSV="dist/sbat.csv"
 DIST_DIR="dist/EFI/LamBoot"
 DB_CERT="keys/db.crt"
 
+# The db cert was reissued on 2026-06-21 with the same key and the LLC's name
+# (O=Lamco Development LLC). Hosts that enrolled LamBoot's cert from 0.16.5 or
+# earlier hold the April cert (O=Lamco Development), and firmware matches a db
+# entry against the signing certificate, so a binary signed only with the new
+# cert is refused there ("Access Denied" in OVMF, measured 2026-10-15). Every
+# binary therefore carries a second signature made with the archived cert.
+# LAMBOOT_SINGLE_CERT=1 skips it for a dev build that will never meet such a host.
+LEGACY_DB_CERT="keys-archive/pre-llc-rename/db.crt"
+if [ "${LAMBOOT_SINGLE_CERT:-0}" = "1" ]; then
+    echo "WARNING: LAMBOOT_SINGLE_CERT=1, signing with $DB_CERT only." >&2
+    echo "         Hosts that enrolled the pre-rename cert will refuse these binaries." >&2
+    LEGACY_DB_CERT=""
+fi
+
 # Use session-unlocked key if available, else fall back to the encrypted one
 if [ -n "${LAMBOOT_SIGN_KEY:-}" ] && [ -f "$LAMBOOT_SIGN_KEY" ]; then
     DB_KEY="$LAMBOOT_SIGN_KEY"
@@ -57,6 +71,40 @@ if [ ! -f "$DB_CERT" ]; then
     echo "ERROR: signing cert not found at $DB_CERT" >&2
     exit 1
 fi
+
+if [ -n "$LEGACY_DB_CERT" ]; then
+    if [ ! -f "$LEGACY_DB_CERT" ]; then
+        echo "ERROR: pre-rename cert not found at $LEGACY_DB_CERT" >&2
+        echo "       Without it, hosts that enrolled LamBoot's cert from 0.16.5 or" >&2
+        echo "       earlier refuse the binaries. Set LAMBOOT_SINGLE_CERT=1 only for" >&2
+        echo "       a dev build you will not deploy to such a host." >&2
+        exit 1
+    fi
+    # Both certs must carry the db key's public half, or the second signature
+    # would be made with a key the cert doesn't certify.
+    if [ "$(openssl x509 -in "$DB_CERT" -noout -pubkey)" != \
+         "$(openssl x509 -in "$LEGACY_DB_CERT" -noout -pubkey)" ]; then
+        echo "ERROR: $DB_CERT and $LEGACY_DB_CERT certify different keys." >&2
+        exit 1
+    fi
+fi
+
+# sign_pe IN OUT: Sign with the current cert, then add the pre-rename signature,
+# then check that each cert verifies the result.
+sign_pe() {
+    sbsign --key "$DB_KEY" --cert "$DB_CERT" "$1" --output "$2"
+    if [ -n "$LEGACY_DB_CERT" ]; then
+        sbsign --key "$DB_KEY" --cert "$LEGACY_DB_CERT" "$2" --output "$2.second"
+        mv "$2.second" "$2"
+    fi
+    local cert
+    for cert in "$DB_CERT" $LEGACY_DB_CERT; do
+        if ! sbverify --cert "$cert" "$2" >/dev/null 2>&1; then
+            echo "ERROR: sbverify against $cert failed on $2" >&2
+            exit 1
+        fi
+    done
+}
 
 # Resolve which objcopy to use for SBAT-section addition. GNU objcopy
 # corrupts UEFI PE binaries when adding sections; llvm-objcopy handles
@@ -110,6 +158,36 @@ sys.exit(1)
 PYEOF
 }
 
+# sign_with_sbat IN OUT: sign_pe, with the .sbat section embedded first when
+# there is a csv. Shim refuses an image that has no .sbat, whoever signed it,
+# so a module signed without one loads with Secure Boot off and is rejected
+# under shim. The modules ride on LamBoot's entry: they're built, versioned and
+# revoked with it.
+sign_with_sbat() {
+    local src="$1" out="$2"
+    if [ ! -f "$SBAT_CSV" ]; then
+        sign_pe "$src" "$out"
+        return
+    fi
+    local work padded size
+    work=$(mktemp --suffix=.efi)
+    padded=$(mktemp)
+    cp "$src" "$work"
+    cp "$SBAT_CSV" "$padded"
+    size=$(stat -c %s "$SBAT_CSV" 2>/dev/null || stat -f %z "$SBAT_CSV")
+    truncate -s $(( (size + 511) / 512 * 512 )) "$padded"
+    "$objcopy_bin" --add-section .sbat="$padded" \
+            --set-section-flags .sbat=contents,alloc,load,readonly,data \
+            "$work"
+    rm -f "$padded"
+    sign_pe "$work" "$out"
+    rm -f "$work"
+    if ! assert_sbat_section "$out"; then
+        echo "ERROR: .sbat section missing or empty in $out" >&2
+        exit 1
+    fi
+}
+
 SIGNED_BOOTLOADERS=()
 for arch in x86_64 aarch64; do
     BINARY="${ARCH_BINARIES[$arch]}"
@@ -146,7 +224,7 @@ for arch in x86_64 aarch64; do
     # Sign — output to BOTH target/ and dist/ for release packaging
     TARGET_OUTPUT="${BINARY%.efi}-signed.efi"
 
-    sbsign --key "$DB_KEY" --cert "$DB_CERT" "$WORK_BINARY" --output "$TARGET_OUTPUT"
+    sign_pe "$WORK_BINARY" "$TARGET_OUTPUT"
     cp "$TARGET_OUTPUT" "$DIST_OUTPUT"
     echo "[$arch] Signed: $DIST_OUTPUT"
 
@@ -154,11 +232,13 @@ for arch in x86_64 aarch64; do
         rm "$WORK_BINARY"
     fi
 
-    if ! sbverify --cert "$DB_CERT" "$DIST_OUTPUT" >/dev/null 2>&1; then
-        echo "ERROR: sbverify failed on $DIST_OUTPUT" >&2
-        exit 1
-    fi
-    echo "[$arch]   sbverify OK"
+    for cert in "$DB_CERT" $LEGACY_DB_CERT; do
+        if ! sbverify --cert "$cert" "$DIST_OUTPUT" >/dev/null 2>&1; then
+            echo "ERROR: sbverify against $cert failed on $DIST_OUTPUT" >&2
+            exit 1
+        fi
+    done
+    echo "[$arch]   sbverify OK ($DB_CERT${LEGACY_DB_CERT:+, $LEGACY_DB_CERT})"
 
     # Assert the .sbat section is actually present + non-empty. sbverify only
     # checks the Authenticode signature, not section presence — a future tool
@@ -191,7 +271,7 @@ if [ -d "$MODULE_DIR" ]; then
         case "$mod_file" in *-signed.efi) continue;; esac
 
         signed_file="${mod_file%.efi}-signed.efi"
-        sbsign --key "$DB_KEY" --cert "$DB_CERT" "$mod_file" --output "$signed_file"
+        sign_with_sbat "$mod_file" "$signed_file"
         echo "  Signed module: $(basename "$mod_file")"
         SIGNED_COUNT=$((SIGNED_COUNT + 1))
     done
@@ -205,7 +285,9 @@ if [ -d "$DRIVER_DIR" ]; then
         case "$drv_file" in *-signed.efi) continue;; esac
 
         signed_file="${drv_file%.efi}-signed.efi"
-        sbsign --key "$DB_KEY" --cert "$DB_CERT" "$drv_file" --output "$signed_file"
+        # No SBAT here: these are other projects' drivers, kept for local
+        # testing and never shipped, and LamBoot's entry isn't theirs to carry.
+        sign_pe "$drv_file" "$signed_file"
         echo "  Signed driver: $(basename "$drv_file")"
         SIGNED_COUNT=$((SIGNED_COUNT + 1))
     done
@@ -224,7 +306,9 @@ for b in "${SIGNED_BOOTLOADERS[@]}"; do
     echo "  Bootloader: $b ($sz bytes)"
 done
 echo "  Modules/drivers signed: $SIGNED_COUNT"
-echo "  Signed with: $DB_CERT ($(openssl x509 -in "$DB_CERT" -noout -subject | sed 's/^subject=//'))"
+for cert in "$DB_CERT" $LEGACY_DB_CERT; do
+    echo "  Signed with: $cert ($(openssl x509 -in "$cert" -noout -subject | sed 's/^subject=//'))"
+done
 echo ""
 echo "For installation on an SB-enabled target:"
 echo "  lamboot-install --signed"

@@ -29,7 +29,7 @@ All production certs use this subject structure, with `CN` varying per key:
 ```
 C=US
 ST=IL
-O=Lamco Development
+O=Lamco Development LLC
 OU=LamBoot
 CN=<per-key, see below>
 emailAddress=office@lamco.io
@@ -42,6 +42,21 @@ emailAddress=office@lamco.io
 | db  | `LamBoot Release Signing Key 2026` |
 
 The db `CN` includes the year so that key rotation is self-documenting: the 2029 rotation produces `LamBoot Release Signing Key 2029`, and logs/MOK lists clearly show which generation signed what.
+
+> **`O` rename (2026-06-21):** the organization is `Lamco Development LLC` (the legal
+> entity), matching the eventual EV cert and the shim-review "embedded cert matches the
+> org" check. The **db** cert was re-issued on 2026-06-21 with this subject — same key,
+> same passphrase, new self-signed cert (leaf code-signing: `CA:FALSE`,
+> `KeyUsage=digitalSignature`, `EKU=codeSigning`). The prior db cert (`O=Lamco
+> Development`) is archived at `keys-archive/pre-llc-rename/`. **PK and KEK still carry
+> the pre-rename `O=Lamco Development`** (their offline keys were not regenerated); update
+> them to the LLC name the next time those keys are touched.
+>
+> Firmware matches a db entry against the signing certificate, not the key, so a host
+> that enrolled the prior cert (LamBoot 0.16.5 or earlier) refuses a binary signed only
+> with the reissued one. From 0.17.0, `tools/sign-lamboot.sh` signs every binary with
+> both certs and fails if `keys-archive/pre-llc-rename/db.crt` is missing. Keep that
+> cert for as long as any supported host may still hold it in db or MokList.
 
 ---
 

@@ -8,12 +8,12 @@
 
 **[Website](https://lamco.ai/products/lamboot/)** · **[Documentation](https://lamco.ai/products/lamboot/docs/)** · **[Install](https://lamco.ai/products/lamboot/install/)** · **[Repository](https://github.com/lamco-admin/lamboot)** · by **[Lamco Development LLC](https://lamco.ai/about/)**
 
-LamBoot is a UEFI bootloader for Linux targeting hypervisor-managed VM environments (Proxmox in particular) and homelab / desktop systems. Eight clean architectural layers across 62 modules, ~21,200 lines of Rust. Graphical menu with mouse. BLS + UKI + `kernel-install` done right. Host-side fleet monitoring without an in-guest agent. A verifiable Secure Boot posture with a JSON trust-evidence log written to the ESP on every boot.
+LamBoot is a UEFI bootloader for Linux targeting hypervisor-managed VM environments (Proxmox in particular) and homelab / desktop systems. Eight clean architectural layers across 67 modules, ~23,100 lines of Rust. Graphical menu with mouse. BLS + UKI + `kernel-install` done right. Host-side fleet monitoring without an in-guest agent. A verifiable Secure Boot posture with a JSON trust-evidence log written to the ESP on every boot.
 
-**Native filesystem reading, a verifiable Secure Boot posture, and a machine-checked architecture.** LamBoot reads ext4, btrfs, FAT, XFS, exFAT, and ZFS boot pools natively and read-only (FAT and XFS on LVM included), plus a read-only media stack (EROFS, ISO 9660, SquashFS, cramfs, romfs, UDF), so the kernel-load path no longer leans on firmware filesystem drivers or `BS->LoadImage`, and a separate `/boot` is sourced in place rather than mirrored onto the ESP. Every new backend is read-only by construction — there is no write path, and the ESP writer only ever targets FAT. Its 62-module core is organized into an 8-layer dependency DAG enforced on every commit — dependencies flow one direction, by construction. Every image-authentication decision is written to a JSON trust-evidence log on the ESP, and the shim 15.8 `ShimLock`-uninstall failure mode that blocked stock `/boot` on ext4 under Secure Boot is structurally unreachable. Pop!_OS / systemd-boot-discoverable-EFI auto-discovery is first-class. See [lamco.ai/products/lamboot/](https://lamco.ai/products/lamboot/) for the roadmap and documentation.
+**Native filesystem reading, a verifiable Secure Boot posture, and a machine-checked architecture.** LamBoot reads ext4, btrfs, FAT, XFS, exFAT, and ZFS boot pools natively and read-only (FAT and XFS on LVM included), plus a read-only media stack (EROFS, ISO 9660, SquashFS, cramfs, romfs, UDF), so the kernel-load path no longer leans on firmware filesystem drivers or `BS->LoadImage`, and a separate `/boot` is sourced in place rather than mirrored onto the ESP. Every new backend is read-only by construction — there is no write path, and the ESP writer only ever targets FAT. Its 67-module core is organized into an 8-layer dependency DAG enforced on every commit — dependencies flow one direction, by construction. Every image-authentication decision is written to a JSON trust-evidence log on the ESP, and the shim 15.8 `ShimLock`-uninstall failure mode that blocked stock `/boot` on ext4 under Secure Boot is structurally unreachable. Pop!_OS / systemd-boot-discoverable-EFI auto-discovery is first-class. See [lamco.ai/products/lamboot/](https://lamco.ai/products/lamboot/) for the roadmap and documentation.
 
-- **Current version:** 0.16.5 (June 2026)
-- **Binary size:** ~1.05 MB (x86_64; native ext4/btrfs/FAT/XFS/exFAT/ZFS + media readers + goblin-free PE loader compiled in)
+- **Current version:** 0.17.0 (October 2026)
+- **Binary size:** ~1.2 MB (x86_64; native ext4/btrfs/FAT/XFS/exFAT/ZFS + media readers + goblin-free PE loader compiled in)
 - **Platforms:** x86_64 UEFI, aarch64 UEFI
 - **License:** MIT OR Apache-2.0
 - **Architecture:** 8 layers, codified — see [`docs/ARCHITECTURE-LAYERS.md`](docs/ARCHITECTURE-LAYERS.md)
@@ -27,12 +27,12 @@ LamBoot is a UEFI bootloader for Linux targeting hypervisor-managed VM environme
 | 🧱 **Clean architecture** | Eight layers, each with a single job. Every module declares its layer and dependencies flow one direction — checked on every commit by a CI gate against a machine-readable layer map. Contribute in an afternoon. |
 | 🏭 **Proxmox-native** | Host-side VM boot-health monitoring via NVRAM — no agent in the guest. First Linux bootloader with fleet ops as a first-class concern. |
 | ⚖️ **Modern Linux boot** | BLS Type 1 with UAPI.10 version sort. UKI first-class. LoadFile2 initrd (kernel 5.7+). kernel-install + postinst hooks. No GRUB scripting. |
-| 🖱️ **Graphical menu with a mouse** | Double-buffered GOP renderer, full pointer support, no flicker. Serial console fallback. Unique among Rust bootloaders. |
-| 🦀 **Memory-safe Rust** | `#![no_std]`, every `unsafe` block documented. 62 modules, ~21,200 lines of Rust — a fraction of GRUB's C, with native filesystem reading no other small bootloader has. |
+| 🖱️ **Graphical menu with a mouse** | Double-buffered GOP renderer, full pointer support, no flicker. Serial console fallback. |
+| 🦀 **Memory-safe Rust** | `#![no_std]`, every `unsafe` block documented. 68 modules, about 24,500 lines of Rust: a fraction of GRUB's C. It reads `/boot` where it lives, on ext4, btrfs, XFS, ZFS and LVM, with read-only code compiled into the loader. |
 | 📝 **Auditable Secure Boot** | JSON trust-evidence log on `\loader\boot-trust.log` — every image-authentication decision recorded. Threat model documents what LamBoot can and cannot verify. |
 | 🧪 **Crash-loop recovery** | NVRAM state machine with automatic fallback entry selection, systemd-bless-boot compatible. |
 
-**Posture (v0.16.5):**
+**Posture (v0.17.0):**
 - **Ships now:** native read-only ext4, btrfs, FAT, XFS, exFAT, and ZFS boot-pool read backends (FAT and XFS on LVM included; XFS also inside an `.iso` loopback region), a native read-only media stack (EROFS, ISO 9660, SquashFS, cramfs, romfs, UDF), a parser-free native PE loader (no `goblin`) with a native -> firmware `BS->LoadImage` fallback, native trust chain, read-in-place `/boot` (no ESP kernel mirror), GPT + MBR + BlockIO-only partition discovery (BIOS-installed `msdos`-table disks included), bootloader-side NVRAM self-install of the `LamBoot` boot entry, BLS multi-FS discovery, signing pipeline, SecurityOverride (Path F), trust-evidence log, install-script hardening, Proxmox integration, BLS+UKI handling. Every new backend is read-only by construction. The previous shim 15.8 `ShimLock`-uninstall failure on stock `/boot` ext4 under Secure Boot is structurally unreachable on the kernel-load path.
 - **Pop!_OS / systemd-boot-discoverable-EFI** kernels and recovery entries are auto-discovered.
 - Not shim-review approved yet (parallel track).
@@ -81,7 +81,7 @@ troubleshooting). The in-repo documents below are the source for those pages.
 ### Homelab (Secure Boot off)
 
 ```bash
-tar xzf lamboot-0.16.5-x86_64.tar.gz && cd lamboot-0.16.5
+tar xzf lamboot-0.17.0-x86_64.tar.gz && cd lamboot-0.17.0
 sudo ./lamboot-install
 # Reboot → pick "LamBoot" from firmware boot menu
 ```
@@ -97,7 +97,7 @@ sudo ./lamboot-install --signed
 
 ```bash
 # On host
-cp lamboot-0.16.5/OVMF_VARS_lamboot.fd /var/lib/vz/images/100/OVMF_VARS_100.fd
+cp lamboot-0.17.0/OVMF_VARS_lamboot.fd /var/lib/vz/images/100/OVMF_VARS_100.fd
 # In VM
 sudo ./lamboot-install --signed --no-mok
 ```
@@ -126,17 +126,16 @@ See the companion repository [github.com/lamco-admin/lamboot-tools](https://gith
 ## Build from source
 
 ```bash
-# Prerequisites
-rustup install nightly
+# Prerequisites: stable Rust. rust-toolchain.toml selects it and both UEFI targets.
 rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
+rustup toolchain install nightly --profile minimal --component rustfmt   # only for cargo fmt
 
 # Build
 ./build.sh
 
 # Output:
-#   dist/EFI/LamBoot/lambootx64.efi     (~1.05 MB, x86_64)
-#   dist/EFI/LamBoot/lambootaa64.efi    (~922 KB, aarch64)
-#   dist/EFI/LamBoot/drivers/*.efi      (GPL EfiFs fallback: ntfs, f2fs, iso9660; xfs/zfs skipped)
+#   dist/EFI/LamBoot/lambootx64.efi     (~1.2 MB, x86_64)
+#   dist/EFI/LamBoot/lambootaa64.efi    (~1.0 MB, aarch64)
 #   dist/EFI/LamBoot/modules/*.efi      (nvme-diag, mem-quick, ...)
 
 # Test in QEMU
@@ -165,7 +164,7 @@ On every boot, LamBoot writes `\loader\boot-trust.log` to the ESP. One JSON obje
 
 ```json
 {"seq":0,"event":"boot_start","verified_via":"","status":"","note":"secure_boot=true"}
-{"seq":1,"event":"driver_loaded","path":"\\EFI\\LamBoot\\drivers\\ext4_x64.efi","verified_via":"shim_mok","status":"Success","note":""}
+{"seq":1,"event":"policy_loaded","path":"/EFI/LamBoot/policy.toml","verified_via":"","status":"SUCCESS","note":""}
 {"seq":2,"event":"boot_attempt","path":"\\EFI\\Linux\\ubuntu-6.11.efi","verified_via":"firmware_db","status":"Success","note":"uki"}
 ```
 
@@ -174,7 +173,7 @@ Read it post-boot from Linux:
 cat /boot/efi/loader/boot-trust.log | jq .
 ```
 
-**No other mainstream bootloader ships this.** See [`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md) for the schema and [`lamboot-core/src/trust_log.rs`](lamboot-core/src/trust_log.rs) for the source.
+**No other bootloader keeps a record of each image-authentication decision.** rEFInd can write an activity log; the others log to the screen. See [`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md) for the schema and [`lamboot-core/src/trust_log.rs`](lamboot-core/src/trust_log.rs) for the source.
 
 ---
 
@@ -240,13 +239,9 @@ fallback_order = ["fedora-6.11.0", "fallback"]
 allowlist = ["\\EFI\\fedora\\*", "\\EFI\\Microsoft\\*"]
 denylist = []
 
-[ui]
-theme = "default"
-font_size = "medium"
-
 [watchdog]
 enabled = true
-grace_seconds = 15
+grace_seconds = 300
 ```
 
 Full reference in [`docs/CONFIGURATION-GUIDE.md`](docs/CONFIGURATION-GUIDE.md).
@@ -352,36 +347,38 @@ media:  EROFS    ISO 9660    SquashFS    cramfs    romfs    UDF
 
 Every native reader is read-only by construction. ZFS is limited to single-disk, mirror, and single-parity RAIDZ1 boot pools (unencrypted); the media mounts are read-only but not yet integrity/trust-root verified.
 
-The GPL EfiFs `*.efi` drivers still ship in the bundle under `\EFI\LamBoot\drivers\` as inert fallback, but the readers above are what actually mount their filesystems — the bundled `xfs_x64.efi` and `zfs_x64.efi` are now **skipped at boot** because the native readers cover those formats. `ntfs_x64.efi`, `f2fs_x64.efi`, and `iso9660_x64.efi` are still firmware-served (a standalone `iso9660` partition still uses the driver, even though the media path reads ISO 9660 natively); LamBoot loads those at startup under the SecurityOverride Path F guard, then reconnects controllers to expose their SimpleFileSystem handles.
+LamBoot ships no third-party filesystem drivers. It still loads a UEFI filesystem driver you put in `\EFI\LamBoot\drivers\`, which is how to reach a filesystem the readers above don't cover (f2fs, NTFS, or a standalone ISO 9660 partition). The `[drivers]` policy in `policy.toml` decides which drivers load, and a driver for a filesystem LamBoot reads itself is skipped, because loading it would shadow the native reader. Under Secure Boot a driver must be signed by a key your firmware or shim trusts. LamBoot loads drivers at startup under the SecurityOverride Path F guard, then reconnects controllers to expose their SimpleFileSystem handles.
 
-**Sources:** [rEFInd](https://www.rodsbooks.com/refind/) (GPL-2.0) and [EfiFs](https://github.com/pbatard/efifs) (GPL-3.0). Distributed as separate binaries under GPL linking exception — LamBoot itself is MIT/Apache-2.0.
+**Earlier releases:** Up to 0.16.5 the bundle included drivers from [rEFInd](https://www.rodsbooks.com/refind/) 0.14.2 (ext2, ext4 and iso9660 under GPL-2.0, btrfs under GPL-3.0-or-later) and [EfiFs](https://github.com/pbatard/efifs) 1.12 (f2fs, ntfs, xfs and zfs under GPL-3.0-or-later), as separate programs that weren't linked into LamBoot. Their complete source is attached to the [0.16.5 release](https://github.com/lamco-admin/lamboot/releases/tag/v0.16.5).
 
 ---
 
 ## Comparison
 
-| | **LamBoot** | GRUB | systemd-boot | rEFInd | sd-boot-rs |
+| | **LamBoot** | GRUB | systemd-boot | rEFInd | Sprout |
 |---|---|---|---|---|---|
 | Language | **Rust** | C | C | C | Rust |
-| Binary | **~1.05 MB** | ~4 MB | ~300 KB | ~1 MB | ~200 KB |
 | Memory-safe | **Yes** | No | No | No | Yes |
-| GUI | **Yes + mouse** | No | Text | Yes + icons | No |
-| BLS | **Full** | Partial | Full | None | Partial |
-| UKI first-class | **Yes** | Wrapper | Yes | No | No |
-| Crash recovery | **NVRAM state machine** | No | Boot counting | No | No |
-| **Trust-evidence log** | **Yes (JSON)** | **No** | **No** | **No** | **No** |
-| Secure Boot | **DB + shim + MOK + SecurityOverride** | Shim | Shim | Shim | Shim |
-| TPM | **PCR 4/5/12** | No | PCR 4/5/8/12 | No | Roadmap |
-| Native FS reading | **ext4/btrfs/FAT/XFS/exFAT/ZFS + media** | Built-in | FAT only | No | No |
-| Proxmox integration | **First-class** | Generic | Generic | Generic | Cloud |
-| x86_64 + aarch64 | **Both** | Both | Both | x86_64 | Both |
-| License | MIT OR Apache-2.0 | GPLv3 | LGPL-2.1+ | GPLv3 | MIT |
+| Menu | **Graphical, with mouse** | Text or themed graphical | Text | Graphical, with icons | Graphical, mouse opt-in |
+| BLS Type 1 | **Yes** | Yes (2.14+) | Yes | No | Yes |
+| UKI | **Yes** (command line only; no addons or profiles yet) | Yes (2.14+) | Yes, with addons and profiles | No | Yes, with profiles |
+| Boot Loader Interface | **Yes** (0.17) | Partial | Reference implementation | `LoaderDevicePartUUID` only | Yes |
+| Crash recovery | **Boot counting, an NVRAM state machine, and recovery inside the loader when an entry fails** | No | Boot counting | No | Boot counting |
+| **Per-image authentication record** | **Yes (JSON on the ESP)** | No | No | Optional activity log | No |
+| Secure Boot | **Certificate in `db`, or shim with MOK** | Shim, signed by distributions | Shim, or own keys | Shim with MOK | Shim with a user-enrolled MOK |
+| TPM measurement | **PCR 4, 5, 12** | Yes, and a TPM2 key protector | Yes; pcrlock support | No | Yes |
+| Filesystems read | **ext4, btrfs, XFS, ZFS, exFAT, FAT, LVM and install media, in Rust, compiled in** | Most, in C (Ubuntu 26.10's signed build drops several) | FAT only | Through separate C drivers | Through separate C drivers |
+| Proxmox integration | **Host-side boot-health monitoring, fleet tools** | None | None | None | None |
+| Architectures | x86_64, aarch64 | Many | x86_64, aarch64, riscv64, loongarch64 | x86_64, aarch64 | x86_64, aarch64 |
+| License | MIT OR Apache-2.0 | GPL-3.0-or-later | LGPL-2.1-or-later | GPL-3.0 (parts BSD) | Apache-2.0 |
+
+Checked against each project's releases on 2026-11-30: GRUB 2.16, systemd v262, rEFInd 0.14.2, Sprout 0.0.31.
 
 ---
 
 ## Development
 
-Prerequisites: Rust nightly + stable, `sbsign`, `llvm-objcopy`, QEMU + OVMF.
+Prerequisites: Rust stable (nightly only for `cargo fmt`), `sbsign`, `llvm-objcopy`, QEMU + OVMF.
 
 ```bash
 # Build
@@ -407,7 +404,9 @@ See [`docs/DEVELOPER-GUIDE.md`](docs/DEVELOPER-GUIDE.md) and [`CONTRIBUTING.md`]
 **LamBoot:** MIT OR Apache-2.0 (dual-licensed).
 See [`LICENSE`](LICENSE), [`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE).
 
-**Bundled filesystem drivers:** GPL-2.0 from the rEFInd project, distributed as separate binaries. See [`LICENSE`](LICENSE) §"Third-party binary notice".
+**Third-party code in the binaries:** Rust crates under their own permissive licences, listed with their notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+**Filesystem drivers:** None ship from 0.17.0 on. Releases up to 0.16.5 bundled GPL drivers from rEFInd 0.14.2 and EfiFs 1.12 as separate programs; their complete source is attached to the [0.16.5 release](https://github.com/lamco-admin/lamboot/releases/tag/v0.16.5).
 
 ---
 

@@ -21,7 +21,7 @@ set -uo pipefail
 FIXTURES_SSH_HOST="${FIXTURES_SSH_HOST:-}"
 FIXTURES_SSH_PATH="${FIXTURES_SSH_PATH:-/var/lib/lamboot-fixtures/ext4-distro}"
 FIXTURES_LOCAL_DIR="${FIXTURES_LOCAL_DIR:-}"
-FIXTURES_BASE_URL="${FIXTURES_BASE_URL:-https://fixtures.lamboot.dev/ext4-distro}"
+FIXTURES_BASE_URL="${FIXTURES_BASE_URL:-https://github.com/lamco-admin/lamboot/releases}"
 FIXTURES_DIR="$(cd "$(dirname "$0")" && pwd)"
 CHECKSUMS="$FIXTURES_DIR/fixtures.sha256"
 

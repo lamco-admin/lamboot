@@ -1,8 +1,30 @@
 # LamBoot Secure Boot & Signing Strategy
 
-**Updated:** 2026-04-05
+**Updated:** 2026-06-19 (shim-review requirements verified; see banner)
+**Original:** 2026-04-05
 
 ---
+
+> **Verified-requirements update (2026-06-19).** The shim-review / Microsoft-signing
+> material in this document (Options 3 and 4, the staging table, the cost line) was
+> verified against primary sources (the shim-review repository, Microsoft's signing
+> requirements v9.0, and accepted and rejected review issues) and partially corrected.
+> Corrections to what is written below:
+> - **shim-review exempts the annual security audit** (the audit applies only to the
+>   Option 4 direct-CA path), so "annual audit" is not a cost of Option 3.
+> - **Reaching shim-review acceptance costs $0.** The EV code-signing cert (~$280/yr,
+>   ongoing) and Microsoft Hardware Dev Center account are required only at the final
+>   `.cab` submission, after acceptance. Azure Trusted Signing and OV / open-source
+>   certs are not accepted.
+> - **Microsoft signing requirements v9.0** (2025-10-20) now mandate `NX_COMPAT`, W^X
+>   sections, page alignment, `EFI_MEMORY_ATTRIBUTE_PROTOCOL`, and a signed `.sbom`
+>   section on the loader.
+> - **Precedent:** non-GRUB loaders do get accepted (iPXE, Trusted Disk), but the only
+>   Rust kernel-loader analog, crdyboot, was rejected for bringing its own trust root
+>   instead of delegating to shim/SBAT. LamBoot's `ShimLock::Verify` delegation is on
+>   the correct side of that line.
+> - **$0 path for controlled fleets:** custom firmware-`db` key enrollment gives
+>   MOK-free Secure Boot on hardware we provision (Proxmox) with no Microsoft cost.
 
 ## Current Status
 
@@ -165,7 +187,7 @@ There is no "partial" Secure Boot. When enabled, ALL EFI binaries must be signed
 
 - Firmware verifies shim (or LamBoot directly if key is in db)
 - Shim verifies bootloader (via db + MOK)
-- Bootloader verifies kernel (optional — LamBoot's `secure.rs` calls ShimLock Verify)
+- Bootloader verifies kernel: on the shim path LamBoot's `secure.rs` calls `ShimLock::Verify` and fails closed (a kernel that does not verify is rejected, not booted); on the direct-firmware path the kernel is handed to firmware `LoadImage`, which verifies it against `db`
 
 ### LamBoot's Three Detection States
 

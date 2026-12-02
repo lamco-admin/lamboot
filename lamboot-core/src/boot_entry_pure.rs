@@ -80,10 +80,8 @@ pub fn parse_load_option_description(bytes: &[u8]) -> Option<String> {
 /// Decode a `BootOrder` variable (array of little-endian `u16`) into numbers.
 #[must_use]
 pub fn decode_boot_order(bytes: &[u8]) -> Vec<u16> {
-    bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect()
+    let (pairs, _) = bytes.as_chunks::<2>();
+    pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect()
 }
 
 /// Encode boot numbers back into a `BootOrder` variable payload.

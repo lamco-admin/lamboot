@@ -67,7 +67,7 @@ Phase 7: Discover Boot Entries
 Phase 8: Crash Loop Check
     If crash_counter >= crash_threshold:
         Try fallback_order entries from policy
-        If no fallback found: fall through to menu
+        If no fallback found: menu with an 8 s countdown to the recovery pick
 
 Phase 9: Interactive Menu
     If GOP available: graphical menu (double-buffered framebuffer)
@@ -81,9 +81,12 @@ Phase 9: Interactive Menu
         F2: Reboot to Firmware Setup (sets OsIndications, cold resets)
         F12: Cold reboot
     If no bootable entries found: show recovery screen with system actions
-    If crash loop detected: disable auto-boot, wait for manual selection
+    If crash loop detected: short countdown to the recovery pick
 
 Phase 10: Boot Handoff
+    An entry that fails to start (load error, or the image comes back with an
+    error) returns to Phase 9 with the entry skipped for the rest of the boot:
+    next fallback_order entry, else the recovery menu, else a held menu
     Record boot entry to NVRAM (LamBootLastEntry, LoaderEntrySelected)
     Write boot report to ESP (\EFI\LamBoot\reports\boot.json)
     If boot-counted entry: decrement tries_left, rename .conf, set LoaderBootCountPath
@@ -160,8 +163,8 @@ not cover. It follows the UEFI DriverBinding pattern:
 
 ```
 1. Read .efi driver file from ESP
-2. Skip drivers whose filesystem is natively covered (e.g. xfs_/zfs_ — the
-   native readers mount those; loading the GPL EfiFs driver here would attach
+2. Skip drivers whose filesystem is natively covered (e.g. xfs_/zfs_: the
+   native readers mount those; loading a firmware driver here would attach
    BY_DRIVER and shadow the native backend)
 3. LoadImage() -> firmware creates image handle
 4. StartImage() -> driver's entry point runs, registers DriverBindingProtocol
@@ -171,8 +174,9 @@ not cover. It follows the UEFI DriverBinding pattern:
 7. New SimpleFileSystem handles appear for supported partitions
 ```
 
-The bundled EfiFs `.efi` drivers still ship as inert fallback, but the native
-in-binary readers are what actually mount ext4/btrfs/XFS/exFAT/ZFS.
+No third-party drivers ship with LamBoot from 0.17.0 on, so this path only runs
+for a driver the operator added. The native in-binary readers are what mount
+ext4/btrfs/XFS/exFAT/ZFS.
 
 ## BLS Entry Sorting
 

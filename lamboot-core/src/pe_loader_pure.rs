@@ -162,6 +162,12 @@ pub struct PeSummary {
     /// containing the entry point). Used to validate that the entry
     /// point lands in an IMAGE_SCN_MEM_EXECUTE section.
     pub entry_in_executable_section: bool,
+    /// `SectionAlignment` and `DllCharacteristics` from the optional header.
+    /// `plan_wx` needs both: page attributes can only follow sections that
+    /// start on page boundaries, and only an image that declares
+    /// `NX_COMPAT` promises to run with its data non-executable.
+    pub section_alignment: u32,
+    pub dll_characteristics: u16,
 }
 
 /// Copy plan for a single section — the byte ranges the allocate+copy
@@ -182,6 +188,8 @@ pub struct SectionPlan {
     pub copy_len: u32,
     /// True when section's `Characteristics` has `IMAGE_SCN_MEM_EXECUTE`.
     pub executable: bool,
+    /// True when section's `Characteristics` has `IMAGE_SCN_MEM_WRITE`.
+    pub writable: bool,
 }
 
 /// One PE data-directory entry (RVA + size). The pure module carries
@@ -339,6 +347,8 @@ pub fn parse_headers_with_diag(
             import_dir_size: 0,
             tls_dir_size: 0,
             entry_in_executable_section: false,
+            section_alignment: 0,
+            dll_characteristics: 0,
         });
     }
     diag!("PRH3 after_header_parse\n");
@@ -346,15 +356,19 @@ pub fn parse_headers_with_diag(
     // PE32+ optional-header fields, by spec offset from `opt_off`:
     //   0x10 address_of_entry_point (u32)
     //   0x18 image_base             (u64)
+    //   0x20 section_alignment      (u32)
     //   0x38 size_of_image          (u32)
     //   0x44 subsystem              (u16)
+    //   0x46 dll_characteristics    (u16)
     //   0x6C number_of_rva_and_sizes(u32)
     // The data directories begin at 0x70 (24-byte standard fields +
     // 88-byte windows fields).
     let entry_rva = rd_u32(bytes, opt_off + 0x10)?;
     let preferred_base = rd_u64(bytes, opt_off + 0x18)?;
+    let section_alignment = rd_u32(bytes, opt_off + 0x20)?;
     let size_of_image = u64::from(rd_u32(bytes, opt_off + 0x38)?);
     let subsystem = rd_u16(bytes, opt_off + 0x44)?;
+    let dll_characteristics = rd_u16(bytes, opt_off + 0x46)?;
     let number_of_rva_and_sizes = rd_u32(bytes, opt_off + 0x6C)?;
     let data_dir_start = opt_off + 0x70;
 
@@ -400,6 +414,7 @@ pub fn parse_headers_with_diag(
 
         let copy_len = raw_size.min(virt_size);
         let executable = (characteristics & 0x2000_0000) != 0;
+        let writable = (characteristics & 0x8000_0000) != 0;
         sections.push(SectionPlan {
             index: i,
             virt_addr,
@@ -407,6 +422,7 @@ pub fn parse_headers_with_diag(
             raw_offset,
             copy_len,
             executable,
+            writable,
         });
         if executable
             && entry_rva >= virt_addr
@@ -430,7 +446,115 @@ pub fn parse_headers_with_diag(
         import_dir_size,
         tls_dir_size,
         entry_in_executable_section,
+        section_alignment,
+        dll_characteristics,
     })
+}
+
+// ---------------------------------------------------------------------------
+// W^X planning — which page attributes the loader may set on an image
+// ---------------------------------------------------------------------------
+
+/// `IMAGE_DLLCHARACTERISTICS_NX_COMPAT`: the image runs with its data pages
+/// non-executable. edk2 and shim apply page protections only to images that
+/// set it, and so does LamBoot.
+pub const DLLCHAR_NX_COMPAT: u16 = 0x0100;
+
+const WX_PAGE: u64 = 4096;
+
+/// What the W^X pass does with an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WxPlan {
+    /// Mark the whole image non-executable, then make each listed range
+    /// (image offset, page-rounded length) read-only and executable.
+    Apply(Vec<(u64, u64)>),
+    /// Leave the firmware's mapping alone; the token says why.
+    Skip(&'static str),
+}
+
+/// Largest `SectionAlignment` an image is placed on. arm64 kernels ask for
+/// 64 KiB; an alignment past 2 MiB would reserve that much slack, so a
+/// larger one gets page alignment, as before.
+pub const MAX_PLACEMENT_ALIGNMENT: u64 = 2 * 1024 * 1024;
+
+/// The alignment to place an image with `SectionAlignment` `section_alignment`
+/// on: That alignment when it's a power of two from 4 KiB to
+/// `MAX_PLACEMENT_ALIGNMENT`, otherwise 4 KiB. The firmware's own loader honors
+/// it; an arm64 kernel placed off it reports a firmware bug and moves itself.
+pub fn placement_alignment(section_alignment: u32) -> u64 {
+    let align = u64::from(section_alignment);
+    if align > WX_PAGE && align.is_power_of_two() && align <= MAX_PLACEMENT_ALIGNMENT {
+        align
+    } else {
+        WX_PAGE
+    }
+}
+
+/// An image's place inside a page allocation made with slack for its
+/// alignment, and the slack to give back on either side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub base: u64,
+    pub head_pages: u64,
+    pub tail_pages: u64,
+}
+
+/// The extra pages to allocate so an image can be aligned to `align`.
+pub fn placement_slack_pages(align: u64) -> u64 {
+    align / WX_PAGE - 1
+}
+
+/// Place an image at the first `align` boundary in an allocation at the
+/// page-aligned `alloc_addr` that has `placement_slack_pages(align)` pages
+/// of slack. The pages before the image and after it go back to the
+/// firmware, as the Linux EFI stub does when it aligns its own allocations.
+pub fn place_aligned(alloc_addr: u64, align: u64) -> Placement {
+    let base = alloc_addr.next_multiple_of(align);
+    let head_pages = (base - alloc_addr) / WX_PAGE;
+    Placement {
+        base,
+        head_pages,
+        tail_pages: placement_slack_pages(align) - head_pages,
+    }
+}
+
+/// Decide whether the image can take W^X page attributes, and where.
+///
+/// An image that keeps code and writable data in one section, or whose
+/// sections share pages, faults on its first write or instruction once those
+/// pages are read-only or non-executable. `NX_COMPAT` is the image's promise
+/// that it doesn't; the layout is checked as well, since a flag is only a
+/// promise.
+pub fn plan_wx(s: &PeSummary) -> WxPlan {
+    if s.dll_characteristics & DLLCHAR_NX_COMPAT == 0 {
+        return WxPlan::Skip("not_nx_compat");
+    }
+    let align = u64::from(s.section_alignment);
+    if align < WX_PAGE || align % WX_PAGE != 0 {
+        return WxPlan::Skip("section_alignment");
+    }
+    let mut ranges = Vec::new();
+    for p in &s.sections {
+        if !p.executable || p.virt_size == 0 {
+            continue;
+        }
+        if p.writable {
+            return WxPlan::Skip("writable_code_section");
+        }
+        let start = u64::from(p.virt_addr);
+        if start % WX_PAGE != 0 {
+            return WxPlan::Skip("unaligned_section");
+        }
+        let len = u64::from(p.virt_size).div_ceil(WX_PAGE) * WX_PAGE;
+        if start + len > s.size_of_image.div_ceil(WX_PAGE) * WX_PAGE {
+            return WxPlan::Skip("section_past_image");
+        }
+        ranges.push((start, len));
+    }
+    if ranges.is_empty() {
+        return WxPlan::Skip("no_executable_section");
+    }
+    WxPlan::Apply(ranges)
 }
 
 // ---------------------------------------------------------------------------

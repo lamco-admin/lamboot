@@ -81,7 +81,7 @@ def _f(
 _DEGRADED_REC = _rec(
     "Secure Boot is off, so the kernel was not cryptographically verified. "
     "Enrol a MOK (Config 3) or use pre-enrolled OVMF VARS (Config 4) for real trust.",
-    doc_url="https://lamboot.dev/secure-boot",
+    doc_url="https://github.com/lamco-admin/lamboot-tools",
 )
 
 
@@ -148,12 +148,20 @@ def rule_crashloop(ctx: Ctx) -> "list[env_mod.Finding]":
 
 
 def rule_no_entries(ctx: Ctx) -> "list[env_mod.Finding]":
-    bls = ctx.first("bls_entries_found")
+    # One bls_entries_found is written per volume. A layout that keeps its
+    # entries on /boot (Fedora, and any install that reads them in place)
+    # reports count=0 for the ESP and the real count for /boot, so only the
+    # sum says anything. entries_discovered carries the total of everything
+    # bootable and decides when it is present.
     disc = ctx.first("entries_discovered")
-    found_zero = bls is not None and re.search(r"count=0\b", bls.note or "")
-    disc_zero = disc is not None and re.search(r"total=0\b", disc.note or "")
-    if (bls is None and disc is None) or not (found_zero or disc_zero):
-        return []
+    if disc is not None and re.search(r"total=(\d+)", disc.note or ""):
+        if int(re.search(r"total=(\d+)", disc.note).group(1)) > 0:
+            return []
+    else:
+        counts = [int(m.group(1)) for e in ctx.events("bls_entries_found")
+                  for m in [re.search(r"count=(\d+)", e.note or "")] if m]
+        if not counts or sum(counts) > 0:
+            return []
     return [_f("boot.no_entries", env_mod.SEV_ERROR, "fail",
                "No boot entries were discovered",
                "LamBoot found zero BLS entries to boot.",
@@ -271,7 +279,8 @@ def run(args: argparse.Namespace, resolve_default, emit, io_error) -> int:
     if path is None or not path.exists():
         return io_error(args, f"trust log not found (tried {path or 'ESP auto-detect'})")
     try:
-        result = tl.parse(path)
+        # The diagnosis is of the last boot; the log holds every boot.
+        result = tl.parse(path).last_boot()
     except (OSError, ValueError) as e:
         return io_error(args, f"cannot read trust log {path}: {e}")
 
@@ -356,7 +365,7 @@ registry_mod.register(
         notes="Read-only. Maps trust-log events to findings + recommendations. Exit: 0 clean, "
         "2 warnings, 1 problems, 4 an integrity violation under --strict.",
         see_also=("trust-log", "summary", "history"),
-        doc_url="https://lamboot.dev/tools/inspect/diagnose",
+        doc_url="https://github.com/lamco-admin/lamboot-tools",
         maturity="draft",
     )
 )

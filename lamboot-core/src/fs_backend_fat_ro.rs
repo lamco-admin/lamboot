@@ -72,7 +72,7 @@ use crate::{
 /// which reader produced a given read. **Deliberately distinct from
 /// `FatBackend::TAG`** so `EspWriter::new` rejects this backend (see module
 /// docs — RO-by-type).
-pub(crate) const FAT_RO_BACKEND_TAG: BackendTag = "fatfs-ro@0.4.0-git";
+pub(crate) const FAT_RO_BACKEND_TAG: BackendTag = concat!("lamfat-ro@", env!("LAMBOOT_DEP_LAMFAT"));
 
 /// A mounted read-only FAT volume read natively over an arbitrary fatfs IO
 /// source `A`. Two byte sources are wired:
@@ -89,8 +89,8 @@ where
     fs: FileSystem<A>,
     fs_uuid: Option<Uuid>,
     label: Option<String>,
-    /// Backend tag — varies by byte source (`fatfs-ro@…` for BlockIO,
-    /// `lvm+fatfs-ro@…` for an LV) so trust-log attribution names the source.
+    /// Backend tag — varies by byte source (`lamfat-ro@…` for BlockIO,
+    /// `lvm+lamfat-ro@…` for an LV) so trust-log attribution names the source.
     tag: BackendTag,
 }
 

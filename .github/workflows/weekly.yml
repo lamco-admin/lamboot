@@ -1,0 +1,65 @@
+name: Weekly checks
+
+# The slower checks, weekly and on demand, to keep the private repo's Actions
+# minutes for the per-push gates in ci.yml:
+#   - a release build of both targets, then LamBoot booted in OVMF, which
+#     catches a binary that doesn't link or load (the Rust 1.99.0 UEFI link
+#     failure compiled cleanly and only failed at link);
+#   - a short run of every fuzz target, since LamBoot parses untrusted disk
+#     and PE bytes.
+
+on:
+  schedule:
+    # Tuesdays 06:23 UTC, off the top of the hour: GitHub delays or drops
+    # schedules that land on :00 under load.
+    - cron: "23 6 * * 2"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-boot:
+    name: Release build and OVMF boot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install QEMU, OVMF and mtools
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf mtools dosfstools xorriso cpio
+      - name: Build x86_64 and aarch64 (as build.sh does, unsigned)
+        run: |
+          cargo build --locked --release -p lamboot-core --target x86_64-unknown-uefi
+          cargo build --locked --release -p lamboot-core --target aarch64-unknown-uefi
+          cargo build --locked --release -p nvme-diag -p mem-quick -p pci-inventory -p diag-shell --target x86_64-unknown-uefi
+          ls -l target/x86_64-unknown-uefi/release/*.efi target/aarch64-unknown-uefi/release/*.efi
+      - name: Boot the x86_64 binary in OVMF
+        run: PATH="/usr/sbin:/sbin:$PATH" tools/ci/ovmf-smoke.sh target/x86_64-unknown-uefi/release/lambootx64.efi
+      - name: Run the OVMF scenarios (two entries on one kernel, exit trap, held menu, trust log, ISO)
+        run: |
+          # The runner's own kernel is the test kernel. /boot isn't world-readable.
+          sudo install -m 0644 "/boot/vmlinuz-$(uname -r)" "$RUNNER_TEMP/vmlinuz"
+          # KVM, where the runner offers it, makes each boot a few seconds.
+          sudo chmod o+rw /dev/kvm 2>/dev/null || true
+          PATH="/usr/sbin:/sbin:$PATH" tools/ci/ovmf-scenarios.sh \
+            target/x86_64-unknown-uefi/release/lambootx64.efi "$RUNNER_TEMP/vmlinuz"
+
+  fuzz:
+    name: Fuzz each target (2 min)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install nightly and cargo-fuzz
+        run: rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-fuzz
+      - name: Run each target
+        working-directory: fuzz
+        run: |
+          for target in $(cargo +nightly fuzz list); do
+            echo "::group::fuzz $target"
+            # cargo-fuzz defaults to its own host triple, which for the
+            # prebuilt binary is musl, where the sanitizer can't link.
+            cargo +nightly fuzz run "$target" --target x86_64-unknown-linux-gnu -- -max_total_time=120 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done

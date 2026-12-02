@@ -22,7 +22,7 @@
 #![allow(dead_code)]
 
 use alloc::boxed::Box;
-use core::ptr;
+use core::{ffi::c_void, ptr};
 
 use uefi::{
     boot::{AllocateType, MemoryType},
@@ -33,15 +33,19 @@ use uefi_raw::{
     table::{boot::MemoryType as RawMemoryType, system::SystemTable},
 };
 
-use crate::pe_loader_pure::{
-    apply_relocations_to_slice, hex_encode_32, parse_headers_with_diag, sha256_of,
-    validate_headers, PeLoadError, PeSummary,
+use crate::{
+    exit_trap::EntryFn,
+    pe_loader_pure::{
+        apply_relocations_to_slice, hex_encode_32, parse_headers_with_diag, place_aligned,
+        placement_alignment, placement_slack_pages, plan_wx, sha256_of, validate_headers,
+        PeLoadError, PeSummary, WxPlan,
+    },
 };
 
 /// Handle to a loaded, ready-to-run PE image.
 ///
 /// Opaque to callers. The only operations are `start_image` (consumes
-/// self) and `Drop` (frees pages, uninstalls protocol). Carries all
+/// self) and `Drop` (uninstalls the protocol, then frees). Carries all
 /// state needed for both.
 pub(crate) struct LoadedImage {
     /// Image base in UEFI memory where we copied sections.
@@ -62,21 +66,17 @@ pub(crate) struct LoadedImage {
     sha256: [u8; 32],
     /// Backend tag the bytes came from, for trust-log annotation.
     source_backend: &'static str,
-    /// Heap-leaked LoadedImageProtocol struct — must outlive any
-    /// firmware consumer of the protocol (kernels cache it through
-    /// ExitBootServices). Kept so Drop can optionally free it when
-    /// no longer needed. Set to `None` when we never want to free it
-    /// (kernel-hand-off path).
+    /// The LoadedImageProtocol struct installed on `handle`. It must
+    /// outlive every firmware consumer of the protocol (kernels cache it
+    /// through ExitBootServices); Drop frees it only once it's uninstalled.
     protocol_data: Option<Box<LoadedImageProtocol>>,
     /// Heap-leaked load-options buffer (UTF-16). Kept alive in the
     /// struct so firmware's reads of `LoadedImageProtocol.load_options`
     /// don't dangle.
     load_options_guard: Option<Box<[u16]>>,
+    /// What the W^X pass did, as a trust-log token.
+    wx: &'static str,
 }
-
-/// Entry-point calling convention. Matches UEFI `EFI_IMAGE_ENTRY_POINT`.
-type EntryFn =
-    unsafe extern "efiapi" fn(image_handle: Handle, system_table: *mut SystemTable) -> uefi::Status;
 
 impl LoadedImage {
     /// SHA-256 of the original bytes (pre-relocation). For trust-log use.
@@ -96,37 +96,58 @@ impl LoadedImage {
     pub(crate) fn source_backend(&self) -> &'static str {
         self.source_backend
     }
+
+    /// What the W^X pass did with the image (`applied`, `no_protocol`,
+    /// `failed_reverted`, or why it was skipped).
+    #[must_use]
+    pub(crate) fn wx(&self) -> &'static str {
+        self.wx
+    }
 }
 
 impl Drop for LoadedImage {
     fn drop(&mut self) {
-        // We only reach Drop if the consumer drops without calling
-        // start_image OR if start_image's entry point returned
-        // (which kernels don't — they ExitBootServices instead, so
-        // in practice Drop fires for drivers and failed loads).
-        if self.pages_allocated > 0 && !self.image_base.is_null() {
-            // SAFETY: image_base / pages_allocated are the exact
-            // values returned by allocate_pages during load_pe. No
-            // other pointer aliases this range (we never hand out
-            // the base to anything but the kernel's own code via
-            // start_image, which either ExitBootServices-es or
-            // exits cleanly before this Drop fires).
-            if let Some(nn) = core::ptr::NonNull::new(self.image_base) {
-                unsafe {
-                    let _ = uefi::boot::free_pages(nn, self.pages_allocated);
-                }
+        // Reached when the image came back from its entry point, by returning
+        // or through the Exit trap, or never started (the SHA-256 check
+        // refused it). A kernel that boots never comes back. The firmware
+        // drops an image the same way: Uninstall its LoadedImage protocol,
+        // then free what the protocol points at.
+        let Some(protocol) = self.protocol_data.take() else {
+            return;
+        };
+        let interface = ptr::from_ref::<LoadedImageProtocol>(&protocol).cast::<c_void>();
+        // SAFETY: `handle` and `interface` are exactly what
+        // install_loaded_image_protocol installed, and the image isn't running.
+        let uninstalled = unsafe {
+            uefi::boot::uninstall_protocol_interface(
+                self.handle,
+                &LoadedImageProtocol::GUID,
+                interface,
+            )
+        };
+        if let Err(e) = uninstalled {
+            // The firmware still lists the image, so everything the protocol
+            // points at has to stay where it is.
+            log::warn!(
+                "native image: LoadedImage not uninstalled ({:?}); keeping its memory",
+                e.status()
+            );
+            Box::leak(protocol);
+            if let Some(options) = self.load_options_guard.take() {
+                Box::leak(options);
+            }
+            return;
+        }
+        drop(protocol);
+        self.load_options_guard = None;
+        if let Some(base) = ptr::NonNull::new(self.image_base) {
+            // SAFETY: image_base / pages_allocated are the exact values
+            // allocate_pages returned during load_pe, and with the protocol
+            // gone nothing refers to the range.
+            unsafe {
+                let _ = uefi::boot::free_pages(base, self.pages_allocated);
             }
         }
-        // protocol_data is intentionally leaked via Box when we're
-        // in the kernel-hand-off path. For Drop-fires-before-start
-        // we could uninstall here, but `uninstall_protocol_interface`
-        // requires a Handle + the exact interface ptr, which we have
-        // — but uefi-rs 0.37's safe wrapper requires a typed Protocol
-        // impl. Keeping this conservative: leak rather than
-        // potentially-misuse the uninstall path. Pages (the big
-        // allocation) are correctly freed above.
-        let _ = self.protocol_data.take();
-        let _ = self.load_options_guard.take();
     }
 }
 
@@ -184,6 +205,9 @@ pub(crate) fn load_pe(
     }
 
     diag!("PE7 before_write_bytes_zero\n");
+    // SAFETY: allocate_image_pages returned pages_allocated whole pages at
+    // image_base, so zeroing pages_allocated * 4096 bytes stays inside the
+    // allocation, which nothing else references yet.
     unsafe {
         ptr::write_bytes(image_base, 0, pages_allocated * 4096);
     }
@@ -250,6 +274,9 @@ pub(crate) fn load_pe(
         let reloc_start = reloc_dir.virtual_address as usize;
         let reloc_end = reloc_start.saturating_add(reloc_dir.size as usize);
         if reloc_end > image_slice.len() {
+            // SAFETY: image_base and pages_allocated are what allocate_image_pages
+            // returned above, and nothing else refers to the range: the load failed,
+            // so the image never ran.
             unsafe {
                 if let Some(nn) = core::ptr::NonNull::new(image_base) {
                     let _ = uefi::boot::free_pages(nn, pages_allocated);
@@ -268,6 +295,9 @@ pub(crate) fn load_pe(
             actual_base,
             &reloc_bytes,
         ) {
+            // SAFETY: image_base and pages_allocated are what allocate_image_pages
+            // returned above, and nothing else refers to the range: the load failed,
+            // so the image never ran.
             unsafe {
                 if let Some(nn) = core::ptr::NonNull::new(image_base) {
                     let _ = uefi::boot::free_pages(nn, pages_allocated);
@@ -286,6 +316,9 @@ pub(crate) fn load_pe(
             }
             Err(e) => {
                 diag!("PE15r_err install_loaded_image_protocol_failed\n");
+                // SAFETY: image_base and pages_allocated are what allocate_image_pages
+                // returned above, and nothing else refers to the range: the load failed,
+                // so the image never ran.
                 unsafe {
                     if let Some(nn) = core::ptr::NonNull::new(image_base) {
                         let _ = uefi::boot::free_pages(nn, pages_allocated);
@@ -294,6 +327,9 @@ pub(crate) fn load_pe(
                 return Err(e);
             }
         };
+
+    // Apply W^X page attributes before the image can be executed.
+    let wx = apply_wx_memory_attributes(image_base, pages_allocated * 4096, &summary, &mut diag);
 
     // 8. Compute entry point.
     // SAFETY: validate_headers ensured entry_rva < size_of_image and
@@ -317,6 +353,7 @@ pub(crate) fn load_pe(
         source_backend,
         protocol_data: Some(protocol_data),
         load_options_guard,
+        wx,
     })
 }
 
@@ -328,11 +365,11 @@ pub(crate) fn load_pe(
 /// equivalent) before `load_pe` was called. The loader does not
 /// verify signatures itself.
 ///
-/// If the entry point returns (drivers do; kernels typically don't —
-/// they ExitBootServices first), the `LoadedImage` Drop runs,
-/// freeing the pages. If the entry point does not return, the pages
-/// stay allocated forever — that's correct because the kernel
-/// owns all firmware memory after ExitBootServices.
+/// If the image comes back, by returning from its entry point or by
+/// calling `BS->Exit` (a Linux EFI stub that fails does), the
+/// `LoadedImage` Drop runs and the status is returned. If it boots, it
+/// never comes back, and the pages stay allocated: The kernel owns all
+/// firmware memory after ExitBootServices.
 pub(crate) unsafe fn start_image(image: LoadedImage) -> uefi::Status {
     let entry = image.entry_point;
     let handle = image.handle;
@@ -345,10 +382,10 @@ pub(crate) unsafe fn start_image(image: LoadedImage) -> uefi::Status {
     // a successful handoff leaves no time to print anyway.
 
     // SAFETY: entry is an efiapi function pointer constructed from a
-    // validated in-range address (§5.1 check). handle is a real UEFI
-    // handle we just installed. system_table is the raw pointer UEFI
-    // hands our own entry — re-passing it is correct.
-    let status = unsafe { entry(handle, system_table) };
+    // validated in-range address (§5.1 check) of the image LamBoot loaded
+    // and verified on handle. system_table is the raw pointer UEFI hands
+    // our own entry — re-passing it is correct. Native starts don't nest.
+    let status = unsafe { crate::exit_trap::start(entry, handle, system_table) };
 
     drop(image);
     status
@@ -391,6 +428,9 @@ fn finish_load_without_relocs(
             Err(e) => {
                 diag!("PE15_err install_loaded_image_protocol_failed\n");
                 if let Some(nn) = core::ptr::NonNull::new(image_base) {
+                    // SAFETY: image_base and pages_allocated are what allocate_image_pages
+                    // returned above, and nothing else refers to the range: the load failed,
+                    // so the image never ran.
                     unsafe {
                         let _ = uefi::boot::free_pages(nn, pages_allocated);
                     }
@@ -398,6 +438,9 @@ fn finish_load_without_relocs(
                 return Err(e);
             }
         };
+    // Apply W^X page attributes before the image can be executed.
+    let wx = apply_wx_memory_attributes(image_base, pages_allocated * 4096, summary, &mut diag);
+
     diag!("PE16 before_compute_entry_point\n");
 
     // SAFETY: validate_headers ensured entry_rva is within image
@@ -421,16 +464,113 @@ fn finish_load_without_relocs(
         source_backend,
         protocol_data: Some(protocol_data),
         load_options_guard,
+        wx,
     })
+}
+
+/// Apply W^X memory attributes to the freshly loaded image via the UEFI
+/// Memory Attribute Protocol, mirroring what firmware `BS->LoadImage` does for
+/// images it loads.
+///
+/// Microsoft UEFI signing requirements v9.0 (2025-10-20) require an external
+/// loader to maintain write/execute exclusivity on memory it stages code into.
+/// LamBoot's native loader bypasses firmware `LoadImage`, so it sets these
+/// attributes itself.
+///
+/// Strategy: mark the whole allocation non-executable, then re-enable
+/// execution and deny writes on the executable sections only. Result: code is
+/// read-execute, everything else (data, BSS, headers, inter-section padding)
+/// is read-write-noexec. No region is both writable and executable.
+///
+/// Best-effort and never fatal. It changes nothing when the image doesn't
+/// declare `NX_COMPAT` or its layout can't take page attributes (`plan_wx`),
+/// or when the firmware has no memory-attribute protocol. A failure part way
+/// through puts the firmware's original attributes back, so the image runs as
+/// it would have without the pass. Returns the token the caller records in
+/// the trust log: `applied`, `no_protocol`, `failed_reverted`, or the
+/// `plan_wx` skip reason.
+fn apply_wx_memory_attributes(
+    image_base: *mut u8,
+    total_bytes: usize,
+    summary: &PeSummary,
+    diag: &mut Option<&mut crate::fs::Volume>,
+) -> &'static str {
+    use uefi::{mem::memory_map::MemoryAttribute, proto::security::MemoryProtection};
+
+    let ranges = match plan_wx(summary) {
+        WxPlan::Apply(ranges) => ranges,
+        WxPlan::Skip(reason) => {
+            if let Some(esp) = diag.as_deref_mut() {
+                crate::diag::append_fmt(esp, format_args!("WX skip {reason}\n"));
+            }
+            log::info!("W^X: not applied ({reason}); leaving firmware mapping");
+            return reason;
+        }
+    };
+
+    let Ok(handle) = uefi::boot::get_handle_for_protocol::<MemoryProtection>() else {
+        // Firmware exposes no per-page W^X control here; nothing to enforce.
+        log::info!("W^X: memory-attribute protocol unavailable; firmware enforces no per-page NX");
+        return "no_protocol";
+    };
+    let Ok(mp) = uefi::boot::open_protocol_exclusive::<MemoryProtection>(handle) else {
+        return "no_protocol";
+    };
+
+    let base = image_base as usize as u64;
+    let whole = base..base + total_bytes as u64;
+    let managed = MemoryAttribute::EXECUTE_PROTECT | MemoryAttribute::READ_ONLY;
+    // The firmware's attributes for the allocation, so a failure can restore
+    // them exactly. Unknown when they differ across the range.
+    let original = mp.get_memory_attributes(whole.clone()).ok();
+
+    let applied = (|| -> uefi::Result {
+        // 1. Whole allocation -> no-execute (headers, padding, data, BSS).
+        mp.set_memory_attributes(whole.clone(), MemoryAttribute::EXECUTE_PROTECT)?;
+        // 2. Executable sections -> read-execute (re-enable exec, deny writes).
+        for &(offset, len) in &ranges {
+            let range = base + offset..base + offset + len;
+            mp.clear_memory_attributes(range.clone(), MemoryAttribute::EXECUTE_PROTECT)?;
+            mp.set_memory_attributes(range, MemoryAttribute::READ_ONLY)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = applied {
+        // A half-applied policy can leave code non-executable or data
+        // read-only, so put back what the firmware had.
+        let _ = mp.clear_memory_attributes(whole.clone(), managed);
+        if let Some(orig) = original.map(|a| a & managed).filter(|a| !a.is_empty()) {
+            let _ = mp.set_memory_attributes(whole, orig);
+        }
+        if let Some(esp) = diag.as_deref_mut() {
+            crate::diag::append_fmt(esp, format_args!("WX_err reverted {e:?}\n"));
+        }
+        log::warn!(
+            "W^X: attribute call failed ({:?}); restored the firmware mapping",
+            e.status()
+        );
+        return "failed_reverted";
+    }
+
+    if let Some(esp) = diag.as_deref_mut() {
+        crate::diag::append(esp, "WX ok wx_attributes_applied\n");
+    }
+    log::info!(
+        "W^X: applied to image ({total_bytes} bytes); {} executable section(s) RO+X, remainder NX",
+        ranges.len()
+    );
+    "applied"
 }
 
 fn allocate_image_pages(summary: &PeSummary) -> Result<(*mut u8, usize, u64), PeLoadError> {
     // SizeOfImage is page-aligned per PE spec, but defensive:
     let size = summary.size_of_image as usize;
     let pages = size.div_ceil(4096);
+    let align = placement_alignment(summary.section_alignment);
 
     // Try preferred-base allocation first.
-    if summary.preferred_base > 0 {
+    if summary.preferred_base > 0 && summary.preferred_base.is_multiple_of(align) {
         if let Ok(addr) = uefi::boot::allocate_pages(
             AllocateType::Address(summary.preferred_base),
             MemoryType::LOADER_CODE,
@@ -440,17 +580,35 @@ fn allocate_image_pages(summary: &PeSummary) -> Result<(*mut u8, usize, u64), Pe
         }
     }
 
-    // Preferred base unavailable (or zero). Fall back to anywhere.
-    let addr = uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_CODE, pages)
-        .map_err(|_e| {
+    // Preferred base unavailable (or zero). Fall back to anywhere, with
+    // enough slack to put the image on its SectionAlignment.
+    let slack = placement_slack_pages(align) as usize;
+    let addr = uefi::boot::allocate_pages(
+        AllocateType::AnyPages,
+        MemoryType::LOADER_CODE,
+        pages + slack,
+    )
+    .map_err(|_e| {
         // Wrap UEFI error as a generic "parse failed" placeholder.
         // We don't have PeLoadError::AllocationFailed per v1.1 — the
         // error taxonomy stays pure-friendly.
         PeLoadError::ParseFailed("allocate_pages failed")
     })?;
-    let base = addr.as_ptr();
-    let actual_base = base as u64;
-    Ok((base, pages, actual_base))
+    let place = place_aligned(addr.as_ptr() as u64, align);
+    let base = place.base as *mut u8;
+    // SAFETY: Both ranges are whole pages of the allocation just made, outside
+    // the image's place in it, and nothing refers to them.
+    unsafe {
+        if place.head_pages > 0 {
+            let _ = uefi::boot::free_pages(addr, place.head_pages as usize);
+        }
+        if let Some(tail) = ptr::NonNull::new(base.add(pages * 4096)) {
+            if place.tail_pages > 0 {
+                let _ = uefi::boot::free_pages(tail, place.tail_pages as usize);
+            }
+        }
+    }
+    Ok((base, pages, place.base))
 }
 
 /// The handle plus the leaked allocations an installed `LoadedImageProtocol`

@@ -46,7 +46,9 @@ input         = 0          # raw key/pointer event source
 
 # --- Layer 1: Firmware Boundary ---
 security_override = 1
+exit_trap         = 1          # BS->Exit unwind for natively loaded images (setjmp/longjmp in asm)
 tpm               = 1
+tpm_pure      = 1          # (pure) — UEFI_IMAGE_LOAD_EVENT / device-path records for TPM events (host-tested)
 firmware_quirks   = 1
 
 # --- Layer 2: Storage & Filesystems (read backends + write path) ---
@@ -84,9 +86,13 @@ pe_loader      = 3          # native PE loader (io shell over pe_loader_pure)
 # --- Layer 4: Policy & State ---
 policy           = 4
 boot_route_pure  = 4          # (pure) — native-vs-firmware load-route decision (host-tested)
+sb_reject_pure   = 4          # (pure) — deterministic SB db-reject classification (host-tested)
 autodiscovery = 4
 preflight     = 4
 health        = 4
+bli           = 4          # Boot Loader Interface variables (systemd's bootctl / systemctl contract)
+bli_pure      = 4          # (pure) — BLI feature bits, entry ids, timeouts, request matching (host-tested)
+policy_pure   = 4          # (pure) — policy fields, policy.toml parser, compiled-in floor (host-tested)
 boot_entry    = 4          # boot-entry identity (self-loop guard) + NVRAM Boot#### self-install
 boot_entry_pure = 4        # (pure) — EFI_LOAD_OPTION / BootOrder byte codecs (host-tested)
 partitions    = 4          # GPT/XBOOTLDR discovery feeding policy/state
@@ -124,5 +130,8 @@ modules = ["diag", "version", "telemetry", "trust_log", "trust_log_pure"]
 # coordinator (drives health + autodiscovery), so bls→bls_parse is an ordinary
 # downward edge, not a same-layer pure-pair exemption.
 pe_loader_pure = "pe_loader"
+bli_pure = "bli"
+policy_pure = "policy"
+tpm_pure = "tpm"
 trust_log_pure = "trust_log"
 discovery_pure = "discovery"

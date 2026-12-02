@@ -11,7 +11,7 @@
 ```
 lamboot-dev/
 ├── Cargo.toml                     Workspace manifest
-├── .cargo/config.toml             Default target = x86_64-unknown-uefi, build-std flags
+├── lamboot-core/.cargo/config.toml  Default target = x86_64-unknown-uefi (one per UEFI crate; the root has none)
 ├── build.sh                       Build both targets + modules, prepare dist/
 ├── package-release.sh             Build + sign + produce release tarball
 ├── run-qemu.sh                    QEMU test harness
@@ -81,7 +81,7 @@ lamboot-dev/
 ## 2. Toolchain
 
 **Required:**
-- Rust stable (builds everything, including both UEFI targets; >= 1.88, verified on 1.96.0). `rust-toolchain.toml` pins the `stable` channel. The UEFI crates still build `core`/`alloc`/`compiler_builtins` from source via the per-crate `-Zbuild-std` flags, but those cargo flags are unlocked on stable through `RUSTC_BOOTSTRAP=1` — no nightly toolchain required.
+- Rust stable. `rust-toolchain.toml` selects the `stable` channel and both UEFI targets, which are Tier 2 and ship precompiled `core` and `alloc`, so nothing is built with `-Zbuild-std` and no nightly compiler is involved. The next `uefi` release needs rustc 1.95 or newer. Rust 1.99.0 couldn't link UEFI binaries (rust-lang/rust#160827); 1.99.1 and later can. Debian's from-source package is the one exception: Debian ships no UEFI-target standard library, so `packaging/debian-main/debian/rules` builds `core` and `alloc` itself with `RUSTC_BOOTSTRAP=1 -Zbuild-std`.
 - Rust nightly (only for `cargo fmt` import-ordering): `rustup install nightly`
 - Targets: `rustup target add x86_64-unknown-uefi aarch64-unknown-uefi`
 - `sbsign`, `sbverify`, `mkfs.vfat` (for testing / signing)

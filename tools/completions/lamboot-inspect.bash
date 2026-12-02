@@ -32,7 +32,8 @@ _lamboot_inspect() {
                 -e|--event)
                     COMPREPLY=($(compgen -W "\
 boot_start volume_mounted shimlock_acquired shimlock_absent \
-shim_retain_requested policy_loaded policy_invalid entries_discovered \
+shim_retain_requested policy_loaded policy_invalid watchdog_disabled \
+secure_boot_required_unmet entries_discovered \
 entry_selected kernel_bytes_read image_verified kernel_measured \
 cmdline_measured image_loaded_native image_load_failed initrd_registered \
 driver_loaded driver_rejected boot_attempt kernel_load_failed tpm_absent" \

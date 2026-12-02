@@ -208,9 +208,12 @@ pub(crate) fn ensure_named_boot_entry(install_file_path: &str, description: &str
 
     // Front-load BootOrder. Non-fatal on failure: the entry exists and remains
     // selectable from the firmware boot menu even if the order write is refused.
-    let order_bytes = runtime::get_variable_boxed(BOOT_ORDER, GLOBAL)
-        .map(|(data, _)| data.to_vec())
-        .unwrap_or_default();
+    // A match rather than `map_or_default`, which is newer than the rustc
+    // Debian's archive builds with.
+    let order_bytes = match runtime::get_variable_boxed(BOOT_ORDER, GLOBAL) {
+        Ok((data, _)) => data.to_vec(),
+        Err(_) => Vec::new(),
+    };
     let order = boot_entry_pure::decode_boot_order(&order_bytes);
     let new_order = boot_entry_pure::boot_order_with_front(&order, num);
     let _ = runtime::set_variable(

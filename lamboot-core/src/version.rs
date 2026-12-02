@@ -24,6 +24,20 @@ pub(crate) const NAME: &str = "LamBoot";
 /// Format: `MAJOR.MINOR.PATCH` (e.g. `"0.9.2"`).
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Greppable capability marker embedded in the .efi so the host-side installer
+/// (`tools/lamboot-install`) can read this binary's compiled native-FS set and
+/// never claim coverage the binary lacks — e.g. configuring read-in-place for
+/// an XFS `/boot` a reduced build cannot read. Sourced from `build.rs`
+/// (feature-resolved: full build `fat,ext2,ext3,ext4,btrfs,xfs,exfat,zfs`; the
+/// reduced Debian build `--no-default-features` drops xfs/exfat/zfs). `env!`
+/// fails the build if `build.rs` did not run, so it can never go silently
+/// stale. The truth travels inside the signed binary, so every packaging
+/// channel reports honestly with no separate manifest to stage. `run_bootloader`
+/// logs it once at boot so the literal is genuinely referenced and survives
+/// release dead-strip; the installer greps `LAMBOOT_NATIVE_FS=<csv>` back out
+/// of the binary it installs.
+pub(crate) const NATIVE_FS_MARKER: &str = concat!("LAMBOOT_NATIVE_FS=", env!("LAMBOOT_NATIVE_FS"));
+
 /// Packed `u32` form of the version for the `LamBootVersion` NVRAM
 /// variable: `(major << 16) | (minor << 8) | patch`. Built at compile
 /// time from the three split env vars so it can never disagree with

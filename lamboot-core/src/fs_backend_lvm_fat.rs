@@ -57,7 +57,8 @@ use crate::{
 /// Backend tag — surfaces in trust-log events. The `lvm+` prefix mirrors
 /// `LVM_EXT4_BACKEND_TAG`/`LVM_BTRFS_BACKEND_TAG` so an audit sees at a glance
 /// that the FAT bytes came off a logical volume rather than a raw partition.
-pub(crate) const LVM_FAT_RO_BACKEND_TAG: BackendTag = "lvm+fatfs-ro@0.4.0-git";
+pub(crate) const LVM_FAT_RO_BACKEND_TAG: BackendTag =
+    concat!("lvm+lamfat-ro@", env!("LAMBOOT_DEP_LAMFAT"));
 
 /// fatfs `Read + Write(stub) + Seek` over an LVM logical volume. A thin
 /// trait-name bridge from `embedded_io` (which `OwnedLvReader` already

@@ -163,3 +163,9 @@ def test_verify_against_current_checkout_runs_without_crash():
     # not the old tool-local EXIT_VERIFY (5).
     assert r.returncode in (0, 2)
     assert "rust_no_std" in r.stdout
+
+
+def test_summary_shows_schema_v1_timing():
+    r = run("summary", "--report-path", str(FIXTURES / "boot-v1.json"))
+    assert r.returncode == 0
+    assert "Timing:      health 2 ms, discovery 41 ms, menu 118 ms, total 161 ms" in r.stdout

@@ -144,6 +144,7 @@ impl<S: BlockSource> BlockRead for SourceReader<S> {
 /// this offset" operation as the ext4/btrfs reader shapes above, so one more
 /// foreign-trait impl over the same local `SourceReader` finishes the bridge
 /// (orphan-rule clean: local type, foreign trait). `SPEC-LAMFOLD-INTEGRATION` §2.
+#[cfg(feature = "media")]
 impl<S: BlockSource> lamfold::BlockSource for SourceReader<S> {
     fn len(&self) -> u64 {
         self.byte_len()
@@ -160,6 +161,7 @@ impl<S: BlockSource> lamfold::BlockSource for SourceReader<S> {
 /// `fill_at` loop satisfies it. Fully qualified because the bare `BlockRead`
 /// name is already bound to lambutter's trait above (orphan-rule clean: local
 /// type, foreign trait). `SPEC-LAMXFS` §8.
+#[cfg(feature = "xfs")]
 impl<S: BlockSource> lamxfs::BlockRead for SourceReader<S> {
     type Error = Box<dyn Error + Send + Sync + 'static>;
 
@@ -173,6 +175,7 @@ impl<S: BlockSource> lamxfs::BlockRead for SourceReader<S> {
 /// shape to lamxfs's, so the same `fill_at` loop satisfies it. Fully qualified
 /// (the bare `BlockRead` name is bound to lambutter's trait above; orphan-rule
 /// clean: local type, foreign trait). `SPEC-LAMEXFAT` §8.
+#[cfg(feature = "exfat")]
 impl<S: BlockSource> lamexfat::BlockRead for SourceReader<S> {
     type Error = Box<dyn Error + Send + Sync + 'static>;
 
@@ -188,6 +191,7 @@ impl<S: BlockSource> lamexfat::BlockRead for SourceReader<S> {
 /// raidz pool builds one `PoolMember<SourceReader<…>>` per member. Fully
 /// qualified (the bare `BlockRead` is bound to lambutter's trait above;
 /// orphan-rule clean: local type, foreign trait). `SPEC-LAMZFS` §8.
+#[cfg(feature = "zfs")]
 impl<S: BlockSource> lamzfs::BlockRead for SourceReader<S> {
     type Error = Box<dyn Error + Send + Sync + 'static>;
 

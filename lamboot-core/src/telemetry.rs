@@ -76,9 +76,21 @@ impl BootTelemetry {
     }
 }
 
-/// Get current time in milliseconds from UEFI RTC.
-/// Returns a monotonically-ish value suitable for duration measurement.
+/// A millisecond clock for measuring how long the boot phases take.
+///
+/// The CPU's own counter when it can be read, which is the clock the Boot
+/// Loader Interface times already use. The firmware's real-time clock is the
+/// fallback: on most firmware it ticks in whole seconds, which is why the
+/// boot report used to show phases of 0 ms and totals in round thousands.
+/// Only differences between two readings mean anything.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "durations are taken with wrapping_sub, so the wrapped low 32 bits of the millisecond count are all that is used"
+)]
 pub(crate) fn timestamp_ms() -> u32 {
+    if let Some(usec) = crate::bli::cpu_usec() {
+        return (usec / 1000) as u32;
+    }
     match uefi::runtime::get_time() {
         Ok(time) => {
             // Convert to ms since midnight for sub-second comparison

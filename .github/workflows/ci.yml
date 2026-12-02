@@ -1,22 +1,13 @@
 name: CI
 
 # Mechanical enforcement of the checks the pre-commit hook runs locally, plus
-# the layer contract. Closes the audit finding "no CI gates; every release-
-# integrity check is manual." Actions are pinned to commit SHAs (supply-chain
-# hardening per the security audit) — update deliberately, never to a moving tag.
+# the layer contract and the Rust gates the release procedure's Phase 0 runs.
+# Actions are pinned to commit SHAs (supply-chain hardening per the security
+# audit); Dependabot proposes bumps, which are reviewed like any other change.
 #
-# The cargo jobs (rust, host-tests) need lamboot-core's sibling path-deps —
-# lamco-admin/lambutter-dev (../../lambutter-dev) and lamco-admin/lamlvm-dev
-# (../../lamlvm-dev) — which live outside this repo. They are checked out
-# side-by-side under the workspace so the relative paths resolve, exactly as
-# they do on a developer box. Both siblings are PRIVATE, so the default
-# GITHUB_TOKEN cannot read them: this requires a repo secret `SIBLING_REPOS_TOKEN`
-# (a PAT / fine-grained token with read access to both sibling repos). Without
-# the secret, the `gate` job below evaluates to has_token=false and the two
-# cargo jobs SKIP (reported green/neutral) rather than failing at checkout; the
-# non-cargo jobs (layer-contract, installer-tests, placeholder-scan) always run.
-# Interim: lambutter-dev/lamlvm-dev publish soon — once public, drop the token
-# inputs + the gate and check them out (or switch to crates.io deps) tokenlessly.
+# Every lamboot-core dependency comes from crates.io, so a plain checkout
+# builds. (Until 2026-10 the Rust jobs needed a token for two private sibling
+# repos; it was never set, so those jobs skipped on every run.)
 
 on:
   push:
@@ -28,23 +19,6 @@ permissions:
   contents: read
 
 jobs:
-  gate:
-    name: Sibling token gate
-    runs-on: ubuntu-latest
-    outputs:
-      has_token: ${{ steps.check.outputs.has_token }}
-    steps:
-      - id: check
-        env:
-          SIBLING_REPOS_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN }}
-        run: |
-          if [ -n "$SIBLING_REPOS_TOKEN" ]; then
-            echo "has_token=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_token=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::SIBLING_REPOS_TOKEN not set — skipping cargo jobs (private sibling path-deps unavailable). Set the secret, or switch to tokenless checkout once the siblings are public."
-          fi
-
   layer-contract:
     name: Layer contract
     runs-on: ubuntu-latest
@@ -62,77 +36,38 @@ jobs:
         run: python3 tools/check-fs-coverage-parity.py
 
   rust:
-    name: Format, lint, build
-    needs: gate
-    if: ${{ needs.gate.outputs.has_token == 'true' }}
+    name: Format and lint
     runs-on: ubuntu-latest
-    # All cargo steps run from the main checkout; the siblings sit alongside it
-    # under the workspace so lamboot-core's ../../lambutter-dev and
-    # ../../lamlvm-dev path-deps resolve.
-    defaults:
-      run:
-        working-directory: lamboot-dev
     steps:
-      - name: Check out lamboot-dev
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          path: lamboot-dev
-      - name: Check out lambutter-dev (private sibling path-dep)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: lamco-admin/lambutter-dev
-          path: lambutter-dev
-          token: ${{ secrets.SIBLING_REPOS_TOKEN }}
-      - name: Check out lamlvm-dev (private sibling path-dep)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: lamco-admin/lamlvm-dev
-          path: lamlvm-dev
-          token: ${{ secrets.SIBLING_REPOS_TOKEN }}
-      - name: Install Rust (nightly for fmt + build-std, stable for the rest)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Rust (rust-toolchain.toml's stable + both UEFI targets; nightly rustfmt for import ordering)
         run: |
-          rustup toolchain install nightly --component rustfmt
+          rustup show active-toolchain
           rustup component add clippy
-          rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
-          rustup component add rust-src --toolchain nightly
+          rustup toolchain install nightly --profile minimal --component rustfmt
       - name: Format check
         run: rustup run nightly cargo fmt --check
-      - name: Clippy
-        run: cargo clippy
-      - name: Build x86_64-unknown-uefi
-        run: cargo check --target x86_64-unknown-uefi
-      - name: Build aarch64-unknown-uefi
-        run: cargo check --target aarch64-unknown-uefi
+      - name: Clippy, every UEFI crate on both targets, warnings as errors
+        run: |
+          for target in x86_64-unknown-uefi aarch64-unknown-uefi; do
+            for crate in lamboot-core nvme-diag mem-quick pci-inventory diag-shell; do
+              echo "::group::clippy $crate ($target)"
+              cargo clippy --locked -p "$crate" --target "$target" -- -D warnings
+              echo "::endgroup::"
+            done
+          done
+      - name: Clippy, the reduced build (Debian's --no-default-features)
+        run: cargo clippy --locked -p lamboot-core --target x86_64-unknown-uefi --no-default-features -- -D warnings
+      - name: Clippy, host test crate
+        run: cd lamboot-fs-tests && cargo clippy --locked --all-targets -- -D warnings
 
   host-tests:
     name: Host tests (pure modules)
-    needs: gate
-    if: ${{ needs.gate.outputs.has_token == 'true' }}
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: lamboot-dev
     steps:
-      - name: Check out lamboot-dev
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          path: lamboot-dev
-      - name: Check out lambutter-dev (private sibling path-dep)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: lamco-admin/lambutter-dev
-          path: lambutter-dev
-          token: ${{ secrets.SIBLING_REPOS_TOKEN }}
-      - name: Check out lamlvm-dev (private sibling path-dep)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: lamco-admin/lamlvm-dev
-          path: lamlvm-dev
-          token: ${{ secrets.SIBLING_REPOS_TOKEN }}
-      - name: Install Rust stable
-        run: rustup toolchain install stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Run lamboot-fs-tests
-        run: cd lamboot-fs-tests && cargo test
+        run: cd lamboot-fs-tests && cargo test --locked
 
   installer-tests:
     name: Installer unit tests (bats)
@@ -142,7 +77,36 @@ jobs:
       - name: Install bats
         run: sudo apt-get update && sudo apt-get install -y bats
       - name: Run installer dual-contract suite
-        run: bats tools/tests/installer/
+        run: bats tools/tests/installer/ < /dev/null
+
+  python-tests:
+    name: Python tests (lamboot-inspect, archinstall plugin)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pytest
+        run: sudo apt-get update && sudo apt-get install -y python3-pytest
+      - name: lamboot-inspect suites
+        run: python3 -m pytest -q tools/tests
+      - name: archinstall plugin contract
+        run: python3 -m pytest -q packaging/installers/archinstall/tests
+
+  notices:
+    name: Third-party notices match Cargo.lock
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          # Pinned: the generated text depends on the tool's version.
+          tool: cargo-about@0.9.0
+      - name: Fetch the locked crates
+        # The generator runs cargo about offline, so the notices depend on
+        # Cargo.lock alone. It reads licence and NOTICE files from the
+        # registry, which this fills.
+        run: cargo fetch --locked
+      - name: THIRD_PARTY_NOTICES.md is what the generator produces
+        run: tools/gen-third-party-notices.py --check
 
   placeholder-scan:
     name: Placeholder scan

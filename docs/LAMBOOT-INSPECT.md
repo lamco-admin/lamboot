@@ -41,6 +41,25 @@ package in the adjacent `lamboot_inspect/` directory.
 
 Only dependency: Python 3.9+. No `pip install` required.
 
+`lamboot-inspect` carries LamBoot's version (`lamboot-inspect --version`).
+
+### When two copies are installed
+
+LamBoot's packages install `lamboot-inspect`, and so does lamboot-tools,
+which ships a copy of the same tool for people who have no LamBoot package.
+From LamBoot 0.17.0 and lamboot-tools 0.9.2 the two packages install
+together: neither owns `/usr/bin/lamboot-inspect`. Each keeps its copy in its
+own directory (`/usr/share/lamboot`, `/usr/lib/lamboot-tools`) and registers
+it with `update-alternatives`, the tool's version as the priority, so the
+newer copy is the one on `PATH`, and removing either package leaves the
+other's working. Arch has no alternatives system, and there the packages'
+install scripts make the same link.
+
+Whichever installed copy starts also hands over to a newer installed copy,
+so an older one in `/usr/local/bin` from a hand install doesn't hide the
+packaged one. A copy run by path from a source tree or a tarball never hands
+over.
+
 ## Quick start
 
 **Summary of the last boot:**
@@ -132,6 +151,28 @@ reviewer can confirm the claim matches the authoritative source.
 
 Exit code 5 if any claim is not substantiated. The tool prints the missing
 evidence anchors so the fix is actionable.
+
+### `diagnose`
+
+Reads the last boot's trust log and `boot.json` and reports what went wrong,
+with a recommendation for each finding: a kernel that failed verification, a
+boot that fell back to another entry, a crash loop, no entries found, and so
+on. `--explain` adds the reasoning behind each finding, `--severity` sets the
+lowest level shown, and `--strict` makes warnings count toward the exit code.
+A clean boot prints no findings.
+
+### `history`
+
+Lists every boot on record, oldest first: its verdict (clean, warnings,
+problems), the entry it started, and LamBoot's version and Secure Boot state
+at the time. It reads the trust log on the ESP and the rotation archives
+under `/var/log/lamboot/`.
+
+The trust log is appended to at every boot. `lamboot-trust-rotate`, run by
+`lamboot-mark-success.service` after each good boot, moves the older boots to
+`/var/log/lamboot/boot-trust.<UTC time>.log` once the log passes 64 boots or
+512 KB, keeps the last 20 boots on the ESP, and keeps 12 archives. It never
+splits a boot, and it leaves the log whole when the archive can't be written.
 
 ### `dump`
 

@@ -86,3 +86,44 @@ def test_dump_registry_is_bash_compatible():
 def test_no_subcommand_exits_error():
     r = run()
     assert r.returncode == 1
+
+
+def _no_entries_findings(tmp_path, lines):
+    from lamboot_inspect import diagnose as diag
+    from lamboot_inspect import trust_log as tl
+
+    log = tmp_path / "boot-trust.log"
+    log.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    result = tl.parse(log)
+    return [f for f in diag.evaluate(diag.Ctx(result, tl.summarize(result))) if f.id == "boot.no_entries"]
+
+
+def test_entries_kept_on_boot_are_not_reported_as_no_entries(tmp_path):
+    """Fedora's layout: nothing on the ESP, four entries on /boot."""
+    lines = [
+        {"seq": 0, "event": "boot_start", "note": "version=0.17.0"},
+        {"seq": 1, "event": "bls_entries_found", "note": "volume_index=0 backend=fat count=0"},
+        {"seq": 2, "event": "bls_entries_found", "note": "volume_index=1 backend=ext4 count=4"},
+        {"seq": 3, "event": "entries_discovered", "note": "total=5 extra_volumes=1"},
+    ]
+    assert _no_entries_findings(tmp_path, lines) == []
+
+
+def test_no_entries_anywhere_is_still_reported(tmp_path):
+    lines = [
+        {"seq": 0, "event": "boot_start", "note": "version=0.17.0"},
+        {"seq": 1, "event": "bls_entries_found", "note": "volume_index=0 backend=fat count=0"},
+        {"seq": 2, "event": "entries_discovered", "note": "total=0 extra_volumes=0"},
+    ]
+    assert len(_no_entries_findings(tmp_path, lines)) == 1
+
+
+def test_per_volume_counts_decide_when_the_total_is_missing(tmp_path):
+    some = [
+        {"seq": 0, "event": "boot_start", "note": "version=0.16.0"},
+        {"seq": 1, "event": "bls_entries_found", "note": "volume_index=0 backend=fat count=0"},
+        {"seq": 2, "event": "bls_entries_found", "note": "volume_index=1 backend=ext4 count=2"},
+    ]
+    assert _no_entries_findings(tmp_path, some) == []
+    none = [dict(x) for x in some[:2]]
+    assert len(_no_entries_findings(tmp_path, none)) == 1

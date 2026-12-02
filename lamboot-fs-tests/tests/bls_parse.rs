@@ -22,8 +22,8 @@
 //! cases are out of scope here by architecture.
 
 use lamboot_fs_tests::bls_parse::{
-    bls_sort_compare, count_digits_in_filename, has_extension_ignore_case, is_native_architecture,
-    version_compare, BlsEntry, BootCountState,
+    bls_sort_compare, count_digits_in_filename, has_extension_ignore_case, id_before_0_17,
+    is_native_architecture, split_boot_counter, version_compare, BlsEntry, BootCountState,
 };
 
 // ---------------------------------------------------------------------------
@@ -360,6 +360,43 @@ fn bls_sort_version_descending_when_both_have_version() {
     );
 }
 
+#[test]
+fn bls_sort_ubuntu_kernel_hook_entries_newest_first() {
+    // Procedure bug 3acf249c (2026-07-02): LamBoot 0.11.18 listed 7.0.0-27
+    // below 7.0.0-15 on an Ubuntu VM. These are the entries
+    // tools/lamboot-kernel-hook writes there: {distro}-{version}.conf with
+    // the same sort-key and machine-id, so the version decides, and 27 must
+    // beat 15 numerically (and 15 must beat 9) in both sort modes.
+    let entry = |v: &str| {
+        BlsEntry::parse(
+            &format!("ubuntu-{v}.conf"),
+            &format!(
+                "title Ubuntu 26.04 ({v})\nversion {v}\nmachine-id 0123456789abcdef0123456789abcdef\n\
+                 sort-key ubuntu\nlinux /vmlinuz-{v}\ninitrd /initrd.img-{v}\n"
+            ),
+        )
+        .unwrap()
+    };
+    for ignore_sort_key in [false, true] {
+        let mut v = [
+            entry("7.0.0-15-generic"),
+            entry("7.0.0-27-generic"),
+            entry("7.0.0-9-generic"),
+        ];
+        v.sort_by(|a, b| bls_sort_compare(a, b, ignore_sort_key));
+        let order: Vec<&str> = v.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "ubuntu-7.0.0-27-generic",
+                "ubuntu-7.0.0-15-generic",
+                "ubuntu-7.0.0-9-generic"
+            ],
+            "ignore_sort_key = {ignore_sort_key}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 15. BLS sort — filename ascending when either lacks version (#51 fix)
 // ---------------------------------------------------------------------------
@@ -497,4 +534,59 @@ fn parsed_entry_equality_catches_options_change_across_sources() {
         a, b,
         "content difference must not be masked by source-field differences"
     );
+}
+
+// A '+' that isn't a boot counter. Debian's kernel versions have one, and the
+// entry's id used to be cut there.
+
+#[test]
+fn a_plus_in_a_debian_version_is_part_of_the_id() {
+    let entry = BlsEntry::parse(
+        "debian-7.3.6+deb14-amd64.conf",
+        "linux /vmlinuz-7.3.6+deb14-amd64\n",
+    )
+    .unwrap();
+    assert_eq!(entry.id, "debian-7.3.6+deb14-amd64");
+    assert_eq!(entry.tries_left, None);
+    assert_eq!(entry.tries_done, None);
+    assert_eq!(entry.boot_count_state(), BootCountState::Good);
+}
+
+#[test]
+fn two_flavours_of_one_upstream_version_get_different_ids() {
+    let a = BlsEntry::parse("debian-7.3.6+deb14-amd64.conf", "linux /a\n").unwrap();
+    let b = BlsEntry::parse("debian-7.3.6+deb14-cloud-amd64.conf", "linux /b\n").unwrap();
+    assert_ne!(a.id, b.id);
+}
+
+#[test]
+fn a_counter_after_a_version_with_a_plus_is_still_a_counter() {
+    let entry = BlsEntry::parse("debian-7.3.6+deb14-amd64+3-1.conf", "linux /vmlinuz\n").unwrap();
+    assert_eq!(entry.id, "debian-7.3.6+deb14-amd64");
+    assert_eq!(entry.tries_left, Some(3));
+    assert_eq!(entry.tries_done, Some(1));
+}
+
+#[test]
+fn split_boot_counter_takes_only_digit_counters_at_the_end() {
+    assert_eq!(split_boot_counter("a+3"), ("a", Some((3, 0))));
+    assert_eq!(split_boot_counter("a+3-1"), ("a", Some((3, 1))));
+    assert_eq!(split_boot_counter("a+03-00"), ("a", Some((3, 0))));
+    assert_eq!(split_boot_counter("a"), ("a", None));
+    assert_eq!(split_boot_counter("a+"), ("a+", None));
+    assert_eq!(split_boot_counter("a+3-"), ("a+3-", None));
+    assert_eq!(split_boot_counter("a+deb14"), ("a+deb14", None));
+    assert_eq!(split_boot_counter("a+3-amd64"), ("a+3-amd64", None));
+    assert_eq!(split_boot_counter("a+b+2"), ("a+b", Some((2, 0))));
+    // More digits than a u32 holds isn't a counter LamBoot can keep.
+    assert_eq!(split_boot_counter("a+99999999999"), ("a+99999999999", None));
+}
+
+#[test]
+fn the_old_cut_id_is_recoverable_for_matching_older_configuration() {
+    assert_eq!(
+        id_before_0_17("bls-debian-7.3.6+deb14-amd64"),
+        Some("bls-debian-7.3.6")
+    );
+    assert_eq!(id_before_0_17("bls-arch-7.3.6-arch1-2"), None);
 }

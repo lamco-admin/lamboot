@@ -17,9 +17,10 @@
 use std::{fs, path::PathBuf};
 
 use lamboot_fs_tests::pe_loader_pure::{
-    apply_relocations_to_slice, expected_machine, hex_encode_32, parse_headers, sha256_of,
-    validate_headers, PeLoadError, MAX_IMAGE_SIZE, MAX_SECTIONS, PE32_MAGIC, PE32_PLUS_MAGIC,
-    REL_DIR64,
+    apply_relocations_to_slice, expected_machine, hex_encode_32, parse_headers, place_aligned,
+    placement_alignment, placement_slack_pages, plan_wx, sha256_of, validate_headers, PeLoadError,
+    Placement, WxPlan, DLLCHAR_NX_COMPAT, MAX_IMAGE_SIZE, MAX_PLACEMENT_ALIGNMENT, MAX_SECTIONS,
+    PE32_MAGIC, PE32_PLUS_MAGIC, REL_DIR64,
 };
 
 // ---------------------------------------------------------------------------
@@ -531,5 +532,196 @@ fn pe32_image_is_rejected_cleanly() {
     match validate_headers(&s, &img) {
         Err(PeLoadError::UnsupportedPe32) => {}
         other => panic!("expected UnsupportedPe32, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W^X planning. The native loader sets page attributes only on images that
+// declare NX_COMPAT and whose code sections sit on their own pages; anything
+// else keeps the firmware's mapping, since making a shared code-and-data page
+// read-only or non-executable faults the image.
+// ---------------------------------------------------------------------------
+
+/// Patch a `build_pe` image: SectionAlignment, DllCharacteristics, and the
+/// one section's virtual address and characteristics.
+fn with_layout(
+    mut img: Vec<u8>,
+    e_lfanew: usize,
+    section_alignment: u32,
+    dll_characteristics: u16,
+    section_va: u32,
+    section_characteristics: u32,
+) -> Vec<u8> {
+    let opt = e_lfanew + 4 + 20;
+    let sec = opt + 24 + 88 + 16 * 8;
+    img[opt + 0x20..opt + 0x24].copy_from_slice(&section_alignment.to_le_bytes());
+    img[opt + 0x46..opt + 0x48].copy_from_slice(&dll_characteristics.to_le_bytes());
+    img[sec + 12..sec + 16].copy_from_slice(&section_va.to_le_bytes());
+    img[sec + 36..sec + 40].copy_from_slice(&section_characteristics.to_le_bytes());
+    img
+}
+
+const SCN_EXEC_READ: u32 = 0x6000_0020;
+const SCN_EXEC_READ_WRITE: u32 = 0xE000_0020;
+
+fn wx_plan_for(img: &[u8]) -> WxPlan {
+    plan_wx(&parse_headers(img).expect("fixture must parse"))
+}
+
+#[test]
+fn wx_applies_to_an_nx_compat_page_aligned_image() {
+    let img = with_layout(
+        build_pe(0x40, PE32_PLUS_MAGIC, 16, None),
+        0x40,
+        0x1000,
+        DLLCHAR_NX_COMPAT,
+        0x1000,
+        SCN_EXEC_READ,
+    );
+    assert_eq!(wx_plan_for(&img), WxPlan::Apply(vec![(0x1000, 0x1000)]));
+}
+
+#[test]
+fn wx_skips_an_image_without_nx_compat() {
+    let img = with_layout(
+        build_pe(0x40, PE32_PLUS_MAGIC, 16, None),
+        0x40,
+        0x1000,
+        0,
+        0x1000,
+        SCN_EXEC_READ,
+    );
+    assert_eq!(wx_plan_for(&img), WxPlan::Skip("not_nx_compat"));
+}
+
+#[test]
+fn wx_skips_sub_page_section_alignment_even_with_nx_compat() {
+    let img = with_layout(
+        build_pe(0x40, PE32_PLUS_MAGIC, 16, None),
+        0x40,
+        0x20,
+        DLLCHAR_NX_COMPAT,
+        0x1000,
+        SCN_EXEC_READ,
+    );
+    assert_eq!(wx_plan_for(&img), WxPlan::Skip("section_alignment"));
+}
+
+#[test]
+fn wx_skips_a_code_section_that_is_also_writable() {
+    let img = with_layout(
+        build_pe(0x40, PE32_PLUS_MAGIC, 16, None),
+        0x40,
+        0x1000,
+        DLLCHAR_NX_COMPAT,
+        0x1000,
+        SCN_EXEC_READ_WRITE,
+    );
+    assert_eq!(wx_plan_for(&img), WxPlan::Skip("writable_code_section"));
+}
+
+#[test]
+fn wx_skips_a_code_section_off_a_page_boundary() {
+    // The header claims page alignment, but the section doesn't start on a
+    // page; the flag and the alignment field are only promises.
+    let img = with_layout(
+        build_pe(0x40, PE32_PLUS_MAGIC, 16, None),
+        0x40,
+        0x1000,
+        DLLCHAR_NX_COMPAT,
+        0x1020,
+        SCN_EXEC_READ,
+    );
+    assert_eq!(wx_plan_for(&img), WxPlan::Skip("unaligned_section"));
+}
+
+#[test]
+fn wx_applies_to_lambootx64_itself() {
+    // LamBoot's own binary is NX_COMPAT with 4 KiB sections and a read-only
+    // .text, the shape of a current EFI-stub kernel.
+    let Some(bytes) = load_lamboot_efi() else {
+        eprintln!("SKIP: lambootx64.efi not built");
+        return;
+    };
+    let s = parse_headers(&bytes).expect("LamBoot's own binary must parse");
+    assert_ne!(s.dll_characteristics & DLLCHAR_NX_COMPAT, 0);
+    assert_eq!(s.section_alignment, 0x1000);
+    assert!(matches!(plan_wx(&s), WxPlan::Apply(ref r) if !r.is_empty()));
+}
+
+// ---------------------------------------------------------------------------
+// Placement on SectionAlignment
+// ---------------------------------------------------------------------------
+
+#[test]
+fn placement_follows_section_alignment() {
+    // x86_64 kernels declare 4 KiB, arm64 kernels 64 KiB.
+    assert_eq!(placement_alignment(0x1000), 0x1000);
+    assert_eq!(placement_alignment(0x10000), 0x10000);
+    assert_eq!(placement_alignment(0x20_0000), MAX_PLACEMENT_ALIGNMENT);
+}
+
+#[test]
+fn placement_falls_back_to_pages_for_odd_alignments() {
+    // Below a page, not a power of two, or past the cap: page alignment, as
+    // before, rather than a huge or meaningless slack.
+    assert_eq!(placement_alignment(0), 0x1000);
+    assert_eq!(placement_alignment(0x200), 0x1000);
+    assert_eq!(placement_alignment(0x3000), 0x1000);
+    assert_eq!(placement_alignment(0x40_0000), 0x1000);
+    assert_eq!(placement_slack_pages(0x1000), 0);
+}
+
+#[test]
+fn page_alignment_needs_no_slack() {
+    assert_eq!(
+        place_aligned(0x7654_3000, 0x1000),
+        Placement {
+            base: 0x7654_3000,
+            head_pages: 0,
+            tail_pages: 0
+        }
+    );
+}
+
+#[test]
+fn an_aligned_allocation_gives_back_only_the_tail() {
+    assert_eq!(placement_slack_pages(0x10000), 15);
+    assert_eq!(
+        place_aligned(0x7650_0000, 0x10000),
+        Placement {
+            base: 0x7650_0000,
+            head_pages: 0,
+            tail_pages: 15
+        }
+    );
+}
+
+#[test]
+fn an_unaligned_allocation_gives_back_both_sides() {
+    // 3 pages short of the boundary: The image starts 3 pages in, and the
+    // other 12 slack pages follow it.
+    let p = place_aligned(0x7650_d000, 0x10000);
+    assert_eq!(
+        p,
+        Placement {
+            base: 0x7651_0000,
+            head_pages: 3,
+            tail_pages: 12
+        }
+    );
+    assert_eq!(p.base % 0x10000, 0);
+}
+
+#[test]
+fn placement_always_stays_inside_the_slack() {
+    for align in [0x2000u64, 0x10000, 0x20_0000] {
+        for page in 0..(align / 0x1000) {
+            let alloc = 0x4000_0000 + page * 0x1000;
+            let p = place_aligned(alloc, align);
+            assert_eq!(p.base % align, 0);
+            assert_eq!(p.base, alloc + p.head_pages * 0x1000);
+            assert_eq!(p.head_pages + p.tail_pages, placement_slack_pages(align));
+        }
     }
 }

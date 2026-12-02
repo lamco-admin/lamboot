@@ -3,11 +3,19 @@
 
 set -e
 
-# Check if OVMF is available
-OVMF_CODE="/usr/share/OVMF/OVMF_CODE.fd"
-OVMF_VARS="/usr/share/OVMF/OVMF_VARS.fd"
+# Check if OVMF is available. Debian 13 and later ship only the 4 MiB images.
+OVMF_CODE=""
+for pair in /usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd \
+            /usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
+            /usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd; do
+    if [ -f "${pair%%:*}" ] && [ -f "${pair##*:}" ]; then
+        OVMF_CODE="${pair%%:*}"
+        OVMF_VARS="${pair##*:}"
+        break
+    fi
+done
 
-if [ ! -f "$OVMF_CODE" ]; then
+if [ -z "$OVMF_CODE" ]; then
     echo "OVMF firmware not found. Please install:"
     echo "  Ubuntu/Debian: apt install ovmf"
     echo "  Fedora: dnf install edk2-ovmf"

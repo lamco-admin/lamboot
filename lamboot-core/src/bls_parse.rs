@@ -125,18 +125,11 @@ impl BlsEntry {
         // Parse boot-counting suffix from filename:
         //   <base>+<tries_left>[-<tries_done>].conf
         let name_without_ext = filename.trim_end_matches(".conf");
-        if let Some(plus_pos) = name_without_ext.rfind('+') {
-            entry.id = String::from(&name_without_ext[..plus_pos]);
-            let count_part = &name_without_ext[plus_pos + 1..];
-            if let Some(dash_pos) = count_part.find('-') {
-                entry.tries_left = count_part[..dash_pos].parse().ok();
-                entry.tries_done = count_part[dash_pos + 1..].parse().ok();
-            } else {
-                entry.tries_left = count_part.parse().ok();
-                entry.tries_done = Some(0);
-            }
-        } else {
-            entry.id = String::from(name_without_ext);
+        let (base, counter) = split_boot_counter(name_without_ext);
+        entry.id = String::from(base);
+        if let Some((left, done)) = counter {
+            entry.tries_left = Some(left);
+            entry.tries_done = Some(done);
         }
 
         // Parse fields.
@@ -476,6 +469,42 @@ fn is_version_char(b: u8) -> bool {
 
 /// Count digits after a marker character in the filename (preserves
 /// zero-padding width when generating the next boot-counter name).
+/// Split an entry's name (without `.conf`) into its base and its boot counter.
+///
+/// The counter is `+LEFT` or `+LEFT-DONE` at the end of the name, both parts
+/// digits and nothing else. A `+` followed by anything else is part of the
+/// name: Debian's kernel versions carry one (`7.3.6+deb14-amd64`), and cutting
+/// there gave two kernels of one upstream version the same id.
+pub fn split_boot_counter(name: &str) -> (&str, Option<(u32, u32)>) {
+    let Some(plus) = name.rfind('+') else {
+        return (name, None);
+    };
+    let counter = &name[plus + 1..];
+    let (left, done) = match counter.split_once('-') {
+        Some((l, d)) => (l, Some(d)),
+        None => (counter, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(left) || !done.is_none_or(digits) {
+        return (name, None);
+    }
+    let (Ok(left), Ok(done)) = (left.parse(), done.map_or(Ok(0), str::parse)) else {
+        return (name, None);
+    };
+    (&name[..plus], Some((left, done)))
+}
+
+/// The id an entry had up to 0.16, when everything from the last `+` was cut
+/// off as if it were a boot counter. `None` when the id never had a `+`.
+///
+/// A `default_entry` or `fallback_order` written against that id (for example
+/// `bls-debian-7.3.6` for `bls-debian-7.3.6+deb14-amd64`) still has to find
+/// its entry, so the places that match a configured id try this form after
+/// the exact one.
+pub fn id_before_0_17(id: &str) -> Option<&str> {
+    id.rfind('+').map(|plus| &id[..plus])
+}
+
 pub fn count_digits_in_filename(filename: &str, marker: char) -> usize {
     let name = filename.trim_end_matches(".conf");
     if let Some(pos) = name.rfind(marker) {

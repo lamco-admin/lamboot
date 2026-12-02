@@ -1,0 +1,63 @@
+.TH LAMBOOT\-SIGN 1 "2026-12-01" "LamBoot" "LamBoot"
+.SH NAME
+lamboot\-sign \- sign LamBoot's EFI binaries with your own Secure Boot key
+.SH SYNOPSIS
+.B lamboot\-sign
+.RB [ \-\-interactive ]
+.SH DESCRIPTION
+.B lamboot\-sign
+signs the LamBoot boot loader and its diagnostic modules with a key you hold,
+for machines whose firmware
+.I db
+trusts your certificate instead of LamBoot's. The packaged binaries are
+already signed by Lamco Development; most installs never need this command.
+.PP
+It is run from a LamBoot source or build tree and expects, relative to the
+current directory:
+.TP
+.I keys/db.key
+the signing key, passphrase\-protected
+.TP
+.I keys/db.crt
+its certificate
+.TP
+.I dist/EFI/LamBoot/
+the unsigned binaries to sign, with
+.I dist/sbat.csv
+when an SBAT section is to be embedded
+.PP
+Each binary is signed with
+.BR sbsign (1)
+and checked with
+.BR sbverify (1).
+When
+.I dist/sbat.csv
+exists, the boot loader and the modules get it as their
+.I .sbat
+section first, which shim requires.
+.SH OPTIONS
+.TP
+.B \-\-interactive
+Ask for the key's passphrase on every signature instead of using a key
+unlocked for the session.
+.SH ENVIRONMENT
+.TP
+.B LAMBOOT_SIGN_KEY
+Path to a decrypted copy of the key, as left by the
+.I sign\-unlock
+helper for the length of a session.
+.TP
+.B LAMBOOT_SINGLE_CERT
+Set to 1 to sign with
+.I keys/db.crt
+only. Without it a second signature is added with the certificate in
+.IR keys\-archive/pre\-llc\-rename/db.crt ,
+which only Lamco's own release builds have.
+.SH SEE ALSO
+.BR lamboot\-install (8),
+.BR sbsign (1),
+.BR mokutil (1)
+.PP
+Key generation and enrollment:
+.UR https://lamco.ai/products/lamboot/docs/key\-generation/
+.UE .

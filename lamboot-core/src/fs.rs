@@ -62,7 +62,7 @@ pub(crate) struct VolumeIdentity {
     pub label: Option<String>,
     /// Zero-based index assigned at mount order. Stable within a boot.
     pub index: u32,
-    /// Short stable backend tag (`"fat"`, `"ext4-view@0.9.3"`, ...).
+    /// Short stable backend tag (`"fat"`, `"ext4-view@1.0.0"`, ...).
     pub backend_tag: BackendTag,
 }
 
@@ -271,10 +271,28 @@ impl Volume {
     /// Proxmox hosts. See FatBackend::fat_sfs_mut for the cache
     /// implementation.
     pub(crate) fn fat_sfs_mut(&mut self) -> Option<&mut SimpleFileSystem> {
+        // An ISO kept on the ESP promotes the ESP's backend to Shared while
+        // the ISO is mounted through it. Once that mount is dropped this
+        // volume holds the only reference, so take the backend back. It used
+        // to stay Shared, and every write for the rest of the boot (trust
+        // log, boot log, boot counters) failed with "write requires a FAT
+        // volume". While the ISO is still mounted the answer stays None: the
+        // mount reads through the same open.
+        if let BackendOwn::Shared(rc) = &self.backend {
+            if Rc::strong_count(rc) == 1 {
+                let BackendOwn::Shared(rc) =
+                    core::mem::replace(&mut self.backend, BackendOwn::Owned(Box::new(NullBackend)))
+                else {
+                    unreachable!("just matched Shared")
+                };
+                self.backend = match Rc::try_unwrap(rc) {
+                    Ok(cell) => BackendOwn::Owned(cell.into_inner()),
+                    Err(rc) => BackendOwn::Shared(rc),
+                };
+            }
+        }
         match &mut self.backend {
             BackendOwn::Owned(b) => b.fat_sfs_mut(),
-            // A shared (ISO-holding) backend is a read path, never the FAT write
-            // target — the ESP write target is never promoted to Shared.
             BackendOwn::Shared(_) => None,
         }
     }

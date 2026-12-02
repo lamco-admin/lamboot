@@ -34,7 +34,8 @@ class BootReport:
     hypervisor: str = ""
     iommu: str = ""
     iommu_units: int = 0
-    boot_timing_ms: str = ""
+    schema_version: int = 0
+    boot_timing: dict = dataclasses.field(default_factory=dict)
     raw: dict = dataclasses.field(default_factory=dict)
 
     @property
@@ -86,6 +87,35 @@ def parse(
         hypervisor=str(obj.get("hypervisor", "")),
         iommu=str(obj.get("iommu", "")),
         iommu_units=int(obj.get("iommu_units", 0) or 0),
-        boot_timing_ms=str(obj.get("boot_timing_ms", "")),
+        schema_version=_int_or_zero(obj.get("schema_version", 0)),
+        boot_timing=_timing(obj),
         raw=obj,
     )
+
+
+def _int_or_zero(value: object) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _timing(obj: dict) -> dict:
+    """Phase timings in ms, keyed by phase name (plus ``total``).
+
+    Schema v1 (LamBoot 0.17.0 on) writes the ``boot_timing`` object. Earlier
+    releases wrote the same object as ``boot_timing_ms``; some fixtures carry it
+    as a JSON string. Anything that isn't a name-to-number map reads as empty.
+    """
+    value = obj.get("boot_timing", obj.get("boot_timing_ms"))
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(k): v for k, v in value.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }

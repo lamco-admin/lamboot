@@ -84,6 +84,15 @@ pub const ALL_VERIFIED_VIA: &[&str] = &[
     V_FIRMWARE_LOADIMAGE,
 ];
 
+/// Schema version of the summary `boot.json` report (SPEC-BOOT-REPORT-JSON).
+/// A single integer, the same discipline as `LAMBOOT_INSTALLER_PROTOCOL_VERSION`:
+/// **additive** field additions do NOT bump it; renaming, removing, or retyping
+/// a field is a breaking change that DOES. Downstream consumers (`lamboot-monitor`,
+/// the health uploader, PDM/Grafana) gate on it. NOT swept by
+/// `tools/sync-versions.sh` — it is an independent semantic contract, bumped by
+/// hand with intent and documented in `docs/specs/SPEC-BOOT-REPORT-JSON.md`.
+pub const BOOT_REPORT_SCHEMA_VERSION: u32 = 1;
+
 // ---------------------------------------------------------------------------
 // Summary boot.json trust posture (issue #5)
 //
@@ -128,11 +137,13 @@ pub fn report_verified_via(sb: ReportSbState) -> &'static str {
 }
 
 /// `loader` token for the summary boot.json. Chainload targets (Windows,
-/// GRUB, EFI fallback) always go through firmware `LoadImage`; for kernels
-/// and UKIs the native PE loader runs unless policy pins `native_pe = "never"`
-/// (which collapses `choose_load_path` to the firmware path).
-pub fn report_loader(native_pe_never: bool, is_chainload: bool) -> &'static str {
-    if is_chainload || native_pe_never {
+/// GRUB, EFI fallback) always go through firmware `LoadImage`; for kernels and
+/// UKIs the token reflects the route `choose_load_path` actually takes. The
+/// caller passes `route_is_firmware` computed from that decision (not from
+/// policy alone) so `native_pe = "auto"` under `ActiveDirect` — which routes to
+/// firmware for the `db` check — is no longer mislabeled as the native loader.
+pub fn report_loader(route_is_firmware: bool, is_chainload: bool) -> &'static str {
+    if is_chainload || route_is_firmware {
         V_FIRMWARE_LOADIMAGE
     } else {
         V_NATIVE_PE_LOADER
@@ -192,6 +203,13 @@ impl TrustEvent {
     }
     pub fn with_status(mut self, s: impl core::fmt::Debug) -> Self {
         self.status = format!("{s:?}");
+        self
+    }
+    /// A status that is already text. `with_status` formats with `Debug`,
+    /// which is right for a `uefi::Status` and puts quotes around a `&str`:
+    /// `image_verified` carried `"\"SUCCESS\""` in the log until 0.17.0.
+    pub fn with_status_text(mut self, s: &str) -> Self {
+        self.status = String::from(s);
         self
     }
     pub fn with_note(mut self, n: &str) -> Self {
@@ -300,7 +318,7 @@ impl TrustLog {
             return String::new();
         }
         let start_seq = self.committed.len() as u64 + self.boot_seq;
-        let pending: Vec<TrustEvent> = self.events.drain(..).collect();
+        let pending: Vec<TrustEvent> = core::mem::take(&mut self.events);
         let serialized = serialize_events(&pending, start_seq);
         self.committed.extend(pending);
         serialized

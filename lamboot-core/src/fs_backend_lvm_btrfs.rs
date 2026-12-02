@@ -81,7 +81,8 @@ type LvBtrfsSource = SourceReader<lamlvm::OwnedLvReader<BlockIoSource>>;
 ///
 /// Lockstep with `BtrfsBackend`'s `BTRFS_BACKEND_TAG` version suffix so
 /// a single dep bump on lambutter updates both tags.
-pub(crate) const LVM_BTRFS_BACKEND_TAG: BackendTag = "lvm+lambutter@0.3.0-path";
+pub(crate) const LVM_BTRFS_BACKEND_TAG: BackendTag =
+    concat!("lvm+lambutter@", env!("LAMBOOT_DEP_LAMBUTTER"));
 
 /// A mounted btrfs-on-LV volume.
 pub(crate) struct LvmBtrfsBackend {
@@ -267,16 +268,13 @@ impl FsBackend for LvmBtrfsBackend {
             if name == "." || name == ".." {
                 continue;
             }
-            // The objectid comes from the directory entry, so this metadata is
+            // The inode comes from the directory entry, so this metadata is
             // ADVISORY (the name→inode binding the directory claims, not one
             // re-resolved by name) — callers must re-resolve before any
             // security decision. A per-entry metadata failure must not abort
             // the whole listing (else a crafted bad entry could hide its
             // siblings): surface the entry with unknown kind/size instead.
-            let inode = lambutter::Inode {
-                objectid: entry.inode_number,
-            };
-            let (kind, size) = match self.fs.metadata(&inode) {
+            let (kind, size) = match self.fs.metadata(&entry.inode) {
                 Ok(md) => {
                     let kind = if md.is_file() {
                         crate::fs_backend::FileKind::Regular

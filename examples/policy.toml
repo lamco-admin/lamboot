@@ -9,11 +9,12 @@ version = 1
 # Boot timeout in milliseconds (0 = wait indefinitely)
 default_timeout_ms = 5000
 
-# Default entry to boot when timeout expires.
-# This is the entry ID (filename without .conf for BLS entries,
-# or "windows", "grub", "refind", "fallback" for ESP entries).
+# Default entry to boot when timeout expires, and the one the menu starts on.
+# This is the entry ID: "bls-" and the file name without .conf for BLS
+# entries (fedora-6.12.0.conf is "bls-fedora-6.12.0"), or "windows", "grub",
+# "refind", "fallback" for ESP entries.
 # If not specified, the first entry by sort order is selected.
-# default_entry = "fedora-6.12.0"
+# default_entry = "bls-fedora-6.12.0"
 
 # v0.10 — Bug 22 / BLS sort-key cohort split levers (both ROOT-level keys).
 #
@@ -53,7 +54,9 @@ bls_ignore_sort_key = true
 # no policy.toml setting needed to enable.
 
 [security]
-# Refuse to boot if Secure Boot is disabled
+# When true and Secure Boot is off, nothing boots automatically: the menu
+# waits with a notice, and the trust log records it. An operator at the
+# machine can still pick an entry.
 secure_boot_required = false
 
 # Enable TPM measured boot (PCR 4/5/12)
@@ -76,24 +79,20 @@ allowlist = []
 # Denied EFI paths (overrides allowlist).
 denylist = []
 
-[ui]
-# Theme: "default" (more themes planned)
-theme = "default"
-
-# Font size: "small", "medium", "large"
-font_size = "medium"
-
 [modules]
 # Enable loading of diagnostic modules from \EFI\LamBoot\modules\
 # Set to false to disable module discovery entirely.
 enabled = true
 
 [watchdog]
-# Enable UEFI watchdog timer (prevents hangs)
+# The firmware watchdog resets the machine if LamBoot or the image it
+# starts hangs for longer than grace_seconds. It's paused while a menu waits for the
+# operator. Set to false to turn it off once the policy is read.
 enabled = true
 
-# Watchdog grace period in seconds
-grace_seconds = 15
+# The watchdog's period in seconds, from 120 to 300. A value outside that
+# range is brought to the nearer end and the trust log says so.
+grace_seconds = 300
 
 [loader]
 # SDS-3: native PE loader policy.
@@ -104,10 +103,15 @@ grace_seconds = 15
 # the v0.8.3 VM 122 kernel-load failure under Secure Boot.
 #
 # Values:
-#   "auto"   (default) — native loader when ShimLock::Verify succeeds
-#                         (or SB-off / directly-signed); firmware
-#                         fallback when verification unavailable.
-#   "always"          — always native, regardless of verification.
+#   "auto"   (default) — native loader when Secure Boot is off, or when
+#                         it's on and ShimLock::Verify accepted the
+#                         kernel; with Secure Boot on and no shim, the
+#                         firmware loads it so its db check runs.
+#   "always"          — native loader whenever that's safe (Secure Boot
+#                         off, or on with shim). With Secure Boot on and
+#                         no shim it's ignored and the firmware db check
+#                         runs: this file is plain text on the ESP, so a
+#                         setting here can't switch verification off.
 #   "never"           — firmware path (BS->LoadImage). v0.8.3 behavior,
 #                         kept as one-flag rollback.
 #

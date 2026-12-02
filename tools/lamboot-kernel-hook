@@ -112,14 +112,70 @@ get_distro_name() {
     fi
 }
 
+# True when this process's root isn't PID 1's, as when a kernel is installed
+# inside an installer's chroot of the target. When PID 1's root can't be read
+# it answers false, which keeps the host behavior.
+in_foreign_root() {
+    local self pid1
+    self=$(stat -c %d:%i / 2>/dev/null) || return 1
+    pid1=$(stat -c %d:%i /proc/1/root 2>/dev/null) || return 1
+    [ "$self" != "$pid1" ]
+}
+
 get_kernel_cmdline() {
     if [ -f "$CMDLINE_FILE" ]; then
         cat "$CMDLINE_FILE"
         return
     fi
+    # In a chroot, /proc/cmdline is the live system's command line (a live
+    # ISO's archisolabel= and the like), not the target's, so the target's
+    # root mount decides instead.
+    if in_foreign_root; then
+        cmdline_from_root_mount
+        return
+    fi
     if [ -f /proc/cmdline ]; then
         sed 's/BOOT_IMAGE=[^ ]* //; s/initrd=[^ ]* //' /proc/cmdline
     fi
+}
+
+# The options the target's root needs, from its mount, as lamboot-install
+# synthesizes them under --root: root= by UUID, the btrfs subvolume the root is
+# mounted from, and the LUKS volume it sits on. A bare root= isn't enough on a
+# btrfs subvolume layout (EndeavourOS, CachyOS and openSUSE use one by
+# default), where the kernel would mount the top-level volume and find no
+# system there.
+cmdline_from_root_mount() {
+    local src uuid fstype opts
+    read -r src uuid fstype opts <<<"$(findmnt -no SOURCE,UUID,FSTYPE,OPTIONS / 2>/dev/null)"
+    [ -n "$src" ] || return 0
+
+    local cmdline="root=${uuid:+UUID=}${uuid:-$src} rw"
+    if [ "$fstype" = "btrfs" ]; then
+        local subvol
+        subvol=$(tr ',' '\n' <<<"$opts" | grep -E '^(subvol|subvolid)=' | head -1)
+        [ -n "$subvol" ] && cmdline="${cmdline} rootflags=${subvol}"
+    fi
+
+    # LUKS: Walk the device chain under the root for a crypt layer, and take
+    # the LUKS header's UUID from the partition under it.
+    local node ntype crypt_name="" underlying="" in_crypt=0
+    while read -r node ntype; do
+        case "$ntype" in
+            crypt) crypt_name="$node"; in_crypt=1 ;;
+            part) if (( in_crypt )); then underlying="/dev/${node}"; break; fi ;;
+        esac
+    done < <(lsblk -snro NAME,TYPE "$src" 2>/dev/null)
+    if [ -n "$crypt_name" ]; then
+        local luks_uuid=""
+        [ -n "$underlying" ] && luks_uuid=$(cryptsetup luksUUID "$underlying" 2>/dev/null)
+        if [ -n "$luks_uuid" ]; then
+            cmdline="${cmdline} rd.luks.uuid=${luks_uuid} rd.luks.name=${luks_uuid}=${crypt_name}"
+        else
+            printf "lamboot-kernel-hook: WARNING: root is on LUKS (%s) but its UUID can't be read; set /etc/kernel/cmdline\n" "$crypt_name" >&2
+        fi
+    fi
+    printf '%s' "$cmdline"
 }
 
 # Inject root= (and ro) when the configured cmdline lacks it. Without root=
@@ -222,6 +278,9 @@ do_add() {
     [ -f /etc/machine-id ] && machine_id=$(cat /etc/machine-id)
 
     {
+        # lamboot-install --remove knows the hook's entries by this first line
+        # (HOOK_ENTRY_MARK there); the specification ignores '#' lines.
+        echo "# Written by lamboot-kernel-hook"
         echo "title      ${distro_name} (${version})"
         echo "version    ${version}"
         [ -n "$machine_id" ] && echo "machine-id ${machine_id}"
@@ -253,6 +312,9 @@ do_remove() {
         echo "lamboot-kernel-hook: removed ${entry_file}"
     fi
 }
+
+# Sourced by the test suite, the hook only defines its functions.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 action="${1:-}"
 version="${2:-}"

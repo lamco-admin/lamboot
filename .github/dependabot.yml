@@ -1,0 +1,55 @@
+version: 2
+updates:
+  # Rust dependencies of the bootloader workspace (lamboot-core, the modules,
+  # the host test crate).
+  #
+  # increase-if-necessary: an update the requirement already allows changes
+  # Cargo.lock only, so the minimums stay at Debian's archive versions
+  # (decision 37); a release outside the range (uefi 0.41, ext4-view 1.0)
+  # still opens a pull request, which is a decision, not a merge.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    versioning-strategy: increase-if-necessary
+    open-pull-requests-limit: 5
+    groups:
+      lockfile-patches:
+        # The UEFI bindings and ext4-view sit on Debian's floors and change
+        # what LamBoot does on real firmware and disks, so each surfaces as its
+        # own pull request.
+        exclude-patterns:
+          - "uefi"
+          - "uefi-raw"
+          - "ext4-view"
+        update-types:
+          - "patch"
+    ignore:
+      # Lamco's own readers are moved by hand with the crate plan, in step
+      # with their Debian packages.
+      - dependency-name: "lambutter"
+      - dependency-name: "lamxfs"
+      - dependency-name: "lamexfat"
+      - dependency-name: "lamzfs"
+      - dependency-name: "lamlvm"
+      - dependency-name: "lamfat"
+      - dependency-name: "lamfold*"
+
+  # The fuzz harness has its own workspace and lockfile.
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+    versioning-strategy: increase-if-necessary
+    open-pull-requests-limit: 2
+    ignore:
+      # The harness fuzzes the version the bootloader builds; it moves with the
+      # root workspace, not on its own.
+      - dependency-name: "ext4-view"
+      - dependency-name: "sha2"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3

@@ -7,6 +7,8 @@ extern crate alloc;
 
 mod acpi;
 mod autodiscovery;
+mod bli;
+mod bli_pure;
 mod block_source;
 mod bls;
 mod bls_parse;
@@ -22,20 +24,25 @@ mod discovery;
 mod discovery_pure;
 mod distro_iso;
 mod drivers;
+mod exit_trap;
 mod firmware_quirks;
 mod fs;
 mod fs_backend;
 mod fs_backend_btrfs;
+#[cfg(feature = "exfat")]
 mod fs_backend_exfat;
 mod fs_backend_ext4;
 mod fs_backend_fat;
 mod fs_backend_fat_ro;
+#[cfg(feature = "media")]
 mod fs_backend_lamfold;
 mod fs_backend_lvm;
 mod fs_backend_lvm_btrfs;
 mod fs_backend_lvm_dispatch;
 mod fs_backend_lvm_fat;
+#[cfg(feature = "xfs")]
 mod fs_backend_xfs;
+#[cfg(feature = "zfs")]
 mod fs_backend_zfs;
 mod fs_shared;
 mod fs_types;
@@ -53,15 +60,18 @@ mod partitions;
 mod pe_loader;
 mod pe_loader_pure;
 mod policy;
+mod policy_pure;
 mod preflight;
 mod read_limit_pure;
 mod report;
 mod sb_classify_pure;
+mod sb_reject_pure;
 mod secure;
 mod security_override;
 mod smbios;
 mod telemetry;
 mod tpm;
+mod tpm_pure;
 mod trust_log;
 mod trust_log_pure;
 mod uki;
@@ -74,6 +84,8 @@ use uefi::{prelude::*, Result};
 
 use crate::fs::Volume;
 
+// Armed before the policy can be read; `[watchdog] grace_seconds` replaces it
+// once it has been.
 const WATCHDOG_TIMEOUT_SECONDS: usize = 300; // 5 minutes
 
 /// Build information embedded at compile time.
@@ -93,6 +105,7 @@ fn efi_main() -> Status {
     }
 
     let image = uefi::boot::image_handle();
+    bli::note_start();
 
     info!("LamBoot v{VERSION} ({BUILD_TARGET}) starting...");
 
@@ -115,6 +128,12 @@ fn efi_main() -> Status {
 fn run_bootloader(image: Handle) -> Result<Status> {
     let mut telemetry = telemetry::BootTelemetry::new();
     let mut bootlog = bootlog::BootLog::new();
+
+    // Surface the compiled native-FS backend set in the boot log. This also
+    // genuinely references the `LAMBOOT_NATIVE_FS=` marker literal so it is
+    // retained through release dead-strip and the host installer can grep it
+    // back out of the binary it installs (see version::NATIVE_FS_MARKER).
+    info!("native FS backends: {}", crate::version::NATIVE_FS_MARKER);
 
     // Phase 1: Health assessment (infallible — NVRAM persistence is best-effort)
     let t = telemetry::timestamp_ms();
@@ -312,6 +331,26 @@ fn run_bootloader(image: Handle) -> Result<Status> {
         log::warn!("Failed to load policy, using defaults: {e:?}");
         (policy::Policy::default(), alloc::vec::Vec::new())
     });
+    // The watchdog was armed in efi_main, before the policy could be read, so
+    // a hang while mounting the ESP is still covered. `[watchdog] enabled =
+    // false` takes it off from here on.
+    if !policy.watchdog_enabled {
+        let _ = uefi::boot::set_watchdog_timer(0, 0x10000, None);
+        info!("Watchdog disabled by policy");
+        trust_log.record(
+            trust_log::TrustEvent::new("watchdog_disabled")
+                .with_path("/EFI/LamBoot/policy.toml")
+                .with_note("[watchdog] enabled = false"),
+        );
+    } else if policy.watchdog_grace_seconds as usize != WATCHDOG_TIMEOUT_SECONDS {
+        // Re-arm with the operator's period. Arming restarts the count, so
+        // this boot gets the full period from here.
+        arm_watchdog(&policy);
+        info!(
+            "Watchdog period {} s from policy",
+            policy.watchdog_grace_seconds
+        );
+    }
     // v0.11.0: arm gated diag breadcrumbs from policy. Default off — one
     // atomic load per call site when off, FAT write when on.
     diag::set_enabled(policy.diagnostics_verbose);
@@ -401,7 +440,7 @@ fn run_bootloader(image: Handle) -> Result<Status> {
     match partitions::mount_xbootldr(&discovered_partitions) {
         Some(xbootldr) => {
             // Provenance: record WHICH backend read the XBOOTLDR /boot — the
-            // native FatRo reader (`fatfs-ro@…`) when the firmware refused the
+            // native FatRo reader (`lamfat-ro@…`) when the firmware refused the
             // volume, or the firmware FAT backend (`fat`) when it served it.
             // Same `volume_mounted` event the ext4/btrfs/LVM mounts emit, so a
             // host-side audit can trace the kernel source uniformly instead of
@@ -430,9 +469,12 @@ fn run_bootloader(image: Handle) -> Result<Status> {
             // the firmware or FatRo is an auditable condition, not a silent
             // skip — record it so a `/boot` LamBoot can't read is visible in
             // the trust log rather than only inferable from a missing entry.
+            // An XBOOTLDR holding ext4 or another natively read filesystem
+            // isn't a failure: the native mounts below read it.
             if discovered_partitions
                 .iter()
                 .any(|p| p.partition_type == partitions::PartType::Xbootldr)
+                && partitions::xbootldr_native_fs(&discovered_partitions).is_none()
             {
                 trust_log.record(trust_log::TrustEvent::new("xbootldr_mount_failed").with_note(
                     "XBOOTLDR partition present but unmountable (firmware refused and FatRo failed)",
@@ -572,6 +614,7 @@ fn run_bootloader(image: Handle) -> Result<Status> {
     // shim-review. lamxfs holds the partition's BlockIO exclusive for the
     // backend's lifetime, so the Step-4 media loop below skips it (no
     // double-mount), exactly as the ext4/btrfs loops do.
+    #[cfg(feature = "xfs")]
     for part in &discovered_partitions {
         let Some(fs_info) = partitions::probe_superblock(part.handle) else {
             continue;
@@ -629,6 +672,7 @@ fn run_bootloader(image: Handle) -> Result<Status> {
     // media (USB stick, SD card) carrying a kernel + initrd or a boot image —
     // never the ESP and never a Linux root, so it does not overlap the loops
     // above. Same exclusive-BlockIO discipline: the Step-4 media loop skips it.
+    #[cfg(feature = "exfat")]
     for part in &discovered_partitions {
         let Some(fs_info) = partitions::probe_superblock(part.handle) else {
             continue;
@@ -690,6 +734,7 @@ fn run_bootloader(image: Handle) -> Result<Status> {
     // for the pool's lifetime, so the Step-4 media loop skips it. ZFS members are
     // never the ESP and never read by the ext4/btrfs/xfs backends, so there is no
     // overlap.
+    #[cfg(feature = "zfs")]
     {
         type ZfsMember =
             lamzfs::PoolMember<block_source::SourceReader<block_source::BlockIoSource>>;
@@ -776,6 +821,7 @@ fn run_bootloader(image: Handle) -> Result<Status> {
     // duplicate Volume. The ESP is already excluded by
     // `scan_discoverable_partitions`, so exclusive-opening these handles is safe
     // (the same thing the ext4 loop's `probe_superblock` does).
+    #[cfg(feature = "media")]
     for part in &discovered_partitions {
         let Ok(source) = block_source::BlockIoSource::open(part.handle) else {
             continue; // held by an ext4/btrfs/FatRo mount above, or unreadable
@@ -971,6 +1017,28 @@ fn run_bootloader(image: Handle) -> Result<Status> {
             .with_note(&format!("pv_signatures_found={lvm_pv_count}")),
     );
 
+    // An XBOOTLDR holding a non-FAT filesystem was left to the native mounts
+    // above. If none of them took it (the mount failed, or this build lacks
+    // that reader), /boot is unreadable, and that belongs in the trust log as
+    // much as the FAT failure recorded earlier.
+    if let Some(info) = partitions::xbootldr_native_fs(&discovered_partitions) {
+        let xbootldr_guid = discovered_partitions
+            .iter()
+            .find(|p| p.partition_type == partitions::PartType::Xbootldr)
+            .map(|p| p.unique_guid);
+        let mounted = extra_volumes.iter().any(|v| {
+            v.identity().partition_guid.is_some() && v.identity().partition_guid == xbootldr_guid
+        });
+        if !mounted {
+            trust_log.record(
+                trust_log::TrustEvent::new("xbootldr_mount_failed").with_note(&format!(
+                    "XBOOTLDR holds {:?}, which no native reader mounted (failed or not built in)",
+                    info.fs_type
+                )),
+            );
+        }
+    }
+
     // Phase 7: Discover boot entries (BLS across all volumes per SDS-5,
     // then ESP-only fallback for Windows/UKI/other-loaders/tools).
     bootlog.info(Some(&mut esp), "Discovering boot entries...");
@@ -1076,6 +1144,15 @@ fn run_bootloader(image: Handle) -> Result<Status> {
         }
     }
 
+    // Boot Loader Interface: tell the OS what LamBoot found and how it boots,
+    // and take its requests (`bootctl set-default`, `bootctl set-timeout`,
+    // `systemctl reboot --boot-loader-entry=` / `--boot-loader-menu=`).
+    let bli_ids: Vec<String> = entries.iter().map(bli::entry_id).collect();
+    bli::publish_entries(&bli_ids);
+    bli::publish_boot_info(esp.identity().partition_guid, tpm.active_pcr_banks());
+    let os_requests = bli::take_os_requests();
+    let policy = bli::apply_os_requests(policy, &entries, &bli_ids, &os_requests, &mut trust_log);
+
     let bootable_count = entries
         .iter()
         .filter(|e| e.icon != boot_types::Icon::Tools)
@@ -1097,13 +1174,6 @@ fn run_bootloader(image: Handle) -> Result<Status> {
             ),
         );
     }
-
-    // Phase 7.2: OS identification
-    // NOTE: Extra volume scanning (identify_os, resolve_kernel_path) is disabled.
-    // The ext4/btrfs drivers hang when traversing large root filesystems under
-    // UEFI's single-threaded I/O. BLS entries from the ESP are sufficient for
-    // Fedora/Debian — they include full kernel paths and distro names.
-    // TODO: re-enable with a volume-type filter (only scan XBOOTLDR, not root)
 
     // Phase 7.3: Auto root= generation from discoverable partitions
     if !discovered_partitions.is_empty() {
@@ -1150,12 +1220,76 @@ fn run_bootloader(image: Handle) -> Result<Status> {
 
     // Phase 8: Crash loop check
     let mut in_crash_loop = health::is_crash_loop(policy.crash_threshold);
+    // Set once a kernel boot hits a deterministic Secure Boot db-reject
+    // (ActiveDirect, no shim, kernel not in db). From then on the menu holds
+    // for the operator (no auto-boot) so a headless host does not tight-loop
+    // re-selecting an unbootable entry — see the reject handler in the loop.
+    let mut sb_reject_hold = false;
+    // Entries that failed to start this boot: Secure Boot refused them, or
+    // they failed to load or came back with an error. The fallback and
+    // recovery picks skip them, or a failing entry would be selected again
+    // and loop.
+    let mut failed_entries: Vec<String> = Vec::new();
+    // Set when an entry failed to start; the recovery menu shows it.
+    let mut failure_notice: Option<String> = None;
+    // Shown on the held menu's notice line. The full remedy goes to the console
+    // log and the trust log, which a screen-only host never shows, so the menu
+    // must say it too. Kept near 100 columns so the 8 px font fits at 1024 px.
+    const SB_REJECT_NOTICE: &str = "Secure Boot refused the kernel (not in db, no shim). \
+                                    Install shim and MOK, or sign the kernel for db.";
+    // `[security] secure_boot_required = true` on a machine whose Secure Boot
+    // is off: nothing boots by itself. The menu holds with the reason on
+    // screen, and an operator at the machine can still pick an entry.
+    const SB_REQUIRED_NOTICE: &str = "Secure Boot is off, and policy.toml requires it \
+                                      (secure_boot_required). Nothing boots automatically.";
+    let sb_required_hold =
+        policy.secure_boot_required && matches!(sb_state, secure::SecureBootState::Disabled);
+    if sb_required_hold {
+        log::warn!("Secure Boot is off and secure_boot_required is set; holding the menu");
+        trust_log.record(
+            trust_log::TrustEvent::new("secure_boot_required_unmet")
+                .with_path("/EFI/LamBoot/policy.toml")
+                .with_note("Secure Boot is off; automatic boot withheld"),
+        );
+        trust_log.flush(&mut esp);
+    }
     if in_crash_loop {
         log::warn!(
             "Crash loop detected! Counter {} >= threshold {}. Selecting fallback.",
             crash_count,
             policy.crash_threshold,
         );
+        // The entry those boots started is the one that keeps crashing.
+        // Recovery used to take the first bootable entry, which is the
+        // default, which is that same entry: it was booted again on every
+        // reset and the counter only climbed. Treat it as failed, so the
+        // fallback and recovery picks go to another entry. With no other
+        // entry to go to it stays a candidate, since a machine with one
+        // kernel has nothing else to try.
+        // Only on a machine that has reported good boots before: without
+        // that, the counter is no evidence of a crash (see
+        // `health::success_reporting_seen`).
+        let last_entry = if health::success_reporting_seen() {
+            health::last_boot_entry()
+        } else {
+            log::warn!(
+                "Crash loop: this system has never reported a good boot, so no entry is set aside"
+            );
+            None
+        };
+        if let Some(last) = last_entry {
+            let another = entries
+                .iter()
+                .any(|e| e.icon != boot_types::Icon::Tools && e.id != last);
+            if another && entries.iter().any(|e| e.id == last) {
+                log::warn!("Crash loop: setting aside the entry it happened in: {last}");
+                trust_log.record(
+                    trust_log::TrustEvent::new("crash_loop_entry_set_aside").with_path(&last),
+                );
+                trust_log.flush(&mut esp);
+                failed_entries.push(last);
+            }
+        }
     }
 
     // Store telemetry before entering menu
@@ -1173,7 +1307,8 @@ fn run_bootloader(image: Handle) -> Result<Status> {
 
     // Phase 9+10: Menu → boot loop.
     // Chainloaded tools (diag-shell, etc.) return to this loop after exiting.
-    // Kernel/UKI boots don't return (they take over the machine).
+    // A kernel or UKI that boots doesn't return; one that fails to start
+    // comes back here and recovery picks another entry.
     loop {
         let gui_sys_info = gui::SystemInfoDisplay {
             vmid: vmid.clone(),
@@ -1187,10 +1322,29 @@ fn run_bootloader(image: Handle) -> Result<Status> {
         // with a SHORT timeout (not the normal one) so an attended operator can
         // still intervene at the threshold while a headless host proceeds.
         const CRASH_RECOVERY_TIMEOUT_MS: u32 = 8000;
-        let menu_result = if in_crash_loop {
-            if let Some(entry) = select_fallback(&entries, &policy) {
+        let menu_result = if sb_reject_hold {
+            // A prior deterministic Secure Boot db-reject means auto-booting
+            // again is futile (the same entry re-rejects) — so hold the menu
+            // for the operator: timeout 0 disables auto-boot, an attended
+            // operator can pick another entry, and a headless host stays here
+            // with the reject notice on screen rather than reset-looping. The
+            // notice takes the footer line over any cohort notice, since it's
+            // why nothing boots.
+            let mut hold = policy.clone();
+            hold.default_timeout_ms = 0;
+            run_menu_with_fallback(&entries, &hold, &gui_sys_info, Some(SB_REJECT_NOTICE))
+        } else if sb_required_hold {
+            // Ahead of crash recovery: a fallback pick is an automatic boot
+            // too, and the policy withholds those.
+            let mut hold = policy.clone();
+            hold.default_timeout_ms = 0;
+            run_menu_with_fallback(&entries, &hold, &gui_sys_info, Some(SB_REQUIRED_NOTICE))
+        } else if in_crash_loop {
+            // After a failure this boot, the menu says what failed.
+            let notice = failure_notice.as_deref().or(cohort_notice.as_deref());
+            if let Some(entry) = select_fallback(&entries, &policy, &failed_entries) {
                 Ok(entry)
-            } else if let Some(entry) = select_crash_recovery_entry(&entries) {
+            } else if let Some(entry) = select_crash_recovery_entry(&entries, &failed_entries) {
                 // No operator-configured fallback. Earlier this auto-booted the
                 // recovery entry with NO menu — which on a deterministically-bad
                 // entry re-picks it every boot with no operator escape. Instead
@@ -1200,7 +1354,7 @@ fn run_bootloader(image: Handle) -> Result<Status> {
                 // the timeout (the crash counter, now reset only on a *successful*
                 // boot, keeps accumulating across genuinely-failing recoveries).
                 log::warn!(
-                    "Crash loop, no fallback_order — short-timeout menu, default = recovery entry: {} ({})",
+                    "Recovery, no fallback_order — short-timeout menu, default = recovery entry: {} ({})",
                     entry.name,
                     entry.id,
                 );
@@ -1208,12 +1362,15 @@ fn run_bootloader(image: Handle) -> Result<Status> {
                 recovery_policy.default_timeout_ms = CRASH_RECOVERY_TIMEOUT_MS;
                 recovery_policy.default_entry = Some(entry.id.clone());
                 recovery_policy.default_pattern = None;
-                run_menu_with_fallback(
-                    &entries,
-                    &recovery_policy,
-                    &gui_sys_info,
-                    cohort_notice.as_deref(),
-                )
+                run_menu_with_fallback(&entries, &recovery_policy, &gui_sys_info, notice)
+            } else if !failed_entries.is_empty() {
+                // Every bootable entry failed to start this boot, and would
+                // fail the same way again. Hold the menu for the operator, as
+                // after a Secure Boot refusal, rather than send the machine
+                // on to the firmware's next boot option.
+                let mut hold = policy.clone();
+                hold.default_timeout_ms = 0;
+                run_menu_with_fallback(&entries, &hold, &gui_sys_info, notice)
             } else {
                 // Nothing bootable at all — fall through to the menu so a human
                 // (if present) can act; there is no entry to auto-boot.
@@ -1230,12 +1387,11 @@ fn run_bootloader(image: Handle) -> Result<Status> {
                 // must not strand an unattended/fleet host in firmware setup.
                 // Boot a deterministic recovery entry non-interactively first;
                 // only fall back to firmware setup when nothing is bootable.
-                // This cannot spin: a failed kernel boot returns out of
-                // run_bootloader (it is not a tool, so the loop does not
-                // re-enter the menu), and the on-disk crash counter makes the
-                // NEXT boot's crash-loop detection take over.
+                // This cannot spin: an entry that fails to start goes into
+                // `failed_entries`, which the recovery pick skips, so each
+                // entry is tried at most once and then firmware setup follows.
                 log::error!("Menu failed: {e}.");
-                let Some(entry) = select_crash_recovery_entry(&entries) else {
+                let Some(entry) = select_crash_recovery_entry(&entries, &failed_entries) else {
                     log::error!(
                         "No bootable entry after menu failure; rebooting to firmware setup."
                     );
@@ -1258,7 +1414,12 @@ fn run_bootloader(image: Handle) -> Result<Status> {
         );
         bootlog.flush(&mut esp);
 
-        let _ = health::record_boot_entry(&selection.id);
+        let _ = health::record_boot_entry(&selection.id, &bli::entry_id(&selection));
+        // This band's firmware calls are tuned for ASUS G10AJ-class firmware
+        // (conout_fat_coupling); don't add one there.
+        if !firmware_quirks.conout_fat_coupling {
+            bli::publish_exec_time();
+        }
         let report_sb = match sb_state {
             secure::SecureBootState::Disabled => trust_log_pure::ReportSbState::Off,
             secure::SecureBootState::ActiveWithShim => trust_log_pure::ReportSbState::Shim,
@@ -1275,7 +1436,7 @@ fn run_bootloader(image: Handle) -> Result<Status> {
             host_node: host_node.clone(),
             telemetry_json: telemetry.to_json(),
             report_sb,
-            native_pe_never: matches!(policy.loader_native_pe, policy::LoaderNativePeMode::Never),
+            route_is_firmware: boot::predicted_route_is_firmware(policy.loader_native_pe, sb_state),
         };
         report::write_boot_report(&mut esp, &selection, &boot_ctx)?;
 
@@ -1325,9 +1486,10 @@ fn run_bootloader(image: Handle) -> Result<Status> {
         // in audit.log but the next one doesn't, TPM is the freeze.
         crate::diag::append(&mut esp, "LAMDIAG2 before_cmdline_tpm\n");
 
-        if let boot_types::EntryKind::LinuxLegacy { ref options, .. }
-        | boot_types::EntryKind::Uki { ref options, .. } = selection.kind
-        {
+        // A UKI's stub measures its own command line (see boot_uki). For a
+        // kernel, the boot path measures the same string again for its trust
+        // event, and TpmContext extends it once.
+        if let boot_types::EntryKind::LinuxLegacy { ref options, .. } = selection.kind {
             let _ = tpm.measure_cmdline(options);
         }
 
@@ -1428,9 +1590,64 @@ fn run_bootloader(image: Handle) -> Result<Status> {
             trust_log.flush(&mut all_volumes[0]);
         }
 
+        // #17: a deterministic Secure Boot db-reject — Auto+ActiveDirect routed
+        // the kernel to firmware BS->LoadImage (the C1 must-reject), which
+        // refused it because a stock distro kernel is not in db — can never
+        // succeed by retrying. Fail actionably instead of returning the error
+        // into a watchdog reset loop: name the two operator remedies, clear the
+        // crash counter (a config problem, not a crash), and hold at the menu.
+        if !is_tool {
+            if let Err(ref e) = result {
+                let st = e.status();
+                let auth_failure =
+                    st == uefi::Status::ACCESS_DENIED || st == uefi::Status::SECURITY_VIOLATION;
+                let active_direct = matches!(sb_state, secure::SecureBootState::ActiveDirect);
+                if sb_reject_pure::is_deterministic_sb_reject(auth_failure, active_direct) {
+                    log::error!(
+                        "Secure Boot refused '{selection_name}': the kernel is not authenticated \
+                         by firmware db (Secure Boot on, no shim). Remedies: (a) install a shim and \
+                         enroll the distro key in MOK, or (b) sign the kernel with a key in db. \
+                         Holding at the menu."
+                    );
+                    trust_log.record(
+                        trust_log::TrustEvent::new("kernel_sb_db_rejected")
+                            .with_path(&selection_name)
+                            .with_status(st)
+                            .with_verified_via(trust_log_pure::V_DEGRADED_TRUST_SB_DIRECT)
+                            .with_note(
+                                "kernel not in firmware db under ActiveDirect (no shim); \
+                                 deterministic — install shim+MOK or sign the kernel for db",
+                            ),
+                    );
+                    trust_log.flush(&mut all_volumes[0]);
+                    // Deterministic config failure, not a crash — do not let it
+                    // accumulate toward crash-loop recovery churn.
+                    if let Err(e) = health::clear_crash_counter_deterministic() {
+                        // The hold still stops a reset loop, but the counter
+                        // keeps what this refusal added; say so for the audit.
+                        trust_log.record(
+                            trust_log::TrustEvent::new("crash_counter_clear_failed")
+                                .with_path(&selection_name)
+                                .with_status(e.status()),
+                        );
+                    }
+                    // Reclaim the volumes and return to the (held) menu rather
+                    // than propagating the error into a reset. `remove`, not
+                    // `swap_remove`: entries name their volume by index, so the
+                    // extras must keep their order.
+                    esp = all_volumes.remove(0);
+                    extra_volumes = all_volumes;
+                    sb_reject_hold = true;
+                    failed_entries.push(selection_id.clone());
+                    in_crash_loop = false;
+                    continue;
+                }
+            }
+        }
+
         if is_tool {
             // Tool returned — reclaim volumes and loop back to menu
-            esp = all_volumes.swap_remove(0);
+            esp = all_volumes.remove(0);
             extra_volumes = all_volumes;
             info!("Tool returned, re-entering menu");
             // After returning from a tool, don't auto-boot again
@@ -1438,28 +1655,51 @@ fn run_bootloader(image: Handle) -> Result<Status> {
             continue;
         }
 
-        // Kernel/UKI boot — if we get here, the image RETURNED (unusual: a
-        // successful handoff via start_image does not return). Mark success
-        // ONLY on an Ok return. On Err the boot failed, so we must NOT reset
-        // the crash counter — leaving it intact lets the next boot's
-        // assess_boot_health() accumulate it so crash-loop detection engages
-        // after the threshold. (Resetting it here is what would turn a
-        // repeatedly-failing boot — including the menu-failure recovery path
-        // above — into an unbreakable cross-boot loop.)
-        if result.is_ok() {
-            let _ = health::mark_boot_success();
+        // A kernel or UKI that failed to start, or came back with an error.
+        // Returning the error would send the firmware on to its next boot
+        // option, which can be another loader, a network boot or setup, and
+        // LamBoot's crash recovery would never run. Recover here instead, the
+        // way a crash loop does: The entry is skipped for the rest of this
+        // boot, and the fallback or the recovery menu goes next. The crash
+        // counter keeps this failure until a boot succeeds.
+        if let Err(ref e) = result {
+            let status = e.status();
+            log::error!("'{selection_name}' failed to start ({status:?}); choosing another entry");
+            failed_entries.push(selection_id.clone());
+            failure_notice = Some(failure_notice_text(&selection_name, status));
+            esp = all_volumes.remove(0);
+            extra_volumes = all_volumes;
+            in_crash_loop = true;
+            continue;
         }
+
+        // The image came back with success (unusual: a kernel that boots
+        // never returns), so the boot counts as successful.
+        let _ = health::mark_boot_success();
         return result;
     }
 }
 
-/// Try to find a configured fallback entry.
+/// Try to find a configured fallback entry that hasn't failed this boot.
 fn select_fallback(
     entries: &[boot_types::BootEntry],
     policy: &policy::Policy,
+    failed: &[String],
 ) -> Option<boot_types::BootEntry> {
-    for fallback_id in &policy.fallback_order {
-        if let Some(entry) = entries.iter().find(|e| &e.id == fallback_id) {
+    for fallback_id in policy
+        .fallback_order
+        .iter()
+        .filter(|id| !failed.contains(id))
+    {
+        // The exact id first, then the id as it was before 0.17 (cut at a
+        // `+` in the version), which is what an older policy.toml names.
+        let found = entries.iter().find(|e| &e.id == fallback_id).or_else(|| {
+            entries
+                .iter()
+                .filter(|e| !failed.contains(&e.id))
+                .find(|e| bls_parse::id_before_0_17(&e.id) == Some(fallback_id.as_str()))
+        });
+        if let Some(entry) = found {
             log::info!("Using fallback entry: {} ({})", entry.name, entry.id);
             return Some(entry.clone());
         }
@@ -1468,25 +1708,39 @@ fn select_fallback(
     None
 }
 
-/// Deterministic last-resort recovery pick for a crash loop with no configured
-/// `fallback_order`: the first bootable (non-tool) entry. Used to keep a
-/// headless host from hanging in the interactive menu at the crash threshold.
-fn select_crash_recovery_entry(entries: &[boot_types::BootEntry]) -> Option<boot_types::BootEntry> {
+/// The recovery menu's notice after an entry failed to start. Kept near 100
+/// columns, like the Secure Boot notice, so the 8 px font fits at 1024 px.
+fn failure_notice_text(name: &str, status: uefi::Status) -> String {
+    let name: String = name.chars().take(56).collect();
+    format!("'{name}' failed to start ({status:?}).")
+}
+
+/// Deterministic last-resort recovery pick, after a crash loop or a failure
+/// this boot, when no `fallback_order` entry is left: the first bootable
+/// (non-tool) entry that hasn't failed this boot. Used to keep a headless host
+/// from hanging in the interactive menu.
+fn select_crash_recovery_entry(
+    entries: &[boot_types::BootEntry],
+    failed: &[String],
+) -> Option<boot_types::BootEntry> {
     // Prefer a non-tool entry that PASSED preflight (no Error), so a
     // non-interactive recovery boot does not deterministically pick a
     // known-broken entry (e.g. kernel/initrd missing → boot_entry returns
     // NOT_FOUND). Fall back to any non-tool entry when none are preflight-clean
-    // (preflight is advisory and may be absent / all-Error).
+    // (preflight is advisory and may be absent / all-Error). Entries that
+    // failed to start this boot are never candidates: they'd fail again.
+    let candidate =
+        |e: &&boot_types::BootEntry| e.icon != boot_types::Icon::Tools && !failed.contains(&e.id);
     entries
         .iter()
+        .filter(candidate)
         .find(|e| {
-            e.icon != boot_types::Icon::Tools
-                && !matches!(
-                    e.preflight.as_ref().map(|pf| pf.status),
-                    Some(boot_types::PreflightStatus::Error)
-                )
+            !matches!(
+                e.preflight.as_ref().map(|pf| pf.status),
+                Some(boot_types::PreflightStatus::Error)
+            )
         })
-        .or_else(|| entries.iter().find(|e| e.icon != boot_types::Icon::Tools))
+        .or_else(|| entries.iter().find(candidate))
         .cloned()
 }
 
@@ -1497,6 +1751,41 @@ fn select_crash_recovery_entry(entries: &[boot_types::BootEntry]) -> Option<boot
 /// is a reboot loop. The text menu the code already supports is the correct
 /// degraded path.
 fn run_menu_with_fallback(
+    entries: &[boot_types::BootEntry],
+    policy: &policy::Policy,
+    gui_sys_info: &gui::SystemInfoDisplay,
+    cohort_notice: Option<&str>,
+) -> uefi::Result<boot_types::BootEntry> {
+    // A menu that won't boot anything by itself waits for the operator as long
+    // as it takes: a policy timeout of 0 ("wait forever"), the Secure Boot
+    // reject hold, a one-shot request for the menu. The watchdog armed in
+    // efi_main would reset the machine after five minutes instead, and on the
+    // reject hold that's a slow reset loop, so it's paused for the wait and
+    // re-armed before LamBoot goes on. A menu with nothing bootable keeps the
+    // watchdog: its reset retries a machine whose disk wasn't ready.
+    let waits_for_operator =
+        policy.default_timeout_ms == 0 && entries.iter().any(|e| e.icon != boot_types::Icon::Tools);
+    if waits_for_operator {
+        let _ = uefi::boot::set_watchdog_timer(0, 0x10000, None);
+    }
+    let result = run_menu_ui(entries, policy, gui_sys_info, cohort_notice);
+    if waits_for_operator && policy.watchdog_enabled {
+        arm_watchdog(policy);
+    }
+    result
+}
+
+/// Arm the firmware watchdog for the policy's period (`[watchdog]
+/// grace_seconds`, already held between its floor and ceiling). Best-effort,
+/// like the first arming in `efi_main`.
+fn arm_watchdog(policy: &policy::Policy) {
+    let seconds = policy.watchdog_grace_seconds as usize;
+    if let Err(e) = uefi::boot::set_watchdog_timer(seconds, 0x10000, None) {
+        log::warn!("arming the watchdog for {seconds} s failed ({e:?}); continuing without it");
+    }
+}
+
+fn run_menu_ui(
     entries: &[boot_types::BootEntry],
     policy: &policy::Policy,
     gui_sys_info: &gui::SystemInfoDisplay,

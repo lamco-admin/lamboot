@@ -23,7 +23,8 @@
 //! ```
 //!
 //! Write failures are silently tolerated so that trust recording never blocks
-//! boot. The log is truncated on each boot.
+//! boot. The log is appended to: it holds every boot since it was created, each
+//! starting at a `boot_start` event with `seq` back at zero.
 
 // Canonical module boundary: consumers in the bootloader import from
 // `crate::trust_log`, not `crate::trust_log_pure` (which is an impl
@@ -88,7 +89,28 @@ impl TrustLog {
             log::warn!("trust-log write skipped: log path failed canonicalization");
             return;
         };
-        match writer.true_append(path.as_path(), buf.as_bytes()) {
+        let mut result = writer.true_append(path.as_path(), buf.as_bytes());
+        // An ESP with no /loader directory (entries read in place from /boot,
+        // or an ESP nothing else has used) gave NOT_FOUND here on every
+        // flush, and the boot left no trust log at all. Make the directory
+        // once and try again.
+        let missing = match &result {
+            Err(crate::fs_backend::FsError::NotFound) => true,
+            Err(crate::fs_backend::FsError::Io { source }) => {
+                source.status() == uefi::Status::NOT_FOUND
+            }
+            _ => false,
+        };
+        if missing {
+            if let Some(parent) = self.log_path().rsplit_once('/').map(|(dir, _)| dir) {
+                if let Ok(dir) = PathBuf::from_str(parent) {
+                    if !parent.is_empty() && writer.ensure_dir(dir.as_path()).is_ok() {
+                        result = writer.true_append(path.as_path(), buf.as_bytes());
+                    }
+                }
+            }
+        }
+        match result {
             Ok(()) => log::debug!("trust-log appended ({cumulative} events cumulative)"),
             Err(e) => log::warn!("trust-log append failed: {e}"),
         }

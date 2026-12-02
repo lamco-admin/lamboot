@@ -67,6 +67,10 @@ pub(crate) fn read_file(name: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
+#[expect(
+    dead_code,
+    reason = "keeps the fw_cfg API the same on every target; only x86_64's read_file_string calls it"
+)]
 pub(crate) fn read_file(_name: &str) -> Option<Vec<u8>> {
     None
 }
@@ -119,6 +123,7 @@ pub(crate) fn list_files() -> Vec<(String, u32)> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
+#[expect(dead_code, reason = "utility for diag-shell fw_cfg browser screen")]
 pub(crate) fn list_files() -> Vec<(String, u32)> {
     Vec::new()
 }

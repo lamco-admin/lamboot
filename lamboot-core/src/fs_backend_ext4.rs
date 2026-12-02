@@ -2,8 +2,8 @@
 //!
 //! Native read-only ext4 backend.
 //!
-//! Implements `FsBackend` over the [`ext4-view`] crate (v0.9.3, pinned
-//! exactly in `Cargo.toml` per SDS-2 §11.1). ext4-view is a pure-Rust,
+//! Implements `FsBackend` over the [`ext4-view`] crate (v0.9.3, held in
+//! `Cargo.lock`; moving it follows SDS-2 §11.2). ext4-view is a pure-Rust,
 //! no_std, read-only ext4 reader; LamBoot feeds it disk bytes via a
 //! `DiskIoReader` adapter that wraps UEFI's `DiskIo` protocol.
 //!
@@ -69,7 +69,8 @@ use crate::{
 /// propagates into trust-log events so audits can reproduce which
 /// ext4-view version produced a given read. Update alongside the
 /// Cargo pin in lockstep per SDS-2 §11.2.
-pub(crate) const EXT4_BACKEND_TAG: BackendTag = "ext4-view@0.9.3";
+pub(crate) const EXT4_BACKEND_TAG: BackendTag =
+    concat!("ext4-view@", env!("LAMBOOT_DEP_EXT4_VIEW"));
 
 /// A mounted ext4 volume. Holds the `Ext4` reader plus probe-time
 /// identification metadata. Read-only by construction — there is no

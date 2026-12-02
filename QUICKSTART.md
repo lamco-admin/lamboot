@@ -1,15 +1,16 @@
 # LamBoot Quick Start
 
-**Version:** 0.16.5
+**Version:** 0.17.0
 
 ## From a release tarball (recommended)
 
 ```bash
 # Download
-curl -L -O https://github.com/lamco-admin/lamboot/releases/download/v0.16.5/lamboot-0.16.5-x86_64.tar.gz
-sha256sum -c lamboot-0.16.5-x86_64.tar.gz.sha256
+curl -L -O https://github.com/lamco-admin/lamboot/releases/download/v0.17.0/lamboot-0.17.0-x86_64.tar.gz
+curl -L -O https://github.com/lamco-admin/lamboot/releases/download/v0.17.0/lamboot-0.17.0-x86_64.tar.gz.sha256
+sha256sum -c lamboot-0.17.0-x86_64.tar.gz.sha256
 
-tar xzf lamboot-0.16.5-x86_64.tar.gz && cd lamboot-0.16.5
+tar xzf lamboot-0.17.0-x86_64.tar.gz && cd lamboot-0.17.0
 
 # Install (Secure Boot off — homelab / dev)
 sudo ./lamboot-install

@@ -399,6 +399,7 @@ pub(crate) fn open_lvm_lv_backend(handle: Handle, lv_name: &str) -> Result<LvmDi
                 vg_lv,
             })
         }
+        #[cfg(feature = "xfs")]
         ProbedFs::Xfs => {
             // The default RHEL/Rocky/Alma/Oracle root layout is LVM + XFS.
             // lamxfs's XfsBackend is BlockSource-generic, so it mounts directly
@@ -417,6 +418,13 @@ pub(crate) fn open_lvm_lv_backend(handle: Handle, lv_name: &str) -> Result<LvmDi
                 label,
                 vg_lv,
             })
+        }
+        #[cfg(not(feature = "xfs"))]
+        ProbedFs::Xfs => {
+            let _ = (reader, vg_lv);
+            Err(FsError::Unsupported(
+                "xfs backend not built (feature 'xfs' disabled)",
+            ))
         }
         ProbedFs::Fat => {
             let backend = crate::fs_backend_lvm_fat::from_lv_parts(reader)?;
@@ -484,29 +492,63 @@ pub(crate) fn dispatch_fs_over_source<S: BlockSource + 'static>(
         )),
         // lamxfs reads its own superblock UUID/label, so (unlike btrfs) it needs
         // no pre-peeked identity from the caller.
+        #[cfg(feature = "xfs")]
         ProbedFs::Xfs => Ok(Box::new(crate::fs_backend_xfs::XfsBackend::from_source(
             source,
         )?)),
+        #[cfg(not(feature = "xfs"))]
+        ProbedFs::Xfs => {
+            let _ = source;
+            Err(FsError::Unsupported(
+                "xfs backend not built (feature 'xfs' disabled)",
+            ))
+        }
         // lamfold Family-A media frontends. Each mounts over `SourceReader<S>`
         // (the BlockSource bridge) with the unverified shepherd; a trust root,
         // when present, would inject a MerkleVerifier here instead (§5 trust
         // composition, a later pass).
-        ProbedFs::Erofs => {
-            mount_lamfold::<S, lamfold_erofs::Erofs<_>>(source, "lamfold-erofs@0.0.1")
+        #[cfg(feature = "media")]
+        ProbedFs::Erofs => mount_lamfold::<S, lamfold_erofs::Erofs<_>>(
+            source,
+            concat!("lamfold-erofs@", env!("LAMBOOT_DEP_LAMFOLD_EROFS")),
+        ),
+        #[cfg(feature = "media")]
+        ProbedFs::Iso9660 => mount_lamfold::<S, lamfold_iso::Iso9660<_>>(
+            source,
+            concat!("lamfold-iso@", env!("LAMBOOT_DEP_LAMFOLD_ISO")),
+        ),
+        #[cfg(feature = "media")]
+        ProbedFs::Cramfs => mount_lamfold::<S, lamfold_cramfs::Cramfs<_>>(
+            source,
+            concat!("lamfold-cramfs@", env!("LAMBOOT_DEP_LAMFOLD_CRAMFS")),
+        ),
+        #[cfg(feature = "media")]
+        ProbedFs::Romfs => mount_lamfold::<S, lamfold_romfs::Romfs<_>>(
+            source,
+            concat!("lamfold-romfs@", env!("LAMBOOT_DEP_LAMFOLD_ROMFS")),
+        ),
+        #[cfg(feature = "media")]
+        ProbedFs::Squashfs => mount_lamfold::<S, lamfold_squash::SquashFs<_>>(
+            source,
+            concat!("lamfold-squash@", env!("LAMBOOT_DEP_LAMFOLD_SQUASH")),
+        ),
+        #[cfg(feature = "media")]
+        ProbedFs::Udf => mount_lamfold::<S, lamfold_udf::Udf<_>>(
+            source,
+            concat!("lamfold-udf@", env!("LAMBOOT_DEP_LAMFOLD_UDF")),
+        ),
+        #[cfg(not(feature = "media"))]
+        ProbedFs::Erofs
+        | ProbedFs::Iso9660
+        | ProbedFs::Cramfs
+        | ProbedFs::Romfs
+        | ProbedFs::Squashfs
+        | ProbedFs::Udf => {
+            let _ = source;
+            Err(FsError::Unsupported(
+                "media backends not built (feature 'media' disabled)",
+            ))
         }
-        ProbedFs::Iso9660 => {
-            mount_lamfold::<S, lamfold_iso::Iso9660<_>>(source, "lamfold-iso@0.0.1")
-        }
-        ProbedFs::Cramfs => {
-            mount_lamfold::<S, lamfold_cramfs::Cramfs<_>>(source, "lamfold-cramfs@0.0.1")
-        }
-        ProbedFs::Romfs => {
-            mount_lamfold::<S, lamfold_romfs::Romfs<_>>(source, "lamfold-romfs@0.0.1")
-        }
-        ProbedFs::Squashfs => {
-            mount_lamfold::<S, lamfold_squash::SquashFs<_>>(source, "lamfold-squash@0.0.1")
-        }
-        ProbedFs::Udf => mount_lamfold::<S, lamfold_udf::Udf<_>>(source, "lamfold-udf@0.0.1"),
         // FAT over an arbitrary BlockSource needs a fatfs adapter over
         // `SourceReader` (the El Torito embedded-ESP path); that adapter arrives
         // with lamfat. The LVM and whole-partition FAT paths are unaffected.
@@ -525,26 +567,33 @@ pub(crate) fn dispatch_fs_over_source<S: BlockSource + 'static>(
 /// produces a duplicate `Volume`. Used by the standalone media-partition scan
 /// (boot sequence step 4); boot-from-ISO recursion uses the full
 /// [`dispatch_fs_over_source`] (which also mounts ext4/btrfs inside an image).
+#[cfg(feature = "media")]
 pub(crate) fn dispatch_media_fs_over_source<S: BlockSource + 'static>(
     mut source: S,
 ) -> Result<Box<dyn FsBackend>, FsError> {
     match probe_source_superblock(&mut source)? {
+        #[cfg(feature = "media")]
         ProbedFs::Erofs => {
-            mount_lamfold::<S, lamfold_erofs::Erofs<_>>(source, "lamfold-erofs@0.0.1")
+            mount_lamfold::<S, lamfold_erofs::Erofs<_>>(source, concat!("lamfold-erofs@", env!("LAMBOOT_DEP_LAMFOLD_EROFS")))
         }
+        #[cfg(feature = "media")]
         ProbedFs::Iso9660 => {
-            mount_lamfold::<S, lamfold_iso::Iso9660<_>>(source, "lamfold-iso@0.0.1")
+            mount_lamfold::<S, lamfold_iso::Iso9660<_>>(source, concat!("lamfold-iso@", env!("LAMBOOT_DEP_LAMFOLD_ISO")))
         }
+        #[cfg(feature = "media")]
         ProbedFs::Squashfs => {
-            mount_lamfold::<S, lamfold_squash::SquashFs<_>>(source, "lamfold-squash@0.0.1")
+            mount_lamfold::<S, lamfold_squash::SquashFs<_>>(source, concat!("lamfold-squash@", env!("LAMBOOT_DEP_LAMFOLD_SQUASH")))
         }
+        #[cfg(feature = "media")]
         ProbedFs::Cramfs => {
-            mount_lamfold::<S, lamfold_cramfs::Cramfs<_>>(source, "lamfold-cramfs@0.0.1")
+            mount_lamfold::<S, lamfold_cramfs::Cramfs<_>>(source, concat!("lamfold-cramfs@", env!("LAMBOOT_DEP_LAMFOLD_CRAMFS")))
         }
+        #[cfg(feature = "media")]
         ProbedFs::Romfs => {
-            mount_lamfold::<S, lamfold_romfs::Romfs<_>>(source, "lamfold-romfs@0.0.1")
+            mount_lamfold::<S, lamfold_romfs::Romfs<_>>(source, concat!("lamfold-romfs@", env!("LAMBOOT_DEP_LAMFOLD_ROMFS")))
         }
-        ProbedFs::Udf => mount_lamfold::<S, lamfold_udf::Udf<_>>(source, "lamfold-udf@0.0.1"),
+        #[cfg(feature = "media")]
+        ProbedFs::Udf => mount_lamfold::<S, lamfold_udf::Udf<_>>(source, concat!("lamfold-udf@", env!("LAMBOOT_DEP_LAMFOLD_UDF"))),
         ProbedFs::Ext4 | ProbedFs::Btrfs | ProbedFs::Xfs | ProbedFs::Fat => {
             Err(FsError::Unsupported(
                 "block filesystem (ext4/btrfs/xfs/FAT) has a dedicated boot-sequence mount, not media",
@@ -557,12 +606,14 @@ pub(crate) fn dispatch_media_fs_over_source<S: BlockSource + 'static>(
 /// Largest decompressed-block working set a lamfold backend caches (LRU,
 /// evicting; read-only ⇒ no invalidation). Comfortable for a kernel + initrd
 /// read off compressed media without an unbounded footprint.
+#[cfg(feature = "media")]
 const LAMFOLD_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Mount a lamfold Family-A frontend `F` over `source` — wrapped in a
 /// `SourceReader` to satisfy lamfold's `BlockSource` — with the unverified
 /// shepherd, and box it as a read-only [`FsBackend`]. The generic adapter
 /// `LamfoldBackend` keeps `F` out of the `dyn FsBackend` surface.
+#[cfg(feature = "media")]
 fn mount_lamfold<S, F>(source: S, tag: BackendTag) -> Result<Box<dyn FsBackend>, FsError>
 where
     S: BlockSource + 'static,

@@ -175,3 +175,120 @@ def test_verified_via_enum_values_match_stable_tokens():
     # Every enum value must appear in VERIFIED_VIA_TOKENS.
     for member in tl.VerifiedVia:
         assert member.value in tl.VERIFIED_VIA_TOKENS
+
+
+# ---------------------------------------------------------------------------
+# A log holding more than one boot
+# ---------------------------------------------------------------------------
+
+
+def _two_boots(tmp_path):
+    f = tmp_path / "two-boots.log"
+    old_sha = "a" * 64
+    new_sha = "b" * 64
+    lines = [
+        # First boot: more events than the second, so its seq values run higher.
+        {"seq": 0, "event": "boot_start", "note": "version=0.16.5"},
+        {"seq": 1, "event": "policy_loaded", "status": "SUCCESS"},
+        {"seq": 2, "event": "volume_mounted"},
+        {"seq": 3, "event": "entries_discovered"},
+        {"seq": 4, "event": "image_verified", "path": "/boot/vmlinuz-old", "sha256": old_sha,
+         "verified_via": "shim_mok", "status": "SUCCESS"},
+        {"seq": 5, "event": "image_loaded_native", "path": "/boot/vmlinuz-old", "sha256": old_sha},
+        {"seq": 6, "event": "boot_attempt", "path": "Old kernel"},
+        # Second boot.
+        {"seq": 0, "event": "boot_start", "note": "version=0.17.0"},
+        {"seq": 1, "event": "image_verified", "path": "/boot/vmlinuz-new", "sha256": new_sha,
+         "verified_via": "shim_mok", "status": "SUCCESS"},
+        {"seq": 2, "event": "image_loaded_native", "path": "/boot/vmlinuz-new", "sha256": new_sha},
+        {"seq": 3, "event": "boot_attempt", "path": "New kernel"},
+    ]
+    f.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    return f
+
+
+def test_boots_stay_in_file_order_whatever_their_seq_values(tmp_path):
+    result = tl.parse(_two_boots(tmp_path))
+    assert [e.path for e in result.by_event("boot_attempt")] == ["Old kernel", "New kernel"]
+    assert [len(b) for b in result.boots()] == [7, 4]
+
+
+def test_the_latest_verified_image_is_the_last_boots(tmp_path):
+    result = tl.parse(_two_boots(tmp_path))
+    assert result.find_verified_load().path == "/boot/vmlinuz-new"
+    assert result.boot_attempt().path == "New kernel"
+
+
+def test_last_boot_holds_only_the_last_boots_events(tmp_path):
+    last = tl.parse(_two_boots(tmp_path)).last_boot()
+    assert [e.event for e in last.events] == [
+        "boot_start", "image_verified", "image_loaded_native", "boot_attempt"]
+    assert last.events[0].note == "version=0.17.0"
+
+
+def test_last_boot_of_a_single_boot_log_is_the_whole_log():
+    result = tl.parse(FIXTURES / "trust-log.jsonl")
+    assert result.last_boot().events == result.events
+
+
+def test_a_failure_in_an_earlier_boot_is_not_the_last_boots_failure(tmp_path):
+    f = tmp_path / "old-failure.log"
+    lines = [
+        {"seq": 0, "event": "boot_start"},
+        {"seq": 1, "event": "kernel_load_failed", "path": "/boot/vmlinuz-bad"},
+        {"seq": 0, "event": "boot_start"},
+        {"seq": 1, "event": "boot_attempt", "path": "Good kernel"},
+    ]
+    f.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    result = tl.parse(f)
+    assert len(result.failures()) == 1
+    assert not result.last_boot().failures()
+
+
+def test_a_status_written_with_its_own_quotes_is_read_as_the_status(tmp_path):
+    # LamBoot wrote image_verified's status as "\"SUCCESS\"" until 0.17.0.
+    f = tmp_path / "quoted.log"
+    f.write_text(json.dumps({"seq": 1, "event": "image_verified", "path": "/boot/vmlinuz",
+                             "sha256": "c" * 64, "verified_via": "shim_mok",
+                             "status": "\"SUCCESS\""}) + "\n")
+    ev = tl.parse(f).events[0]
+    assert ev.status == "SUCCESS"
+    assert ev.is_success()
+
+
+def test_a_quoted_rejection_is_still_a_failure(tmp_path):
+    f = tmp_path / "quoted-reject.log"
+    f.write_text(json.dumps({"seq": 1, "event": "image_verified", "path": "/boot/vmlinuz",
+                             "sha256": "c" * 64, "verified_via": "shim_sbat_rejected",
+                             "status": "\"REJECTED\""}) + "\n")
+    ev = tl.parse(f).events[0]
+    assert ev.status == "REJECTED"
+    assert ev.is_failure()
+
+
+def test_a_skipped_or_deferred_verification_is_a_warning_not_a_failure(tmp_path):
+    for status in ("SKIPPED", "DEFERRED"):
+        f = tmp_path / f"{status}.log"
+        f.write_text(json.dumps({"seq": 1, "event": "image_verified", "path": "/boot/vmlinuz",
+                                 "sha256": "c" * 64, "verified_via": "degraded_trust_sb_off",
+                                 "status": status}) + "\n")
+        ev = tl.parse(f).events[0]
+        assert not ev.is_failure(), status
+        assert ev.classification() == "warn", status
+
+
+def test_every_verifier_the_loader_writes_is_known_to_the_schema():
+    """lamboot-core is the writer; a token it emits must not read as tampering."""
+    import pathlib
+    import re
+
+    from lamboot_inspect import trust_log as tl
+
+    src = pathlib.Path(__file__).resolve().parents[2] / "lamboot-core" / "src"
+    written = set()
+    for rs in src.glob("*.rs"):
+        text = rs.read_text()
+        written.update(re.findall(r'with_verified_via\(\s*"([a-z_0-9]+)"', text))
+        written.update(re.findall(r'=> "((?:shim|firmware|native|degraded)[a-z_0-9]+)"', text))
+    assert written, "found no verifier tokens in lamboot-core; the patterns need updating"
+    assert written <= set(tl.VERIFIED_VIA_TOKENS), written - set(tl.VERIFIED_VIA_TOKENS)

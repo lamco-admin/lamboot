@@ -1,7 +1,7 @@
 # LamBoot User Guide
 
-**Version:** 0.16.5
-**Updated:** 2026-06-08
+**Version:** 0.17.0
+**Updated:** 2026-10-17
 
 ---
 
@@ -64,8 +64,8 @@ LamBoot has been tested on Fedora 43, Debian 13 (forky/sid), Ubuntu 24.04, Arch 
 Download the latest release archive and run the installer:
 
 ```bash
-tar xf lamboot-0.16.5-x86_64.tar.gz
-cd lamboot-0.16.5
+tar xf lamboot-0.17.0-x86_64.tar.gz
+cd lamboot-0.17.0
 
 # Install to the local system (requires root)
 sudo ./lamboot-install
@@ -79,9 +79,8 @@ sudo efibootmgr | grep LamBoot
 If building from source:
 
 ```bash
-# Requires Rust nightly toolchain
-rustup default nightly
-rustup target add x86_64-unknown-uefi
+# Stable Rust. rust-toolchain.toml selects the toolchain and the UEFI
+# targets, so rustup installs what is needed on the first build.
 
 # Build all components
 ./build.sh
@@ -108,7 +107,7 @@ LamBoot uses a two-column graphical menu at 1024x768 resolution:
 
 ### Header
 
-- **Left**: Lamco sheep logo, "LamBoot" title, version (e.g., `v0.16.5 (x86_64)`)
+- **Left**: Lamco sheep logo, "LamBoot" title, version (e.g., `v0.17.0 (x86_64)`)
 - **Right**: System identity information (when available):
   - **VM ID**: Shown as `VM 201` when configured via SMBIOS OEM strings (see [Configuration Guide](CONFIGURATION-GUIDE.md)). On Proxmox, this is auto-injected by the hookscript. On other hypervisors, set via QEMU `-smbios type=11,value=lamboot.vmid=201` or equivalent.
   - **Hypervisor**: Auto-detected via CPUID (KVM, Hyper-V, VMware, Xen, etc.). On bare metal, this line is absent.
@@ -215,31 +214,38 @@ JSON file with the complete boot context:
 
 ```json
 {
-  "lamboot_version": "0.16.5",
-  "lamboot_arch": "x86_64",
-  "timestamp": "2026-04-05T02:01:49",
-  "entry_id": "bls-fedora-6.19.9",
-  "entry_name": "Fedora Linux 43 (6.19.9)",
+  "schema_version": 1,
+  "lamboot_version": "0.17.0",
+  "lamboot_arch": "x86_64-unknown-uefi",
+  "timestamp": "2026-07-06T14:03:11Z",
+  "entry_id": "debian-6.12.0-amd64",
+  "entry_name": "Debian GNU/Linux",
   "entry_type": "linux_legacy",
-  "path": "\\EFI\\Linux\\vmlinuz-6.19.9-200.fc43.x86_64",
+  "path": "/boot/vmlinuz-6.12.0-amd64",
+  "verified_via": "shim_mok",
+  "loader": "native_pe_loader",
   "system_manufacturer": "QEMU",
   "system_product": "Standard PC (Q35 + ICH9, 2009)",
   "fleet_id": "",
   "vmid": "201",
-  "os_name": "",
-  "hypervisor": "KVM",
+  "role": "",
+  "host_node": "pve2",
+  "os_name": "debian",
+  "hypervisor": "kvm",
   "iommu": "",
   "iommu_units": 0,
-  "boot_timing_ms": {"health":0,"drivers":1000,"discovery":0,"total":11000}
+  "boot_timing": { "health": 2, "discovery": 41, "menu": 118, "total": 161 }
 }
 ```
+
+`schema_version` goes up only when a field is renamed, removed or changes type; new fields leave it alone.
 
 ### `boot.log`
 
 Full boot trace with timestamps. Write-through during early boot (survives crashes), buffered during menu phase:
 
 ```
-=== LamBoot 0.16.5 (x86_64) boot log ===
+=== LamBoot 0.17.0 (x86_64) boot log ===
 === 2026-04-05T02:01:49 ===
 
 [2026-04-05T02:01:49] INFO: Crash counter: 0
@@ -278,7 +284,7 @@ LamBoot reads `/boot` (and, where relevant, `/`) from a range of filesystems usi
 | ZFS | Native read-only reader for **unencrypted** boot pools (the Ubuntu/Debian root-on-ZFS `bpool` pattern). Single-disk, mirror, and single-parity RAIDZ1 vdevs only; RAIDZ2/3, dRAID, multi-vdev, special vdevs, and native encryption are rejected |
 | Media: EROFS, ISO 9660, SquashFS, cramfs, romfs, UDF | Native read-only media stack. Media mounts are read-only but currently **unverified** (no integrity/trust-root check yet) |
 
-Every reader above is **read-only by construction** — there is no write path. The ESP writer only ever targets FAT. For the filesystems LamBoot does not read natively (e.g. NTFS, F2FS), the installer can still deploy a legacy UEFI driver; see [`--with-drivers-legacy`](INSTALL-REFERENCE.md).
+Every reader above is **read-only by construction** — there is no write path. The ESP writer only ever targets FAT. For the filesystems LamBoot does not read natively (e.g. NTFS, F2FS), it loads a UEFI driver you put in `EFI/LamBoot/drivers/` on the ESP; LamBoot ships no third-party drivers from 0.17.0 on. Under Secure Boot the driver must be signed by a key your firmware or shim trusts. See [`--with-drivers-legacy`](INSTALL-REFERENCE.md).
 
 ## Booting from an ISO (opt-in)
 
@@ -303,11 +309,27 @@ LamBoot tracks boot success via NVRAM variables:
 1. On each boot attempt, the **crash counter** increments and the state is set to `Booting`
 2. After the OS starts successfully, `lamboot-mark-success.service` sets the state to `BootedOK` and resets the counter
 3. If the counter reaches the **crash threshold** (default: 3), LamBoot enters crash loop mode:
-   - Auto-boot is disabled
-   - If `fallback_order` is configured, the first available fallback entry is selected
-   - Otherwise, the menu is shown for manual selection
+   - If `fallback_order` is configured, the first available fallback entry is booted
+   - Otherwise, the menu comes up with an 8-second countdown to the first bootable entry that passed its preflight checks, so you can pick another and an unattended machine still boots
+   - Either way, the entry the failed boots started is set aside while another bootable entry exists, so recovery doesn't pick the one that keeps crashing. A machine with a single entry retries it.
 
 The crash threshold is configurable in `policy.toml` under `security.crash_threshold`.
+
+Two things to know about the counter:
+
+- **A boot counts as good only once `lamboot-mark-success.service` has run**, and it runs after the system reaches its normal target. A machine restarted before that point (during a quick series of reboots, for instance) is counted as a failed boot each time, and three in a row reach the default threshold. The next good boot clears the counter.
+- **An entry is set aside only on a system that has reported a good boot before.** Where nothing marks boots good (an operating system without the service), the counter rises on every boot and says nothing about crashes, so LamBoot leaves your default entry alone there.
+
+### An Entry That Fails to Start
+
+A kernel or UKI can fail before it boots: a missing initrd, a load error, or a kernel whose EFI stub gives up and returns. LamBoot doesn't hand that failure to the firmware, which would move on to its next boot option (another loader, a network boot, firmware setup). It recovers in the same boot, the way crash loop mode does:
+
+- The failed entry is skipped for the rest of the boot
+- If `fallback_order` names an entry that hasn't failed, LamBoot boots it
+- Otherwise the menu comes up with the 8-second countdown to the next bootable entry, and a line saying which entry failed and why
+- If every bootable entry has failed, the menu waits without a countdown
+
+The crash counter keeps the failure until a boot succeeds. A kernel booted after a failure in the same boot finds the failed kernel's measurement in TPM PCR 4 as well as its own, so a secret sealed to PCR 4 won't unseal for it.
 
 ### VM Snapshot Awareness
 
@@ -374,10 +396,7 @@ EFI/LamBoot/
 ├── lambootx64.efi          # Main bootloader binary
 ├── policy.toml             # Boot policy configuration
 ├── .install-manifest       # Tracks installed files
-├── drivers/
-│   ├── ext4_x64.efi        # Filesystem drivers
-│   ├── btrfs_x64.efi
-│   └── ...
+├── drivers/                # Empty unless you add a UEFI filesystem driver
 ├── modules/
 │   ├── manifest.toml       # Module display names
 │   ├── diag-shell.efi

@@ -11,9 +11,12 @@ use uefi::{
 use crate::{
     boot_types::{BootEntry, EntryKind, Icon},
     health,
-    input::{InputEvent, InputManager, Key},
+    input::{Countdown, InputEvent, InputManager, Key},
     policy::Policy,
 };
+
+/// How long the menu sleeps when there's no input before it polls again.
+const FRAME: Duration = Duration::from_millis(16);
 
 const BACKGROUND_COLOR: BltPixel = BltPixel::new(0x1e, 0x1e, 0x2e);
 const TEXT_COLOR: BltPixel = BltPixel::new(0xff, 0xff, 0xff);
@@ -364,9 +367,27 @@ impl GuiContext {
         } else {
             0
         };
+        // v0.10 Bug 22 / Option E: select_default_entry honors
+        // policy.default_pattern (glob) > policy.default_entry (exact id) >
+        // caller fallback (first boot-eligible entry by sort order).
+        let default_idx = has_bootable.then(|| {
+            crate::policy::select_default_entry(entries, &boot_entries, policy)
+                .unwrap_or(boot_entries[0])
+        });
+        // Start on the entry the timeout would boot, as systemd-boot does, so
+        // Enter boots the default `bootctl set-default` or policy chose, not
+        // whichever entry sorts first.
+        if let Some(pos) = default_idx.and_then(|d| boot_entries.iter().position(|&i| i == d)) {
+            self.sel_col = Column::Left;
+            self.sel_idx = pos;
+            self.adjust_scroll();
+        }
         let mut timed_out = false;
         let mut user_interacted = false;
-        let mut elapsed_frames = 0u32;
+        let mut countdown = Countdown::start(timeout_ms);
+        // Input is read once before the timeout can boot, so a key held from
+        // power-on still stops even a 1 ms timeout (bli_pure::timeout_ms).
+        let mut polled = false;
         // Dirty-rect gating: a static menu does not need ~60 full-frame
         // composites + 8 MB BufferToVideo blits per second. Redraw only when
         // something visible changed — a selection/cursor move, a key/click, or
@@ -378,7 +399,7 @@ impl GuiContext {
 
         loop {
             let countdown_second = if !user_interacted && timeout_ms > 0 {
-                Some((timeout_ms.saturating_sub(elapsed_frames * 16)) / 1000)
+                Some(countdown.remaining_secs())
             } else {
                 None
             };
@@ -394,14 +415,7 @@ impl GuiContext {
                 self.draw_right_column(entries, &tool_entries);
 
                 // Footer
-                self.draw_footer(
-                    entries,
-                    &boot_entries,
-                    &tool_entries,
-                    timeout_ms,
-                    elapsed_frames,
-                    user_interacted,
-                );
+                self.draw_footer(entries, &boot_entries, &tool_entries, countdown_second);
 
                 self.draw_cursor(self.mouse_x, self.mouse_y);
                 self.fb.present(&mut gop);
@@ -409,26 +423,17 @@ impl GuiContext {
                 dirty = false;
             }
 
-            // Auto-boot timeout
-            if !user_interacted && timeout_ms > 0 {
-                let elapsed_ms = elapsed_frames * 16;
-                if elapsed_ms >= timeout_ms {
-                    timed_out = true;
-                }
+            if polled && !user_interacted && countdown.expired() {
+                timed_out = true;
             }
 
-            if timed_out && !user_interacted && has_bootable {
-                // v0.10 Bug 22 / Option E: select_default_entry honors
-                // policy.default_pattern (glob) > policy.default_entry
-                // (exact id) > caller fallback (first boot-eligible
-                // entry by sort order).
-                let entry_idx = crate::policy::select_default_entry(entries, &boot_entries, policy)
-                    .unwrap_or(boot_entries[0]);
+            if let Some(entry_idx) = default_idx.filter(|_| timed_out && !user_interacted) {
                 self.draw_boot_progress(&entries[entry_idx].name, &mut gop);
                 return Ok(entries[entry_idx].clone());
             }
 
             let event = self.input.poll();
+            polled = true;
 
             match event {
                 InputEvent::KeyPress(key) => {
@@ -471,7 +476,13 @@ impl GuiContext {
                                 Column::Right => {
                                     if self.sel_idx < tool_entries.len() {
                                         let idx = tool_entries[self.sel_idx];
-                                        self.draw_boot_progress(&entries[idx].name, &mut gop);
+                                        // A tool writes its own text to the
+                                        // screen. The "Booting: ..." banner
+                                        // stayed in the middle of it and was
+                                        // drawn through the tool's output, so
+                                        // a tool gets a cleared screen.
+                                        self.fb.clear();
+                                        self.fb.present(&mut gop);
                                         return Ok(entries[idx].clone());
                                     }
                                     // System actions
@@ -538,8 +549,8 @@ impl GuiContext {
                     }
                 }
                 InputEvent::None => {
-                    uefi::boot::stall(Duration::from_millis(16));
-                    elapsed_frames += 1;
+                    self.input.idle(FRAME);
+                    countdown.note_idle(FRAME);
                 }
             }
         }
@@ -843,9 +854,7 @@ impl GuiContext {
         entries: &[BootEntry],
         boot_indices: &[usize],
         tool_indices: &[usize],
-        timeout_ms: u32,
-        elapsed_frames: u32,
-        user_interacted: bool,
+        countdown_second: Option<u32>,
     ) {
         let footer_y = self.content_bottom() + 4;
 
@@ -854,14 +863,8 @@ impl GuiContext {
             .fill_rect(MARGIN, footer_y, self.width - 2 * MARGIN, 1, DIVIDER_COLOR);
 
         // Status message (left side)
-        let status = if !user_interacted && timeout_ms > 0 {
-            let elapsed_ms = elapsed_frames * 16;
-            if elapsed_ms < timeout_ms {
-                let remaining = (timeout_ms - elapsed_ms) / 1000;
-                format!("Auto-boot in {remaining}s...")
-            } else {
-                String::from("Booting...")
-            }
+        let status = if let Some(remaining) = countdown_second {
+            format!("Auto-boot in {remaining}s...")
         } else {
             // Show preflight issue for selected entry
             self.get_selected_status(entries, boot_indices, tool_indices)

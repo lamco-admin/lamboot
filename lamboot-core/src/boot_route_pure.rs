@@ -8,12 +8,13 @@
 //! routing lives — and is tested — in exactly one place. The Volume/firmware-
 //! bound load implementations themselves stay in `boot.rs`.
 //!
-//! The single must-reject row is `Auto` + `ActiveDirect` (Secure Boot on, no
-//! shim, operator did not assert trust): the native loader performs no
-//! cryptographic check, so routing must fall to firmware `BS->LoadImage` where
-//! the real `db` check runs. `Always` is an explicit operator trust assertion
-//! and is honored even there; `Never` is the rollback escape hatch and always
-//! routes firmware.
+//! Under `ActiveDirect` (Secure Boot on, no shim) every mode routes firmware:
+//! the native loader performs no cryptographic check, so the kernel must go to
+//! firmware `BS->LoadImage`, where the real `db` check runs. `Always` can't
+//! override that. It comes from `policy.toml`, a plain file on the ESP, so
+//! honoring it would let anyone who can write the ESP boot an unsigned kernel
+//! on a machine that reports Secure Boot as on. `Never` is the rollback escape
+//! hatch and always routes firmware.
 
 #![allow(
     dead_code,
@@ -51,21 +52,21 @@ pub enum LoadRoute {
 
 /// Decide the load route from policy + the Secure Boot posture.
 ///
-/// `Auto` is the only mode that inspects the posture: under `ActiveDirect`
-/// (SB on, no shim, nothing verified the kernel) it must route firmware so the
-/// firmware `db` check runs, rather than executing the kernel unauthenticated
-/// through the native loader. Every other `Auto` posture (SB off, or
-/// shim-verified) is safe for the native loader.
+/// Under `ActiveDirect` (SB on, no shim, nothing verified the kernel) the
+/// route is firmware whatever the mode, so the firmware `db` check runs rather
+/// than the kernel executing unauthenticated through the native loader. Every
+/// other posture (SB off, or shim-verified) is safe for the native loader
+/// unless the operator chose `Never`.
 pub fn decide_load_route(mode: NativePeMode, posture: SbPosture) -> LoadRoute {
-    match mode {
-        NativePeMode::Never => LoadRoute::Firmware,
-        NativePeMode::Always => LoadRoute::Native,
-        NativePeMode::Auto => {
-            if matches!(posture, SbPosture::ActiveDirect) {
-                LoadRoute::Firmware
-            } else {
-                LoadRoute::Native
-            }
-        }
+    if matches!(mode, NativePeMode::Never) || matches!(posture, SbPosture::ActiveDirect) {
+        LoadRoute::Firmware
+    } else {
+        LoadRoute::Native
     }
+}
+
+/// Whether `native_pe = "always"` asked for the native loader where it is
+/// refused, so the boot path can record that the setting was ignored.
+pub fn always_refused(mode: NativePeMode, posture: SbPosture) -> bool {
+    matches!(mode, NativePeMode::Always) && matches!(posture, SbPosture::ActiveDirect)
 }

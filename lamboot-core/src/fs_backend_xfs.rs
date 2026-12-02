@@ -63,7 +63,7 @@ const MAX_SYMLINK_DEPTH: u8 = 40;
 
 /// Backend tag surfaced via `FsBackend::tag()`. Update lockstep with the Cargo
 /// dep version — exact-pinned `=0.1.0`, same discipline as `BTRFS_BACKEND_TAG`.
-pub(crate) const XFS_BACKEND_TAG: BackendTag = "lamxfs@0.1.0";
+pub(crate) const XFS_BACKEND_TAG: BackendTag = concat!("lamxfs@", env!("LAMBOOT_DEP_LAMXFS"));
 
 /// A mounted XFS volume. Owns the lamxfs reader plus the superblock UUID read
 /// at open time.
@@ -283,9 +283,14 @@ pub(crate) fn translate_xfs_error(err: XfsErr) -> FsError {
                 feature: "xfs_realtime_device",
                 backend: XFS_BACKEND_TAG,
             },
-            // NEEDSREPAIR incompat bit: the volume is flagged for xfs_repair and
-            // must not be trusted by a read-only reader.
-            SuperblockReason::DirtyLog => FsError::Corrupt("xfs needs repair (dirty log)"),
+            // Either the NEEDSREPAIR incompat bit, or a log lamxfs can't replay
+            // in memory. Since 0.1.2 a v5 log after a power cut is replayed and
+            // the volume opens. What's left is a v4 log, an unfinished bmap or
+            // exchange-range change, an unknown log item or feature, or a
+            // corrupt log. Mounting it once under Linux fixes it.
+            SuperblockReason::DirtyLog => {
+                FsError::Corrupt("xfs log needs replay or repair (mount once under Linux)")
+            }
         },
         // A v5 self-describing-metadata CRC mismatch is on-disk corruption.
         XfsErr::BadCrc { what, .. } => FsError::Corrupt(what),

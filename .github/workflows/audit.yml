@@ -1,0 +1,51 @@
+name: Weekly dependency audit
+
+# As in lamco-rdp-server-dev: cargo audit (RustSec) weekly and on demand, with
+# a readable summary on the run page, failing when a vulnerability is found
+# so the failure emails the admin. Plus cargo deny for the license policy,
+# duplicate versions and crates.io-only sources (deny.toml). The crate plan
+# found GitHub doesn't flag every RustSec advisory on our crates, so this is
+# the alarm for that class. Reports only: no build, no bump, no push.
+
+on:
+  schedule:
+    # Mondays 07:47 UTC, off the top of the hour.
+    - cron: "47 7 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: cargo audit, bootloader and fuzz workspaces
+        run: |
+          status=0
+          for dir in . fuzz; do
+            (cd "$dir" && cargo audit --json > audit.json) || true
+            if ! jq -e . "$dir/audit.json" >/dev/null 2>&1; then
+              echo "cargo audit produced no parseable output for $dir" | tee -a "$GITHUB_STEP_SUMMARY"
+              status=1
+              continue
+            fi
+            echo "### \`$dir\`" >> "$GITHUB_STEP_SUMMARY"
+            jq -r -f .github/audit-summary.jq "$dir/audit.json" >> "$GITHUB_STEP_SUMMARY"
+            count=$(jq '.vulnerabilities.count' "$dir/audit.json")
+            echo "$dir vulnerabilities: $count"
+            if [ "${count:-0}" -gt 0 ]; then
+              echo "::error::$count vulnerabilities in $dir; see the job summary"
+              status=1
+            fi
+          done
+          exit $status
+      - name: cargo deny, bootloader workspace
+        # The fuzz harness isn't shipped, so cargo audit above covers it; its
+        # libfuzzer-sys carries LLVM's NCSA licence, which deny.toml doesn't
+        # allow for anything that ships.
+        run: cargo deny check

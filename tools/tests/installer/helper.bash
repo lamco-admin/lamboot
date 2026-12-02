@@ -17,8 +17,15 @@ LAMBOOT_INSTALL="${BATS_TEST_DIRNAME}/../../lamboot-install"
 # unset vars) is unaffected. The functions under test use `local` throughout and
 # are exercised explicitly, so this does not change what they do.
 load_installer() {
+    # The installer sets `trap _lamboot_cleanup EXIT` at load time, which would
+    # replace bats' own EXIT trap. bats reports a failing test from that trap,
+    # so without restoring it a failed assertion vanished: The run only warned
+    # "Executed N instead of expected M tests" and exited 1, naming nothing.
+    local bats_exit_trap
+    bats_exit_trap=$(trap -p EXIT)
     # shellcheck disable=SC1090
     source "$LAMBOOT_INSTALL"
+    eval "${bats_exit_trap:-trap - EXIT}"
     set +u +o pipefail
     # The installer's top-level `declare -A MANIFEST_HASHES` / `declare -a ...`
     # run while sourced INSIDE bats' setup() function, so they create
@@ -67,6 +74,53 @@ EOF
     chmod +x "${MOCK_BIN}/${name}"
 }
 
+# mock_mount_table — install path-aware `mountpoint` and `findmnt` mocks that
+# answer from environment variable MOCK_MOUNTS, one "TARGET FSTYPE SOURCE" line
+# per mount: `mountpoint -q PATH` succeeds when PATH is a TARGET, and
+# `findmnt -n -o FSTYPE|SOURCE PATH` prints that mount's column. Tests of --root
+# put the live system's own mounts in the table too, so code that asks about
+# the live system instead of the target gets a wrong answer.
+mock_mount_table() {
+    cat > "${MOCK_BIN}/mountpoint" <<'EOF'
+#!/usr/bin/env bash
+path="${!#}"
+while read -r target _; do
+    [ "$target" = "$path" ] && exit 0
+done <<< "$MOCK_MOUNTS"
+exit 1
+EOF
+    cat > "${MOCK_BIN}/findmnt" <<'EOF'
+#!/usr/bin/env bash
+col="" path=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) col="$2"; shift 2 ;;
+        -*) shift ;;
+        *) path="$1"; shift ;;
+    esac
+done
+while read -r target fstype source; do
+    [ "$target" = "$path" ] || continue
+    case "$col" in
+        FSTYPE) echo "$fstype" ;;
+        SOURCE) echo "$source" ;;
+    esac
+    exit 0
+done <<< "$MOCK_MOUNTS"
+exit 1
+EOF
+    chmod +x "${MOCK_BIN}/mountpoint" "${MOCK_BIN}/findmnt"
+}
+
+# mounts LINE... — add mounts to MOCK_MOUNTS.
+mounts() {
+    local line
+    for line in "$@"; do
+        MOCK_MOUNTS="${MOCK_MOUNTS}"$'\n'"${line}"
+    done
+    export MOCK_MOUNTS
+}
+
 # mock_absent NAME — shadow a real command so `command -v NAME` fails and the
 # function-under-test takes its tool-missing degradation path. Implemented by
 # pointing NAME at a non-executable stub is unreliable; instead we rely on a
@@ -105,7 +159,8 @@ lbq() {
 # MOCK_BIN (from setup_mock_path) is kept in front so explicit mocks still win —
 # e.g. you can exclude the real `file` from the toolbox AND install a mock
 # `file` that reports PE32+, or exclude it entirely to force the od fallback.
-# The toolbox lists every coreutil the installer's pure functions actually call.
+# The toolbox lists every coreutil the installer's pure functions actually call,
+# plus cp and mv for atomic_copy and openssl for the shim's db check.
 restrict_tools_excluding() {
     local d="${BATS_TEST_TMPDIR}/toolbox"
     rm -rf "$d"; mkdir -p "$d"
@@ -113,7 +168,8 @@ restrict_tools_excluding() {
     local t p
     for t in bash sh env od tr grep sed head tail cat printf cut sort uniq \
              sha256sum stat df findmnt lsblk mountpoint file strings iconv \
-             chmod mkdir rm ln seq date dirname basename readlink; do
+             chmod mkdir rm ln seq date dirname basename readlink \
+             cp mv openssl; do
         case "$excl" in *" $t "*) continue ;; esac
         p=$(command -v "$t" 2>/dev/null) && ln -sf "$p" "$d/$t"
     done

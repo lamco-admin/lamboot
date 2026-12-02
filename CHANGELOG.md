@@ -2,6 +2,771 @@
 
 All notable changes to LamBoot are documented here. Format inspired by Keep a Changelog; semantic versioning is loose during pre-1.0.
 
+## [Unreleased]
+
+## [0.17.0] - 2026-12-02
+
+Every native filesystem reader moves to its October 2026 release, so LamBoot
+reads what current tools make (XFS from xfsprogs 6.18 on, `/boot` in a btrfs
+subvolume, Ubuntu's ZFS `rpool`) and refuses what it can't read instead of
+misreading it. Releases no longer bundle third-party filesystem drivers and
+now carry the licence notices of everything they include. Every EFI binary is
+signed with both the current and the April db certificate. GRUB and shim
+upgrades no longer take the boot order back, a stock kernel under Secure Boot
+without shim stops at the menu with the reason instead of resetting over and
+over (#17), and installs from Calamares and archinstall describe the system
+being installed rather than the live image. A kernel that fails to start comes
+back to LamBoot, which skips it and boots another entry instead of resetting
+the machine or handing it to the firmware's next boot option. The menu sleeps
+while it waits instead of keeping a CPU core busy, and LamBoot's copy of shim
+follows the distribution's shim updates.
+
+Under shim, the installer now puts MokManager beside LamBoot's copy of shim,
+and an unattended install or update no longer leaves a machine at shim's
+error screen when LamBoot's certificate isn't trusted yet. LamBoot's packages
+and lamboot-tools install side by side, sharing `lamboot-inspect` through the
+alternatives system. A crash loop sets aside the entry that kept failing, and
+the trust log on the ESP is kept to a bounded size.
+
+### Security
+
+- **`native_pe = "always"` no longer turns off kernel verification under
+  Secure Boot without shim.** With Secure Boot on, LamBoot's cert in db and no
+  shim, the setting sent the kernel to LamBoot's own loader, which checks no
+  signature, so the kernel ran unverified. The setting comes from
+  `policy.toml`, a plain file on the ESP, so anyone who could write the ESP
+  could boot an unsigned kernel on a machine that reports Secure Boot as on.
+  There the kernel now always goes to the firmware's db check, and LamBoot
+  records a `native_pe_always_refused` trust event saying the setting was
+  ignored. With Secure Boot off or with shim, `always` works as before.
+- **The native PE loader keeps write and execute apart on the images it
+  loads.** Before the entry point runs, it marks the whole staging allocation
+  non-executable and then makes only the executable sections read-only and
+  executable, through the UEFI Memory Attribute Protocol, as Microsoft's UEFI
+  signing requirements (v9.0) ask of a loader. It does so only for an image
+  that declares `NX_COMPAT` and whose code sections sit on their own 4 KiB
+  pages and aren't writable, the same condition firmware applies; any other
+  image keeps the firmware's mapping, since making a page that holds both code
+  and data read-only or non-executable faults it. If an attribute call fails
+  part way, the firmware's original attributes are put back and a
+  `wx_attributes_failed` trust event is recorded. The `image_loaded_native`
+  event says what happened (`wx=applied`, `wx=no_protocol`, or why it was
+  skipped). Firmware without the protocol boots as before.
+- **Every EFI binary is signed twice, so hosts that enrolled LamBoot's cert
+  before the June reissue keep booting.** The db cert was reissued in June with
+  the same key under the name Lamco Development LLC. Firmware matches db entries
+  against the signing certificate, so a host that enrolled the April cert
+  (LamBoot 0.16.5 or earlier) refuses a binary signed only with the new one
+  ("Access Denied"). `tools/sign-lamboot.sh` now signs the bootloader, the
+  modules and the drivers with both certs and checks each signature, and the
+  release package gate refuses a binary missing either. Measured in OVMF with
+  Secure Boot on: The dual-signed binary starts with only the old cert in db
+  and with only the new one. `db.der` on the ESP stays the new cert, so new
+  enrollments take the LLC name.
+
+### Added
+
+- **The full Boot Loader Interface, so `bootctl` and `systemctl` work with
+  LamBoot.** LamBoot set three of systemd's loader variables. It now also
+  publishes the entries it found (`LoaderEntries`), the features it supports
+  (`LoaderFeatures`), the ESP it ran from (`LoaderDevicePartUUID`, which lets
+  systemd mount it at `/boot`), its own path, the firmware's name and UEFI
+  version, the active TPM PCR banks, and its start and handoff times, which
+  `systemd-analyze` shows as the firmware and loader times. It honours what
+  the OS asks for: `bootctl set-default`, `bootctl set-preferred` (skipping an
+  entry out of boot-count tries), `bootctl set-timeout`, and for one boot
+  `systemctl reboot --boot-loader-entry=` and `--boot-loader-menu=`. These win
+  over `policy.toml`, as they do over systemd-boot's `loader.conf`, and each
+  one taken is recorded in the trust log. Entries are named as `bootctl list`
+  names them (a BLS entry by its file name without `.conf`, a UKI by its file
+  name without `.efi`, anything LamBoot found itself with `auto-`), so
+  `LoaderEntrySelected` now holds that name instead of LamBoot's internal
+  `bls-` id; a request using the old form still matches. The variables LamBoot
+  adds are volatile, as the interface defines them; the three it already set
+  keep their attributes.
+- **`nvme-diag.efi` reads NVMe SMART and health data.** The module was a stub.
+  It now asks every NVMe controller for its SMART/Health log and shows a
+  verdict, the temperature, wear, available spare against its threshold,
+  power-on hours, power cycles, unsafe shutdowns, media errors, error-log
+  entries, data read and written, and each critical-warning bit. A missing
+  protocol or a failed command shows as unavailable and stops nothing.
+- **LamBoot can be built without the XFS, exFAT, ZFS and media-image
+  readers.** Each sits behind a cargo feature, and `default = ["full"]` keeps
+  every existing build as it was. `--no-default-features` builds the ext4,
+  btrfs, LVM and FAT set, for a distribution whose archive doesn't carry the
+  other crates yet. A filesystem left out is reported as unsupported and
+  skipped.
+- **`lamboot-install` only reads in place what the binary can read.** The
+  binary records the filesystems it was built to read (`LAMBOOT_NATIVE_FS`),
+  and the installer reads that back from the binary it installs, so a reduced
+  build is never set up to read a `/boot` it can't open. `--capabilities`
+  reports the same set. A binary without the record counts as a full build.
+
+### Changed
+
+- **The menu starts on the default entry.** It highlighted the first entry,
+  so Enter booted that one even when `bootctl set-default`, `default_entry`
+  or `default_pattern` named another, and only the timeout booted the default.
+  The graphical and text menus now start on the entry the timeout would boot,
+  as systemd-boot's does.
+- **The menu sleeps while it waits.** It polled input in a busy-wait, so a
+  VM kept a host CPU core at 100% for as long as the menu was up, and a menu
+  held for the operator can stay up for days. It now waits on the firmware's
+  timer and key events, which lets the firmware halt the CPU between them:
+  Under QEMU, a held menu went from 100% of a core to 1% (6% with a USB
+  tablet, whose reports are still polled). A key wakes it at once instead of
+  at the next poll. The countdown is kept by a firmware timer, so it no longer
+  runs slow by the time polling and redraws take, and it keeps counting while
+  the mouse moves; a key held from power-on still stops even a timeout of
+  1 ms.
+- **Measured boot extends the command line once, and leaves a UKI's to its
+  stub.** A kernel's command line went into PCR 12 twice, once when the entry
+  was chosen and again on the boot path, which left PCR 12 at a value no tool
+  predicts. A UKI's embedded command line went in as well, although its stub
+  measures what it uses (into PCR 11 with Secure Boot on, PCR 12 with it off).
+  PCR 12 now holds the command line of a BLS kernel once, and nothing from
+  LamBoot for a UKI (`cmdline_measurement_skipped` with
+  `reason=uki_stub_measures_its_cmdline` in the trust log). **PCR 12 values
+  change**, so a disk key sealed to PCR 12 has to be resealed after the
+  upgrade. PCR 4 and PCR 5 keep their values.
+- **PCR 4 events describe the image as firmware does.** Each kernel, driver
+  and chainloaded image LamBoot measures now carries a `UEFI_IMAGE_LOAD_EVENT`
+  with the file's path instead of a text label, so `systemd-pcrlock` and
+  `tpm2_eventlog` read them as image loads. The PCR values don't change: The
+  event data only describes a measurement.
+
+- **`boot.json` has a versioned schema.** It starts with `schema_version`
+  (now 1), and `docs/specs/SPEC-BOOT-REPORT-JSON.md` documents every field.
+  A new field leaves the version alone; renaming, removing or retyping one
+  raises it. `boot_timing_ms` is renamed `boot_timing`, since its value is an
+  object of per-phase times and a total, not a number. `lamboot-inspect
+  summary` reads either name and prints the phases as times instead of a raw
+  dictionary.
+- **Dependencies are minimum versions, not exact pins.** A distribution can
+  build LamBoot against the versions its archive carries, and `Cargo.lock`
+  still records exactly what a release is built from.
+- **The UEFI bindings move to `uefi` 0.41 (was 0.37) and `ext4-view` to 1.0.0
+  (was 0.9.3).** `uefi` 0.40 and 0.41 fix wrappers that trusted the firmware
+  too far: lengths that could run past a buffer, pointers that can be null,
+  memory the firmware may leave uninitialized, and `BOOLEAN` values that
+  aren't 0 or 1. LamBoot calls several of them (NVRAM variable reads, the
+  memory map, the watchdog, starting images, handle lookups, file reads, the
+  USB reads behind its mouse support, NVMe pass-through and the TCG event
+  log). `ext4-view` 1.0.0 fixes panics and infinite loops on corrupt
+  filesystems; in LamBoot a panic stops the boot. Debian's archive has
+  `uefi` 0.37 and `ext4-view` 0.9.3, so the Debian build of LamBoot waits
+  until both are packaged there. LamBoot's own binding of the absolute
+  pointer protocol, which the mouse support uses on firmware whose USB driver
+  reports a tablet, gives way to the one `uefi` 0.41 adds.
+- **The filesystem readers move to their October 2026 releases.** What each
+  one reads now that 0.16.5 didn't, or read wrong:
+  - **XFS (lamxfs 0.1.3, was 0.1.0):** Filesystems made by xfsprogs 6.18 and
+    later (Fedora 44, Ubuntu 26.04, Arch, Tumbleweed, Debian 14), which were
+    refused. Files on a filesystem upgraded with `xfs_repair -c nrext64=1`,
+    which read as zeros. A dirty log is replayed in memory, so a `/boot` that
+    lost power while mounted keeps its kernels in the menu, and nothing is
+    written to the disk. 64 KiB blocks and sectors up to 32 KiB. ascii-ci
+    filesystems are refused instead of read with names that could go missing.
+  - **btrfs (lambutter 0.5.0, was 0.3.1):** Reads that stopped at a B-tree
+    leaf boundary, so a file read as zeros past it and a directory lost
+    entries; LZO extents that failed to decode; paths through a subvolume,
+    which resolved inside the parent's tree. A filesystem across two devices
+    reads each chunk from its copy on the device opened, where file data came
+    back from the other device's offsets with no error, and a RAID1 member
+    reads on its own. Unknown incompat bits, chunks with no copy on the
+    device opened and fscrypt-encrypted extents or names are refused.
+  - **ZFS (lamzfs 0.1.4, was 0.1.1):** Ubuntu's `rpool` (large dnodes),
+    SHA-512 and BLAKE3 datasets, and names over 255 bytes. The active
+    uberblock is chosen from every label of every member, so a stale mirror
+    member no longer supplies an old tree. Several top-level vdevs, expanded
+    RAID-Z, gang blocks and unknown read features are refused instead of
+    misread.
+  - **LVM (lamlvm 0.1.3, was 0.1.1):** Volume groups whose metadata wraps its
+    ring buffer, as a long-lived Proxmox host's does, LVs with no creation
+    time, and groups with a striped LV, where only that LV fails. LVM2's
+    checksums are checked, an ignored metadata area is skipped in favor of a
+    PV's second one, and RAID1 LVs read through the leg on the PV opened.
+  - **exFAT (lamexfat 0.1.2, was 0.1.0):** Names outside ASCII match without
+    regard to case (`été.conf` finds `ÉTÉ.CONF`), and a volume whose main boot
+    region is damaged reads through its backup. TexFAT volumes and unknown
+    filesystem revisions are refused instead of read through the wrong FAT.
+    lamexfat's license field now reads `(MIT OR Apache-2.0) AND Apache-2.0`,
+    because the exFAT parsing it vendors from exfat-slim is Apache-2.0 only.
+  - **Disc and media images (lamfold 0.1.5, was 0.1.1):** EROFS no longer
+    returns wrong bytes from default lz4 images or from files whose inline
+    attributes shift the index; images with fragments, compressed
+    directories, the 48-bit layout or a metabox are refused, and chunk-based
+    files read. ISO 9660 reads xorriso's Rock Ridge trees whole, sizes Arch's
+    El Torito image from its FAT, and reads files of 4 GiB and over. SquashFS
+    reads files over 512 MiB, UDF 2.01 discs read, and romfs hard links
+    resolve.
+  - **FAT (lamfat 0.4.3, was 0.4.2):** No change in what it reads.
+
+  The tree now holds one version each of ruzstd (0.9.1, which fixes
+  RUSTSEC-2026-0344), miniz_oxide (0.9.1) and sha2 (0.11), where 0.16.5 had
+  two or three.
+
+- The trust log on the ESP no longer grows without limit. It gained about
+  4 KB a boot (348 KB after 87 boots on one test machine) and nothing trimmed
+  it. `lamboot-trust-rotate`, run by `lamboot-mark-success.service` after each
+  good boot, moves the boots before the last 20 to
+  `/var/log/lamboot/boot-trust.<time>.log` once the log passes 64 boots or
+  512 KB, and keeps 12 archives. It runs in the booted system because the
+  bootloader only ever appends: Rewriting a file from the firmware hung some
+  machines' FAT drivers. `lamboot-inspect history` reads the archives along
+  with the log.
+- `[security] secure_boot_required = true` now does something. On a machine
+  whose Secure Boot is off, nothing boots automatically: The menu waits with a
+  notice instead of counting down, crash-loop fallback included, and the trust
+  log records `secure_boot_required_unmet`. An operator at the machine can
+  still pick an entry. The key used to be read and never consulted.
+- `[watchdog] enabled = false` now turns the firmware watchdog off once the
+  policy is read, and the trust log records `watchdog_disabled`. The watchdog
+  used to stay armed whatever the key said.
+- `[watchdog] grace_seconds` now sets the watchdog's period, from 120 to 300
+  seconds, default 300. A value outside the range is brought to the nearer
+  end and the trust log records the clamp. The key used to do nothing while
+  the example policy shipped `grace_seconds = 15`; `lamboot-install --update`
+  rewrites that shipped line to 300 and keeps a copy of the file as
+  `policy.toml.bak-watchdog-period`. A value an operator set is left in the
+  file, and below 120 it's treated as 120.
+
+### Removed
+
+- **Releases no longer bundle third-party filesystem drivers.** Up to 0.16.5
+  the tarball and the deb, rpm and Arch packages carried UEFI drivers in
+  `EFI/LamBoot/drivers/`: rEFInd 0.14.2's ext2, ext4 and iso9660 (GPL-2.0) and
+  btrfs (GPL-3.0-or-later), and EfiFs 1.12's f2fs, ntfs, xfs and zfs
+  (GPL-3.0-or-later). Their licence file said every one was GPL-2.0 under a
+  "GPL linking exception", which was wrong on both counts. LamBoot's own
+  readers cover ext2/3/4, btrfs, XFS, ZFS, exFAT and FAT, and it already
+  skipped those drivers at boot; only f2fs, NTFS and a standalone ISO 9660
+  partition still need one. LamBoot still loads a driver you put in
+  `EFI/LamBoot/drivers/`, under the `[drivers]` policy. `lamboot-install
+  --update` keeps a driver an earlier release installed for a filesystem
+  LamBoot can't read, and keeps it in the install manifest so `--remove` still
+  cleans it up. It removes every driver for a filesystem LamBoot reads itself,
+  now including xfs and zfs, and the licence files once no driver is left.
+  `--capabilities` lists under `via_driver` only filesystems whose driver is
+  actually present. The complete source of the drivers 0.16.5 shipped is
+  attached to the 0.16.5 release.
+
+- `[ui] theme` and `[ui] font_size`. Neither was ever rendered. A `[ui]`
+  section in an existing `policy.toml` is ignored.
+- The `lamfold-cpio` dependency. Nothing in LamBoot referenced it, so no
+  feature goes with it; the build is one crate (and its `cpio_reader`
+  dependency) smaller.
+
+### Fixed
+
+- **Releases now carry the licence notices of everything they bundle.** The
+  EFI binaries are built from 66 third-party crates, whose licences require
+  their notices in every copy (each MIT crate's copyright line, the
+  attribution in the NOTICE files of lamexfat, lamzfs, lamfat and the lamfold
+  crates, and a pointer to the source of the MPL-2.0 ucs2 crate), but the
+  packages shipped only LamBoot's own licence files. `THIRD_PARTY_NOTICES.md`, generated from
+  `Cargo.lock` by `tools/gen-third-party-notices.py`, now ships in the tarball
+  and the deb, rpm and Arch packages, and `package-release.sh` refuses to
+  package while it lags the lock file. `LICENSE-APACHE` now holds the full
+  Apache License 2.0 text, where it held only the short boilerplate notice.
+
+- **The trust log names the reader versions actually built in.** Each
+  backend's tag in a `volume_mounted` event was written by hand and had gone
+  stale: 0.16.5 reported lambutter as 0.3.0, lamzfs as 0.1.0 and every lamfold
+  reader as 0.0.1. The build now reads the versions from `Cargo.lock`. The FAT
+  reader's tag is `lamfat-ro@…`, naming the crate it is, where it said
+  `fatfs-ro@0.4.0-git`.
+
+- **A stock distribution kernel under Secure Boot without shim no longer sends
+  the machine into a reset loop (#17).** Since 0.13.0, with Secure Boot on,
+  LamBoot's key in db and no shim, LamBoot hands the kernel to the firmware's
+  LoadImage so the db check runs. A distribution kernel is signed for MOK, not
+  db, so the firmware refuses it every time, and the watchdog reset the
+  machine over and over while the crash counter climbed. LamBoot now treats
+  that refusal as one a retry can't fix: It records a `kernel_sb_db_rejected`
+  trust event naming the two remedies (install shim and enroll the kernel's
+  key in MOK, or sign the kernel with a key in db), clears the crash counter
+  without marking the boot good (recording `crash_counter_clear_failed` if it
+  can't), and stops at the menu with auto-boot off. The menu's notice line
+  says why and names both remedies, since a host with only a screen never
+  shows the console log. If the menu itself then fails, the recovery pick
+  skips the refused entry instead of trying it again. The five-minute watchdog
+  LamBoot arms at start is paused while the menu holds and re-armed when it
+  returns, so the hold lasts until someone acts, not until the watchdog resets
+  the machine into the same refusal; any menu with auto-boot off and something
+  bootable (a `policy.toml` timeout of 0, which the docs call "wait forever",
+  or a one-shot menu request) now waits the same way. Checked on a Fedora 43
+  VM with Secure Boot on and LamBoot's April cert in db: The refusal, the
+  trust event, the cleared counter and the held menu with its notice, and no
+  reset in the minutes after.
+- **An ext4 XBOOTLDR partition is no longer reported as a corrupt FAT volume.**
+  LamBoot tried XBOOTLDR only as FAT, so on a layout whose XBOOTLDR is ext4 it
+  warned that the volume was corrupt and recorded `xbootldr_mount_failed`,
+  then read the same `/boot` through its native ext4 mount. A recognized
+  non-FAT XBOOTLDR now goes straight to the native mounts, and
+  `xbootldr_mount_failed` is recorded only if none of them reads it (the
+  mount failed, or the build leaves that reader out).
+- **Returning to the menu keeps the volumes in order.** After a diagnostic
+  tool returned, LamBoot put its volumes back with the last one first, so on a
+  machine with two or more volumes besides the ESP, an entry picked next could
+  be read from the wrong volume: Its BLS file wasn't measured, its boot count
+  wasn't decremented and an ISO entry wasn't found.
+- **The menu reads only QEMU's USB tablet directly, and leaves other USB
+  devices to the firmware.** OVMF has no driver for QEMU's tablet, so the menu
+  reads its reports itself. It took the first USB HID device that wasn't a boot
+  keyboard or mouse, which on a real machine can be a touchscreen, a server's
+  remote-console mouse, a UPS or a keyboard's media keys, and read its reports
+  as the tablet's, so the pointer could jump or click by itself. Each read
+  opened the device exclusively, which stops the firmware's driver for it, and
+  the search did the same to every USB device it looked at. The menu now takes
+  only QEMU's tablet, and only while no firmware driver has it. It no longer
+  opens any USB device exclusively.
+- **A kernel that fails under LamBoot's own loader comes back to LamBoot
+  instead of resetting the machine.** A Linux kernel's EFI stub calls the
+  firmware's `Exit` when it fails, for example on an initrd it can't load. The
+  firmware's `Exit` works only for images the firmware loaded itself, so after
+  a native load OVMF reset the machine, and other firmware could hang. While an
+  image LamBoot loaded runs, LamBoot now handles `Exit` for that image itself,
+  as shim does for the images it loads, and control comes back to LamBoot with
+  the kernel's status. The failure is recorded as `kernel_load_failed`, as it
+  is when the firmware loaded the kernel, and LamBoot then recovers as the
+  next entry describes.
+- **An entry that fails to start no longer sends the machine to the
+  firmware's next boot option.** When a kernel or UKI failed to load, or came
+  back with an error, LamBoot returned the error to the firmware, which went
+  on to its next boot option: Another loader, a network boot, firmware setup
+  or, in OVMF, the UEFI Shell. LamBoot's crash recovery assumed the next boot
+  would be LamBoot again, which firmware doesn't do. LamBoot now recovers in
+  the same boot, as it does in a crash loop: The failed entry is skipped for
+  the rest of the boot, the first `fallback_order` entry that hasn't failed
+  boots, and otherwise the menu counts down 8 seconds to the first bootable
+  entry that passed preflight, with a line naming the entry that failed and
+  its status. When every bootable entry has failed, the menu waits. The crash
+  counter keeps the failure until a boot succeeds. A kernel booted after a
+  failure in the same boot finds the failed kernel's measurement in PCR 4 as
+  well as its own.
+- **LamBoot's own loader places an image on the alignment it asks for.** An
+  arm64 kernel asks for 64 KiB; the loader used any 4 KiB boundary, so the
+  kernel reported `FIRMWARE BUG: kernel image not aligned on 64k boundary` and
+  copied itself elsewhere on every boot. The loader now aligns images to their
+  `SectionAlignment` up to 2 MiB, as the firmware's loader does. x86_64
+  kernels ask for 4 KiB and are placed as before.
+- **A kernel or UKI that comes back with an error is a failed boot.** Under
+  LamBoot's own loader, an image that returned an error, such as a UKI whose
+  stub failed, was counted as a successful boot: The crash counter was
+  cleared and nothing was recorded. It now counts as a failed boot, as on the
+  firmware path, and the kernel isn't started a second time through the
+  firmware.
+- **An image that comes back is taken off the firmware's list before its
+  memory is freed.** LamBoot freed the memory of an image that came back, and
+  of one it refused before starting, but left the image's `LoadedImage`
+  protocol installed, pointing at the freed memory. It now uninstalls the
+  protocol first, and keeps the memory if the firmware won't let it go.
+- **`boot.json` names the loader LamBoot routes the kernel to.** Its `loader`
+  field followed the policy, so a kernel the firmware loaded under
+  `native_pe = "auto"` was reported as `native_pe_loader`. It now follows the
+  route decision for the boot's Secure Boot posture. `boot.json` is written
+  before the handoff, so a fallback to the firmware after a native load error
+  shows only in the trust log.
+- **Kernel upgrades on Arch refresh LamBoot's entries.** pacman never runs
+  `kernel-install`, so on a host installed from a release tarball or a
+  checkout the entries kept the version and title of the kernel present at
+  install time. `lamboot-install` now installs the pacman hook
+  `95-lamboot.hook`, which the AUR package already shipped, and its final
+  check no longer reports future kernels as covered on Arch only because the
+  kernel-install plugin is present.
+- **Three systemd services and a timer are gated on UEFI as intended.** They used
+  `ConditionFirmwareType=`, which isn't a systemd directive and was ignored.
+  They now use `ConditionFirmware=uefi`. Nothing changes on a UEFI host.
+- **`lamboot-install --remove` takes the kernel hooks out.** The Debian
+  `postinst.d` and `postrm.d` hooks and `lamboot-kernel-hook` stayed, so the
+  next kernel package wrote LamBoot entries onto an ESP LamBoot no longer
+  booted from. On Proxmox the kernel trigger, its marker, the sampler and the
+  BLS amend units stayed as well, and the trigger ran
+  `lamboot-install --refresh` after every kernel install.
+- **A LamBoot kernel hook failure no longer fails the kernel package.** The
+  Debian hooks passed on `lamboot-kernel-hook`'s exit status, so with the ESP
+  unmounted at upgrade time the kernel package failed to configure, and
+  `run-parts` skipped the hooks after LamBoot's, `zz-update-grub` among them.
+  They now report the failure and exit 0, as the Proxmox hook already did.
+- **The release tarball ships the openSUSE installer contract** it always
+  meant to, and no longer ships Python bytecode or two TOML entry samples
+  from an early prototype that nothing reads.
+- **`lamboot-install --root` puts the Debian kernel hooks in the target.** They
+  went to the running host instead, and the target got none.
+- **`lamboot-inspect` links and the man pages no longer point at
+  lamboot.dev**, a domain that never existed.
+- **GRUB and shim upgrades no longer take back the default on Debian, Ubuntu
+  and Proxmox.** Their postinst runs `grub-install`, which put GRUB first in
+  `BootOrder`. When LamBoot is the default, `lamboot-install` now sets debconf
+  `grub2/update_nvram=false` (Debian's grub-efi postinst honours it) and
+  installs an apt hook, `lamboot-bootorder-guard`, that moves the LamBoot entry
+  back to the front after any dpkg run. Ubuntu's signed GRUB and shim go
+  through `grub-multi-install`, which ignores the debconf question, so there
+  the hook is what keeps LamBoot first. The hook only reorders the existing
+  entry, checks the loader chain against the install manifest first, logs each
+  change and never fails apt. It leaves BootOrder alone when it can't read it,
+  rather than writing LamBoot as the only entry, and with a stale inactive
+  LamBoot entry beside the real one it promotes the active one (so does
+  `lamboot-install`). When the ESP isn't mounted on the system, so that
+  `lamboot-install` mounted it under `/tmp` only for its own run, the guard
+  isn't installed and the installer says so, since it could never check the
+  ESP. `--remove` takes both back out and restores the debconf value.
+- **A takeover outside apt is undone at the next boot.** Wherever LamBoot is
+  the default and systemd is present (not only on the Debian family),
+  `lamboot-install` also installs and enables `lamboot-bootorder-guard.service`,
+  which runs the same guard once per boot, so a manual `grub-install`, a
+  `dpkg-reconfigure`, another OS or firmware setup can't keep LamBoot second.
+  The unit can't fail the boot. Under `--root` it's enabled with an absolute
+  `wants/` link, as `systemctl` writes it; the relative link pointed one
+  directory too high, and so did the first-boot and mark-success units' links.
+- **LamBoot's fallback loader is put back when something replaces it.** When
+  the install manifest records `\EFI\BOOT\BOOTX64.EFI` (or `BOOTAA64.EFI`)
+  because `lamboot-install` put it there (`--fallback`, or `--root`), the guard
+  restores it from the LamBoot binary recorded with the same hash whenever it
+  no longer matches, as Ubuntu's `grub-install` leaves it. A fallback path
+  LamBoot doesn't own is never touched, and neither is the `.lamboot-backup`
+  of the loader that was there before. A plain `--update` (the pacman hook,
+  the first-boot run after a `--root` install) now keeps that fallback in the
+  manifest and refreshes it with the loader. Before, it dropped out of the
+  manifest, so the guard stopped restoring it, `--remove` left it behind and
+  it aged against the loader. An older LamBoot copy there is no longer saved
+  as `.lamboot-backup`, which `--remove` would have put back.
+- **The AUR package and the archinstall plugin carry the BootOrder guard.**
+  Without it, every kernel upgrade's `--update` warned of a packaging defect
+  and exited partial, and Arch never got the guard. `lamboot-install` also
+  treats a pacman hook the package installed as installed, and leaves it to
+  the package.
+- **Under Secure Boot, the installer no longer copies a shim the firmware will
+  refuse.** It checked only that the distribution's shim was a genuine shim,
+  not that firmware db trusts a CA that signed it. Since 2026-06-27 Microsoft
+  signs shims with Microsoft UEFI CA 2023 alone, some current shims carry only
+  the 2011 signature, and many machines' db holds only one of the two CAs, so
+  an install or `--update` could replace a shim that boots with one that
+  doesn't. `lamboot-install` now reads the shim's Authenticode signatures with
+  `openssl` and db with `mokutil --db` before the copy. When db holds none of
+  the shim's CAs, it uses another shim the distribution ships that db does
+  trust (`/usr/lib/shim/shimx64.efi.signed`, `.signed.latest`,
+  `.signed.previous` or another ESP copy), or keeps the shim it installed
+  before, or, with neither, points the entry directly at LamBoot as it does
+  when no shim is found. It warns, naming the CA the shim needs and the CAs db
+  holds, records a `shim_not_trusted_by_db` event, and exits partial unless
+  another shim was used. Without `openssl` or `mokutil`, when db can't be read,
+  and under `--root`, the check is skipped and the shim is copied as before.
+- **An entry firmware won't load is no longer made the default.** With no
+  shim db trusts, LamBoot's entry starts LamBoot itself, which firmware loads
+  only if db trusts LamBoot's own signature; a cert that's only in MOK counts
+  for nothing without shim. The installer still made that entry the default
+  and installed the BootOrder guard, so every boot started with an entry
+  firmware refuses. When `mokutil --db` shows db doesn't trust the LamBoot
+  binary it installed, it now leaves the boot order alone, installs no guard,
+  warns and records a `lamboot_not_trusted_by_db` event. `--make-default`
+  still makes it the default, with a warning. Nothing is recorded, so a later
+  `--update` asks db again and makes LamBoot the default once db trusts it.
+  An owner who signs LamBoot with their own db key keeps it the default: On
+  Arch, sbctl's pacman hook runs after LamBoot's, so each `--update` replaces
+  the owner-signed copy with the release-signed one before sbctl signs it
+  again. When db trusted the copy being replaced, the installer makes LamBoot
+  the default as before and warns that the new copy needs signing again. The
+  check is skipped when the shim check is.
+- **No shim with a LamBoot db trusts is a complete install.** With Secure Boot
+  on and no shim, every run warned that no genuine shim was found and exited
+  partial, even when db trusts LamBoot and its entry boots. On Arch with
+  sbctl, the pacman hook runs `--update` on every kernel update, so pacman
+  reported LamBoot's hook as failed each time. When db trusts LamBoot, or
+  trusted the copy the run replaced, the run now exits `0` without the
+  warning. A LamBoot db doesn't trust, or a db that can't be read, still gives
+  the warning and a partial exit.
+- **LamBoot's copy of shim follows the distribution's shim updates.** Under
+  Secure Boot, LamBoot's entry starts LamBoot's own copy of the distribution's
+  shim, which stayed at the old version until the next `--update`; once the
+  new shim had run from the distribution's entry and raised the SBAT level,
+  firmware could refuse the old copy. Wherever LamBoot's entry starts its
+  shim copy, the installer now adds a hook that runs `lamboot-install
+  --refresh-shim` after a shim update: An apt hook on the Debian family, a
+  systemd path unit watching the distribution's shim elsewhere. It copies the
+  new shim only after the same db check an install makes, warns once about a
+  shim db won't load, updates the install manifest the BootOrder guard checks,
+  and changes nothing else. The hooks run `/usr/bin/lamboot-install`; an
+  install from the tarball without it there gets no hook and a warning.
+- **`--no-make-default` lasts.** An install with it now records the choice,
+  and later updates keep LamBoot out of first place until `--make-default`
+  asks for it. Before, the next kernel upgrade through the pacman hook ran a
+  plain `--update`, which made LamBoot the default, and the boot-time guard then
+  kept it there. A host installed with `--no-make-default` before 0.17.0 has
+  no record of the choice, so run `lamboot-install --update --no-make-default`
+  once when upgrading it. If an update has already made LamBoot the default,
+  that run takes the guard back out, and `efibootmgr -o` restores the order.
+- **A shim without SBAT is recognized by its MokManager strings again.** The
+  fallback check piped the shim into `grep -q` under the installer's
+  `pipefail`, so on a full-size shim it failed even when it matched.
+- **`lamboot-install --root` checks the target's kernel hooks**, not the
+  running host's, in its final verification.
+- **Kernels no longer sort below older ones after an upgrade from 0.11.20 or
+  earlier.** Those kernel hooks wrote entries without a `sort-key`, which the
+  Boot Loader Specification sorts after every entry that has one.
+  `lamboot-install --update` now adds the `sort-key` to such entries, changing
+  nothing else in them.
+- **The Calamares module's `drivers` setting no longer fails the install.**
+  Any value but the default `auto` was passed as `--with-drivers=VALUE`, which
+  `lamboot-install` rejects, so the bootloader step failed at the end of the
+  install. The module now passes `--with-drivers-legacy=all` or `=none`, takes
+  `minimal` (the name `lamboot.conf` documented) as `auto`, and fails the job
+  with the accepted values before running `lamboot-install` when the setting is
+  anything else. `calamares_module.bats` runs every command line the module
+  can build through `lamboot-install`'s own parser.
+- **Under `--root`, the driver decision is made for the system being
+  installed.** Phase 2 asked the live system's mount table about `/boot` and
+  `/`, so a Calamares or archinstall run judged the installer image: a target
+  with `/boot` on f2fs or NTFS was never told it needs a driver, and an overlay
+  live root drew a warning about a driver for overlay. It now reads the
+  target's own `/boot` and root, and an image tree with nothing mounted is
+  judged by its `/etc/fstab`. When neither tells, the installer says so and
+  makes no driver decision. `drivers_target_root.bats` covers each layout.
+- **Under `--root`, BLS entries carry the target's machine ID.** They carried
+  the live system's, so a later `--update` on the installed system took them
+  for another machine's and left them alone, never adding a missing
+  `sort-key`, for instance. A target whose machine ID first boot will create
+  (an empty file or `uninitialized`) gets `machine-id unknown`, as an install
+  without one already did.
+- **Under `--root`, entries are named from the target's files.** The token in
+  each entry's file name and `sort-key` came from the live system's
+  `/etc/kernel/entry-token`, `os-release` and machine ID. It now comes from
+  the target's. The target's `os-release` is parsed as data rather than
+  sourced, and a token that isn't a plain file name (letters, digits, `.`,
+  `_`, `-`) is ignored, since it becomes part of the entry's path.
+- **Under `--root`, kernel paths are right for a separate `/boot`.** Whether a
+  kernel path keeps its `/boot/` prefix was decided by the live system's
+  `/boot`, which live images rarely mount, so a target with its own `/boot`
+  partition got entries naming `/boot/vmlinuz-*`, which LamBoot doesn't find
+  on that partition. The target's own `/boot` decides now, mounted or listed
+  in its fstab. `target_root_entries.bats` covers all three.
+- **No MOK prompt where firmware db already trusts LamBoot.** Before staging
+  an enrollment `lamboot-install` checked only the MOK lists, so on a machine
+  whose db holds LamBoot's cert (every Proxmox VM made from LamBoot's OVMF
+  vars) each signed install or update behind shim staged one, and the next
+  boot stopped at the blue MokManager screen for a key shim didn't need. It
+  now checks db too, for either cert LamBoot is signed with. The MOK check
+  could miss LamBoot's cert as well: Piped into `grep -q`, mokutil was killed
+  once grep stopped reading, which failed the check whenever a list ran past
+  a few kilobytes. Each list is now read in full first. After a `--root`
+  install the first-boot script makes the db check on the target's own
+  firmware. `mok_enrollment.bats` covers both, under the installer's
+  `pipefail`.
+- **The OVMF vars file trusts Microsoft's 2023 CAs, carries Microsoft's
+  revocation list and holds the current db certificate.** `OVMF_VARS_lamboot.fd`
+  was the April build of Debian 13's Microsoft template plus LamBoot's cert:
+  The certificate from before the LLC rename, only the 2011 CAs, and a
+  placeholder dbx holding the hash of an empty file. So VMs made from it
+  refused every shim signed only by Microsoft UEFI CA 2023, which is every new
+  shim since 2026-06-27, and still ran the shims and boot managers Microsoft
+  has revoked. `tools/build-ovmf-vars.sh` now adds Microsoft Corporation KEK
+  2K CA 2023 to KEK and Windows UEFI CA 2023, Microsoft UEFI CA 2023 and
+  Microsoft Option ROM UEFI CA 2023 to db, keeping the 2011 CAs and Debian's
+  PK, and replaces dbx with Microsoft's required x64 list (291 hashes,
+  2026-09-01). It checks its inputs against pinned fingerprints and hashes,
+  and checks the result before it replaces the old file. Measured in OVMF with
+  Secure Boot on: LamBoot boots directly, behind Ubuntu's shim 15.8, and
+  behind shim 16.1 carrying only its 2023 signature, which the previous file
+  refused. A disk image copied onto a Proxmox efidisk doesn't carry the
+  `ms-cert=2023k` marker, so Proxmox can warn at VM start;
+  `OVMF-VARS-PROXMOX.md` says when, and that `qm enroll-efi-keys` clears the
+  warning without changing the file.
+
+- An installer that runs `lamboot-install` inside the target's chroot without
+  `--root`, as Calamares' bootloader module does, no longer gives the target
+  the live system's kernel command line. With no `/etc/kernel/cmdline` in the
+  target, `lamboot-install` used to fall back to `/proc/cmdline`, which there
+  is the live ISO's (`archisolabel=` and the like). In a chroot it now builds
+  the options from the target's root mount, as it does under `--root`, and
+  `lamboot-kernel-hook` builds a new kernel's options the same way, with the
+  root's btrfs subvolume and LUKS volume, so a kernel installed in the chroot
+  boots on those layouts too. Reported by dalto on Calamares PR #2525.
+- `lamboot-install --remove` no longer leaves these behind:
+  - The first-boot unit, its script and its state. An install made under
+    `--root` whose first boot hadn't finished left
+    `lamboot-first-boot.service` enabled, and it installed LamBoot again on the
+    next boot.
+  - A second boot entry labelled LamBoot. Every entry with the label goes, not
+    only the first one found.
+  - Entries `lamboot-kernel-hook` wrote for kernels installed after LamBoot.
+    The hook now starts each entry with `# Written by lamboot-kernel-hook`, and
+    `--remove` takes the entries carrying that line. Entries written by an
+    older hook can't be told from the distribution's own and stay.
+    `--keep-entries` keeps all of them.
+  - The `layout=bls` line the installer added to `/etc/kernel/install.conf`.
+    The installer now marks the line it adds; a line without the mark is left.
+  - A MOK import of LamBoot's certificate still waiting for a reboot. It's
+    withdrawn when it's the only key in the request, and reported otherwise.
+  - The files beside the manifest's on the ESP: `policy.toml.new`, the
+    `policy.toml.bak-watchdog-period` copy, and the trust log
+    (`--keep-logs` keeps the log). The entries directory and `loader/` go
+    when nothing else is in them. Anything else left in `EFI/LamBoot`, such
+    as a backup made by hand, is named in a warning.
+- `--remove` restores BootOrder against the firmware's entries as they are
+  now. It used to write the order recorded at install as it stood, which named
+  entries deleted since and dropped entries created since, such as a second
+  operating system installed later.
+- `--remove` keeps its record of debconf `grub2/update_nvram` when it couldn't
+  set the value back, and says how to set it. It used to delete the only copy
+  of the operator's value.
+
+- The Debian package leaves nothing behind when purged. Python bytecode
+  written under `/usr/share/lamboot` the first time `lamboot-inspect` ran kept
+  the directory alive after `apt purge`.
+- The packages ship man pages for `lamboot-install` (section 8, generated from
+  its `--help` text at packaging time) and `lamboot-sign`.
+- A `lamboot-install` left in `/usr/local/sbin` or `/usr/local/bin` by an
+  earlier hand install no longer goes unnoticed. Root's PATH searches those
+  before `/usr/bin`, so after installing the package the command still ran the
+  old script (0.8.4 on one test machine, which rejected the current options).
+  The installer warns about a different copy and names its version, the Debian
+  package's postinst warns too, and `--remove` deletes the copies under
+  `/usr/local`.
+- A `+` in a boot entry's file name is a boot counter only when digits follow
+  it to the end of the name (`+3` or `+3-1`). Any `+` was taken for one, so
+  the entry for Debian's `7.3.6+deb14-amd64` had the id `bls-debian-7.3.6`,
+  and two flavours of one upstream version, such as `amd64` and
+  `cloud-amd64`, shared an id. Ids now keep the whole name, which is also the
+  name `bootctl` uses. A `default_entry` or `fallback_order` written against
+  the shorter id still finds its entry.
+- `lamboot-inspect diagnose` no longer says "No boot entries were
+  discovered" on a system that keeps its entries on `/boot`, as Fedora does.
+  It read the ESP's count of zero and stopped. `history` marked every boot
+  on such a system as having problems for the same reason.
+- `lamboot-inspect` no longer reports a trust log as possibly "truncated or
+  altered" after a boot that started a diagnostic module or another boot
+  loader. It didn't know four of the verifier names LamBoot writes.
+- The Debian package takes `/usr/share/lamboot` back for root when an
+  earlier hand install left the directory owned by a user. dpkg keeps an
+  existing directory's owner, so that user could have replaced the installer
+  root runs.
+- A diagnostic module starts on a cleared screen. The "Booting: ..." banner
+  used to stay in the middle of the module's own output.
+- The boot report's phase timings are real. They came from the firmware's
+  clock, which counts whole seconds on most machines, so a report read
+  "health 0 ms, drivers 0 ms, discovery 0 ms, total 8000 ms". They use the
+  CPU's counter now.
+- Any key stops the menu's countdown, as the footer says. End, Home, Page Up
+  and the unassigned function keys were ignored.
+- `lamboot-install --remove` deletes LamBoot's own EFI variables (boot
+  state, crash counter and the rest). They were left behind, so a later
+  install started from the old state.
+- An unattended `--update --signed` no longer replaces a LamBoot that boots
+  with one shim refuses. Where shim doesn't trust LamBoot's certificate yet
+  (not a MOK, not in firmware db), the update is refused before anything
+  changes, with exit code 7 and the `mokutil --import` command to run. It
+  used to go ahead, say a first-boot script would do the enrollment (none
+  exists outside `--root`), and leave the next boot stopped at shim's
+  "Verification failed" box until someone pressed a key.
+- An unattended fresh install in that situation installs LamBoot and doesn't
+  make it the default boot entry, and reports a partial result.
+- MokManager is installed beside LamBoot's copy of shim and kept with it on
+  a shim refresh. Shim starts MokManager from its own directory. Without
+  it, any pending MOK request (LamBoot's own, or one a driver package
+  queued) made shim print "Something has gone seriously wrong" and power
+  the machine off on every boot of LamBoot's entry. Every install behind
+  shim up to 0.16.5 is in that state. `lamboot-install --update` repairs it,
+  including when the update itself is refused for an untrusted certificate.
+- Booting an ISO kept on the ESP no longer stops the ESP being written for
+  the rest of that boot. The trust log lost everything after the ISO was
+  mounted (which kernel, how it was verified), with "write requires a FAT
+  volume" on the console.
+- Crash-loop recovery boots a different entry. After the crash counter
+  reached its threshold, recovery picked the first bootable entry, which is
+  the default, which was the entry that kept crashing, so the machine booted
+  it again on every reset. The entry the loop happened in is now set aside
+  (trust event `crash_loop_entry_set_aside`) while another entry exists. A
+  machine with a single entry still retries it. This applies only on a
+  machine that has reported a good boot before (the new `LamBootSuccessSeen`
+  variable). Where nothing marks boots good, the counter climbs on every
+  boot and is no evidence of a crash.
+- Boot entries that use the same kernel all appear in the menu. Two BLS
+  entries naming one kernel file with different options or a different
+  initrd (a recovery entry, Arch's fallback-initramfs entry) were merged
+  into one without a word.
+- LamBoot's package and lamboot-tools can be installed together. Both ship
+  `lamboot-inspect`, and both owned `/usr/bin/lamboot-inspect` and its man
+  page, so the second one to be installed was refused. Neither owns them now.
+  Each keeps its copy in its own directory and registers it through
+  `update-alternatives` (by a pacman install script on Arch), with the
+  tool's version as the priority, so the newer copy is the one on PATH and
+  removing either package leaves the other's working.
+- `lamboot-inspect` reports LamBoot's version. It said 0.9.0 in every
+  release since that number was written into it.
+- When two copies of `lamboot-inspect` are installed (LamBoot's package ships
+  one, lamboot-tools ships a mirror of it), whichever one PATH finds hands
+  over to the newer. An older copy in `/usr/local/bin` no longer hides the
+  packaged one.
+- `lamboot-inspect history` lists each boot once. Its text output printed
+  every row twice.
+- The menu no longer offers "EFI Fallback" when that entry leads back to
+  LamBoot through shim. With shim as `EFI/BOOT/BOOTX64.EFI` and a copy of
+  LamBoot beside it, choosing the entry started shim, which started LamBoot
+  again, and with nothing else to boot it was the default.
+- The trust log is written on an ESP that has no `/loader` directory. LamBoot
+  creates the directory now. It used to fail every write with "not found", so
+  a boot from such an ESP (one where the entries are read in place from
+  `/boot`, for instance) left no trust log at all.
+- The trust log's `image_verified` event carries `"status":"SUCCESS"` as the
+  security model documents. It was written with a second pair of quotes
+  inside the value, so nothing matching on `SUCCESS` matched, and
+  `lamboot-inspect` counted every verified kernel as a failure.
+- `lamboot-inspect summary` and `diagnose` report the last boot. The trust log
+  holds every boot, each numbering its events from zero, and the reader sorted
+  the whole file by that number, so the "trust chain" came from the boot with
+  the most events, not the latest. Events are now grouped by boot. The reader
+  also accepts the doubly quoted status in logs written before this release,
+  and treats `SKIPPED` and `DEFERRED` as the warnings they are.
+- `lamboot-inspect history` lists the boots held in the trust log, each with
+  its verdict, the entry it booted and the LamBoot version. It used to look
+  only for a directory of per-boot logs that nothing writes, and reported no
+  history on every system.
+- `lamboot-inspect verify` says what it is (a check of the documented claims
+  against the source code) and what it needs, when run without a source tree.
+- The systemd units' `Documentation=` points at the public documentation. It
+  named a private repository.
+- In `allowlist`, `denylist` and `default_pattern`, `*` is a wildcard wherever
+  it stands. It used to count only at the start or the end of a pattern, so a
+  denylist rule such as `/EFI/*/grubx64.efi` matched nothing and denied
+  nothing.
+- The signed diagnostic modules carry an `.sbat` section, with LamBoot's own
+  entry. They were signed without one. Where LamBoot's certificate is in the
+  firmware's `db`, modules load either way: they're started through the
+  firmware, which checks the signature and not SBAT (seen under shim in OVMF,
+  with and without the section). Where the certificate is only a MOK, shim
+  does the checking and requires the section; that case hasn't been run yet.
+
+### Infrastructure
+
+- The installer's bats suite reports failing tests again. Sourcing the
+  installer replaced bats' EXIT trap, so a failed assertion only showed up as
+  "Executed N instead of expected M tests".
+- A host test pins newest-first ordering for the entries the Debian and
+  Ubuntu kernel hook writes.
+- Building needs a Rust release that links UEFI binaries: 1.99.0 can't
+  (rust-lang/rust#160827), while 1.98 and 1.99.1 or later can. The toolchain
+  file follows stable again.
+- Clippy runs clean on both UEFI targets and the host test crate.
+- The shim build sets and enforces the NX_COMPAT flag and builds on Debian
+  trixie.
+- `run-qemu.sh` finds the 4 MiB OVMF images, the only ones Debian 13 ships.
+
+- `package-release.sh` refuses to build a tarball when a signed binary lacks
+  this release's SBAT entry, or when `OVMF_VARS_lamboot.fd` doesn't have
+  Secure Boot on, the current signing certificate, the Microsoft 2011 and 2023
+  CAs and a populated dbx. It removes a detached signature left from an
+  earlier build of the same version, and stages under `/var/tmp`.
+- The policy parser has tests (18), after moving into `policy_pure.rs`, which
+  the host test crate includes.
+- Twelve unit tests in `fw_cfg_config.rs` and `version.rs` now run. They sat
+  in a UEFI crate, which can't run tests, and the host test crate didn't
+  include them.
+- CI runs the 69 `lamboot-inspect` Python tests and the archinstall plugin's
+  contract tests.
+- `Cargo.lock` is refreshed (42 packages), which clears the zstd advisories
+  the weekly audit had been failing on. zstd is used only by the host tests.
+
 ## [0.16.5] — Dependency pins: lamfat 0.4.2 + lamzfs 0.1.1
 
 A dependency-sourcing patch with no change to boot behavior. The native FAT and

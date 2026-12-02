@@ -12,9 +12,12 @@ use uefi::{prelude::*, proto::console::gop::GraphicsOutput, Result};
 use crate::{
     boot_types::{BootEntry, Icon},
     health,
-    input::{InputEvent, InputManager, Key},
+    input::{Countdown, InputEvent, InputManager, Key},
     policy::Policy,
 };
+
+/// How long the text menu sleeps when there's no input before it polls again.
+const POLL_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
 
 /// Check if graphics mode is available
 pub(crate) fn has_graphics() -> bool {
@@ -57,27 +60,30 @@ impl TextMenu {
             0
         };
         let mut user_interacted = false;
-        let mut elapsed_frames = 0u32;
+        let mut countdown = Countdown::start(timeout_ms);
+        // Input is read once before the timeout can boot, so a key held from
+        // power-on still stops even a 1 ms timeout (bli_pure::timeout_ms).
+        let mut polled = false;
+        let mut drawn_second = None;
+
+        // v0.10 Bug 22 / Option E: select_default_entry honors
+        // policy.default_pattern > default_entry > fallback, mirroring
+        // gui.rs. boot_eligible here is "every entry's index" because the
+        // console UI doesn't filter entries the way the GUI does; the
+        // has_bootable check above is the only filter. The menu starts on
+        // that entry, so Enter and the timeout boot the same one.
+        let all_indices: Vec<usize> = (0..entries.len()).collect();
+        if let Some(idx) = crate::policy::select_default_entry(entries, &all_indices, policy) {
+            self.selected_index = idx;
+        }
 
         self.draw_menu(entries, None);
 
         loop {
             if !user_interacted && timeout_ms > 0 {
-                let elapsed_ms = elapsed_frames * 100;
-                if elapsed_ms >= timeout_ms && has_bootable {
-                    // v0.10 Bug 22 / Option E: select_default_entry
-                    // honors policy.default_pattern > default_entry >
-                    // fallback. Mirrors the gui.rs default-selection
-                    // path. boot_eligible here is "every entry's
-                    // index" because the console UI doesn't filter
-                    // entries the way the GUI does — the
-                    // has_bootable check upstream is the only filter.
-                    let all_indices: Vec<usize> = (0..entries.len()).collect();
-                    if let Some(idx) =
-                        crate::policy::select_default_entry(entries, &all_indices, policy)
-                    {
-                        self.selected_index = idx;
-                    }
+                if polled && countdown.expired() {
+                    // Nothing has moved the selection off the default: a key
+                    // would have set user_interacted.
                     if self.selected_index < entries.len() {
                         println_console(&format!(
                             "\nAuto-booting: {}",
@@ -87,13 +93,16 @@ impl TextMenu {
                     }
                 }
 
-                let remaining = (timeout_ms - elapsed_ms.min(timeout_ms)) / 1000;
-                if elapsed_frames.is_multiple_of(10) {
+                let remaining = countdown.remaining_secs();
+                if drawn_second != Some(remaining) {
                     self.draw_menu(entries, Some(remaining));
+                    drawn_second = Some(remaining);
                 }
             }
 
-            match self.input.poll() {
+            let event = self.input.poll();
+            polled = true;
+            match event {
                 InputEvent::KeyPress(key) => {
                     user_interacted = true;
                     match key {
@@ -118,10 +127,9 @@ impl TextMenu {
                             if action == 0 {
                                 println_console("\nRebooting to firmware setup...");
                                 health::reboot_to_firmware_setup();
-                            } else {
-                                println_console("\nRebooting...");
-                                health::reboot();
                             }
+                            println_console("\nRebooting...");
+                            health::reboot();
                         }
                         Key::F2 => {
                             println_console("\nRebooting to firmware setup...");
@@ -142,8 +150,8 @@ impl TextMenu {
                     }
                 }
                 InputEvent::None => {
-                    uefi::boot::stall(core::time::Duration::from_millis(100));
-                    elapsed_frames += 1;
+                    self.input.idle(POLL_INTERVAL);
+                    countdown.note_idle(POLL_INTERVAL);
                 }
                 _ => {}
             }

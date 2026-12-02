@@ -59,7 +59,15 @@ fn filesystem_natively_covered(driver_filename: &str) -> bool {
     // probe's exclusive open can be refused on firmware that won't force-
     // disconnect the driver). The XFS entry corrects the same gap, confirmed via
     // the ZFS live-boot test.
-    if lower.starts_with("zfs_") || lower.starts_with("xfs_") {
+    // Feature-gated: a reduced build (`--no-default-features`) ships no lamzfs/
+    // lamxfs backend, so it must NOT skip these legacy drivers — without the
+    // native reader it *needs* the driver to read the fs. `cfg!` drops the
+    // runtime claim while keeping the source-text `starts_with` pattern the
+    // fs-coverage parity check (tools/check-fs-coverage-parity.py) greps for.
+    if cfg!(feature = "zfs") && lower.starts_with("zfs_") {
+        return true;
+    }
+    if cfg!(feature = "xfs") && lower.starts_with("xfs_") {
         return true;
     }
     // ntfs/f2fs/iso9660 — no native backend yet. exFAT has a native backend
@@ -250,7 +258,7 @@ fn reconnect_all_controllers() {
 
     // ConnectController with recursive=true on each handle
     for handle in handles {
-        let _ = uefi::boot::connect_controller(handle, None, None, true);
+        let _ = uefi::boot::connect_controller(handle, &[], None, true);
     }
 
     // Also try to connect any block device handles that don't have
@@ -258,7 +266,7 @@ fn reconnect_all_controllers() {
     // find_handles with a broad protocol type catches most devices.
     if let Ok(all_handles) = uefi::boot::locate_handle_buffer(uefi::boot::SearchType::AllHandles) {
         for &handle in all_handles.iter() {
-            let _ = uefi::boot::connect_controller(handle, None, None, true);
+            let _ = uefi::boot::connect_controller(handle, &[], None, true);
         }
     }
 }

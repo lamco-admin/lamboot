@@ -47,7 +47,8 @@ use crate::{
 /// Backend tag — surfaces in trust-log events. The format
 /// `lvm+ext4-view@VG/LV` lets audit consumers see at a glance which LV
 /// sourced any kernel bytes that get loaded.
-pub(crate) const LVM_EXT4_BACKEND_TAG: BackendTag = "lvm+ext4-view@0.9.3";
+pub(crate) const LVM_EXT4_BACKEND_TAG: BackendTag =
+    concat!("lvm+ext4-view@", env!("LAMBOOT_DEP_EXT4_VIEW"));
 
 /// A mounted ext4-on-LV volume.
 pub(crate) struct LvmExt4Backend {

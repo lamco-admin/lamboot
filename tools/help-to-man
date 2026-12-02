@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Write a man page for a tool from its own --help text.
+
+usage: help-to-man TOOL NAME SECTION VERSION "ONE-LINE DESCRIPTION" OUT
+
+The page is the help text, set as it is printed. It can't drift from the tool
+the way a hand-kept page does: lamboot-inspect's tracked page once stayed at
+0.8.3 for several releases. lamboot-install has some forty options and its
+help text is where they're kept current.
+"""
+import datetime
+import os
+import subprocess
+import sys
+
+
+def roff(text: str) -> str:
+    """Escape a line for roff: backslashes, and a leading dot or quote."""
+    text = text.replace("\\", "\\e").replace("-", "\\-")
+    if text.startswith((".", "'")):
+        text = "\\&" + text
+    return text
+
+
+def main() -> int:
+    if len(sys.argv) != 7:
+        sys.stderr.write(__doc__)
+        return 64
+    tool, name, section, version, description, out = sys.argv[1:]
+    help_text = subprocess.run(
+        [tool, "--help"], check=True, capture_output=True, text=True,
+        env={**os.environ, "LC_ALL": "C", "COLUMNS": "80"},
+    ).stdout.rstrip("\n")
+    lines = help_text.split("\n")
+
+    synopsis = name
+    body = lines
+    if lines and lines[0].lower().startswith("usage:"):
+        synopsis = lines[0].split(":", 1)[1].strip()
+        body = lines[1:]
+        while body and not body[0].strip():
+            body = body[1:]
+
+    # A reproducible date: the build's SOURCE_DATE_EPOCH when set.
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    when = (datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc)
+            if epoch else datetime.datetime.now(datetime.timezone.utc))
+
+    page = [
+        f'.TH {name.upper()} {section} "{when:%Y-%m-%d}" "LamBoot {version}" "LamBoot"',
+        ".SH NAME",
+        f"{roff(name)} \\- {roff(description)}",
+        ".SH SYNOPSIS",
+        f".B {roff(synopsis)}",
+        ".SH DESCRIPTION",
+        ".nf",
+    ]
+    page += [roff(line) for line in body]
+    page += [
+        ".fi",
+        ".SH SEE ALSO",
+        "The LamBoot documentation at",
+        ".UR https://lamco.ai/products/lamboot/docs/",
+        ".UE .",
+        "",
+    ]
+    with open(out, "w") as fh:
+        fh.write("\n".join(page))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

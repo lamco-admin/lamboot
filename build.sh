@@ -4,7 +4,7 @@
 set -e
 
 DIST_DIR="dist/EFI/LamBoot"
-mkdir -p "$DIST_DIR/modules" "$DIST_DIR/reports" "$DIST_DIR/entries" "$DIST_DIR/drivers"
+mkdir -p "$DIST_DIR/modules" "$DIST_DIR/reports" "$DIST_DIR/drivers"
 
 # Stage SBAT source from its tracked home (packaging/sbat.csv) into the
 # build dist tree. sign-lamboot.sh reads dist/sbat.csv at sign time;
@@ -15,6 +15,14 @@ if [ -f packaging/sbat.csv ]; then
     cp packaging/sbat.csv dist/sbat.csv
     echo "  Staged: dist/sbat.csv (from packaging/sbat.csv)"
 fi
+
+# Keep the build machine's paths out of the binaries. Panic messages carry
+# source locations, and without this the shipped loader held 146 strings
+# under the builder's home directory (cargo registry, rustup toolchain, this
+# checkout). The remapped names say which crate and file, and nothing about
+# who built it. Appended to any RUSTFLAGS already set.
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo/registry --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}/toolchains=/rustup --remap-path-prefix=$(pwd)=/lamboot"
+export RUSTFLAGS
 
 # Build x86_64. --locked: the committed Cargo.lock is authoritative for the
 # signed artifact, so a stale lock fails the build rather than silently
@@ -28,21 +36,28 @@ if [ -f "$X64_OUT" ]; then
     echo "  Built: lambootx64.efi ($(( SIZE / 1024 ))KB)"
 fi
 
-# Build diagnostic modules (x86_64)
+# Build diagnostic modules (x86_64). They're optional, so a failed build doesn't
+# stop the loader's, but it stages none of them: The previous build's .efi files
+# are still in target/ and dist/, and copying those would sign and ship modules
+# older than the loader beside them.
 echo "Building modules (x86_64)..."
-cargo build --target x86_64-unknown-uefi --release -p nvme-diag -p mem-quick -p pci-inventory -p diag-shell 2>/dev/null || true
-for mod_name in nvme-diag mem-quick pci-inventory diag-shell; do
-    MOD_FILE="target/x86_64-unknown-uefi/release/${mod_name}.efi"
-    if [ -f "$MOD_FILE" ]; then
-        cp "$MOD_FILE" "$DIST_DIR/modules/"
-        echo "  Built: modules/${mod_name}.efi"
-    fi
-done
+if cargo build --locked --target x86_64-unknown-uefi --release -p nvme-diag -p mem-quick -p pci-inventory -p diag-shell; then
+    for mod_name in nvme-diag mem-quick pci-inventory diag-shell; do
+        MOD_FILE="target/x86_64-unknown-uefi/release/${mod_name}.efi"
+        if [ -f "$MOD_FILE" ]; then
+            cp "$MOD_FILE" "$DIST_DIR/modules/"
+            echo "  Built: modules/${mod_name}.efi"
+        fi
+    done
+else
+    rm -f "$DIST_DIR"/modules/*.efi
+    echo "  WARNING: module build failed; no modules staged" >&2
+fi
 
 # Build ARM64 (optional — skip if target not installed)
 if rustup target list --installed | grep -q aarch64-unknown-uefi; then
     echo "Building LamBoot (aarch64)..."
-    cargo build --locked --target aarch64-unknown-uefi --release -p lamboot-core 2>/dev/null
+    cargo build --locked --target aarch64-unknown-uefi --release -p lamboot-core
     AA64_OUT="target/aarch64-unknown-uefi/release/lambootx64.efi"
     if [ -f "$AA64_OUT" ]; then
         cp "$AA64_OUT" "$DIST_DIR/lambootaa64.efi"
@@ -74,6 +89,36 @@ fi
 if [ -d kernel-install ]; then
     mkdir -p dist/kernel-install
     cp kernel-install/90-lamboot.install dist/kernel-install/ 2>/dev/null || true
+fi
+
+# Arch alpm hook. pacman never calls kernel-install, so 90-lamboot.install above
+# is dead code on Arch and this hook is the only thing that refreshes BLS entries
+# and manifest hashes on a kernel upgrade. Read by the installer via
+# find_dist_file("pacman-hooks/95-lamboot.hook").
+if [ -d pacman-hooks ]; then
+    mkdir -p dist/pacman-hooks
+    cp pacman-hooks/95-lamboot.hook dist/pacman-hooks/ 2>/dev/null || true
+fi
+
+# Debian-family apt hook and the BootOrder guard it runs. A GRUB or shim upgrade
+# runs grub-install, which puts GRUB first in BootOrder; the guard puts LamBoot
+# back. Read by the installer via find_dist_file("apt-hooks/...") and
+# find_dist_file("lamboot-bootorder-guard").
+if [ -d apt-hooks ]; then
+    mkdir -p dist/apt-hooks
+    cp apt-hooks/99lamboot-bootorder-guard dist/apt-hooks/ 2>/dev/null || true
+fi
+if [ -f tools/lamboot-bootorder-guard ]; then
+    cp tools/lamboot-bootorder-guard dist/lamboot-bootorder-guard
+    chmod +x dist/lamboot-bootorder-guard
+fi
+if [ -f tools/lamboot-inspect-alternative ]; then
+    cp tools/lamboot-inspect-alternative dist/lamboot-inspect-alternative
+    chmod +x dist/lamboot-inspect-alternative
+fi
+if [ -f tools/lamboot-trust-rotate ]; then
+    cp tools/lamboot-trust-rotate dist/lamboot-trust-rotate
+    chmod +x dist/lamboot-trust-rotate
 fi
 
 # v0.11.13 — systemd units (source-of-truth in systemd/, staged into

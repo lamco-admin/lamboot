@@ -47,7 +47,7 @@ struct VerifiedBytes<'b> {
 /// that did not happen (TPM absent / TCG2 error). Keeps measured-boot evidence
 /// truthful in the no-TPM case.
 fn measure_kernel_logged(tpm: &TpmContext, trust_log: &mut TrustLog, data: &[u8], path: &str) {
-    if tpm.measure_kernel(data) {
+    if tpm.measure_kernel(data, path) {
         trust_log.record(
             TrustEvent::new("kernel_measured")
                 .with_path(path)
@@ -514,7 +514,12 @@ fn iso_boot_resolved(
             esp,
         )
     };
-    match choose_load_path(policy.loader_native_pe, verified.sb_state) {
+    match kernel_load_path(
+        policy.loader_native_pe,
+        verified.sb_state,
+        trust_log,
+        kernel_path,
+    ) {
         // A distro ISO kernel is a real Linux EFI-stub PE (sections .setup /
         // .compat / .text / .data), which LamBoot's native loader does not load
         // (LOAD_ERROR) — unlike LamBoot's own modules. The native path is still
@@ -545,7 +550,7 @@ fn iso_boot_resolved(
                 );
                 firmware_load(trust_log, esp)
             }
-            ok => ok,
+            Ok(status) => image_returned(status),
         },
         LoadPath::Firmware => firmware_load(trust_log, esp),
     }
@@ -578,7 +583,7 @@ fn chainload_efi(
     // event honestly: only claim a measurement if the PCR was actually
     // extended.
     let sha256 = pe_loader_pure::sha256_of(&image_data);
-    if tpm.measure_kernel(&image_data) {
+    if tpm.measure_kernel(&image_data, path) {
         trust_log.record(
             TrustEvent::new("chainload_measured")
                 .with_path(path)
@@ -647,11 +652,17 @@ fn boot_uki(
     // kernel_measured records the PCR 4 extend (or measurement_skipped if
     // no TPM, so the log stays honest).
     measure_kernel_logged(tpm, trust_log, &image_data, path);
-    // Step 12: measure cmdline (UKI cmdline comes from the binary's
-    // .cmdline section; we still measure it since it's what the
-    // kernel will see).
+    // Step 12: a UKI's options are its own .cmdline section, and its stub
+    // measures what it uses: with Secure Boot on it ignores options passed in
+    // and the section is in its PCR 11 measurement, with it off it measures
+    // the options it's given into PCR 12 itself. Measuring them here too
+    // counted the command line twice, or recorded one the stub didn't use.
     if !options.is_empty() {
-        measure_cmdline_logged(tpm, trust_log, options, path);
+        trust_log.record(
+            TrustEvent::new("cmdline_measurement_skipped")
+                .with_path(path)
+                .with_note("pcr=12 reason=uki_stub_measures_its_cmdline"),
+        );
     }
 
     // SDS-4 Step 10: verify + capture SHA-256 + verified_via.
@@ -660,7 +671,7 @@ fn boot_uki(
         return Err(Status::SECURITY_VIOLATION.into());
     };
 
-    match choose_load_path(policy.loader_native_pe, verified.sb_state) {
+    match kernel_load_path(policy.loader_native_pe, verified.sb_state, trust_log, path) {
         LoadPath::Native => native_load_and_start(
             &verified,
             options,
@@ -670,7 +681,8 @@ fn boot_uki(
             trust_log,
             esp,
             quirks,
-        ),
+        )
+        .and_then(image_returned),
         LoadPath::Firmware => firmware_load_and_start(
             current_image,
             &image_data,
@@ -920,7 +932,12 @@ fn boot_linux(
     };
 
     crate::diag::append(esp, "BL17 before_choose_load_path\n");
-    let path = choose_load_path(policy.loader_native_pe, verified.sb_state);
+    let path = kernel_load_path(
+        policy.loader_native_pe,
+        verified.sb_state,
+        trust_log,
+        kernel_path,
+    );
     crate::diag::append_fmt(esp, format_args!("BL18 load_path={path:?}\n"));
     match path {
         LoadPath::Native => {
@@ -966,7 +983,7 @@ fn boot_linux(
                         esp,
                     )
                 }
-                ok => ok,
+                Ok(status) => image_returned(status),
             }
         }
         LoadPath::Firmware => {
@@ -1071,11 +1088,26 @@ enum LoadPath {
 ///     is present). `Always` cannot override this — there is no shim to ask and
 ///     skipping `db` would be a silent Secure Boot bypass.
 fn choose_load_path(mode: LoaderNativePeMode, sb_state: SecureBootState) -> LoadPath {
-    use crate::boot_route_pure::{decide_load_route, LoadRoute, NativePeMode, SbPosture};
+    use crate::boot_route_pure::{decide_load_route, LoadRoute};
 
-    // Adapt the real enums into the pure mirror and delegate; the 9-row truth
-    // table (incl. the Auto+ActiveDirect C1 must-reject) lives in
-    // boot_route_pure and is host-tested there.
+    // The 9-row truth table (incl. the ActiveDirect C1 must-reject rows) lives
+    // in boot_route_pure and is host-tested there.
+    let (mode, posture) = route_inputs(mode, sb_state);
+    match decide_load_route(mode, posture) {
+        LoadRoute::Native => LoadPath::Native,
+        LoadRoute::Firmware => LoadPath::Firmware,
+    }
+}
+
+/// Adapt the real policy and posture enums into `boot_route_pure`'s mirrors.
+fn route_inputs(
+    mode: LoaderNativePeMode,
+    sb_state: SecureBootState,
+) -> (
+    crate::boot_route_pure::NativePeMode,
+    crate::boot_route_pure::SbPosture,
+) {
+    use crate::boot_route_pure::{NativePeMode, SbPosture};
     let mode = match mode {
         LoaderNativePeMode::Auto => NativePeMode::Auto,
         LoaderNativePeMode::Always => NativePeMode::Always,
@@ -1086,10 +1118,45 @@ fn choose_load_path(mode: LoaderNativePeMode, sb_state: SecureBootState) -> Load
         SecureBootState::ActiveWithShim => SbPosture::ActiveWithShim,
         SecureBootState::ActiveDirect => SbPosture::ActiveDirect,
     };
-    match decide_load_route(mode, posture) {
-        LoadRoute::Native => LoadPath::Native,
-        LoadRoute::Firmware => LoadPath::Firmware,
+    (mode, posture)
+}
+
+/// `choose_load_path` for a kernel, recording when `native_pe = "always"` is
+/// ignored. The operator set it, so the trust log says it had no effect rather
+/// than leaving them to infer it from the firmware route.
+fn kernel_load_path(
+    mode: LoaderNativePeMode,
+    sb_state: SecureBootState,
+    trust_log: &mut TrustLog,
+    path_for_log: &str,
+) -> LoadPath {
+    let (route_mode, posture) = route_inputs(mode, sb_state);
+    if crate::boot_route_pure::always_refused(route_mode, posture) {
+        trust_log.record(
+            TrustEvent::new("native_pe_always_refused")
+                .with_path(path_for_log)
+                .with_verified_via(V_DEGRADED_TRUST_SB_DIRECT)
+                .with_note(
+                    "native_pe=always ignored under Secure Boot with no shim: policy.toml is \
+                     unauthenticated, so the kernel goes to the firmware db check",
+                ),
+        );
     }
+    choose_load_path(mode, sb_state)
+}
+
+/// The load route a *kernel* boot would take under this policy + posture,
+/// reported as "does it go through firmware `BS->LoadImage`?". The summary
+/// `boot.json` is written pre-handoff (`report.rs`), so its `loader` field must
+/// predict the route from the same [`choose_load_path`] decision the real boot
+/// uses — rather than from policy alone, which mislabels `Auto` + `ActiveDirect`
+/// (routed to firmware) as the native loader. Chainload targets are always
+/// firmware and are handled separately by the caller.
+pub(crate) fn predicted_route_is_firmware(
+    mode: LoaderNativePeMode,
+    sb_state: SecureBootState,
+) -> bool {
+    matches!(choose_load_path(mode, sb_state), LoadPath::Firmware)
 }
 
 /// SDS-4 Step 10 — the single load-bearing kernel-verification call.
@@ -1163,7 +1230,7 @@ fn verify_kernel_bytes<'b>(
             .with_path(path_for_log)
             .with_sha256(&sha_hex)
             .with_verified_via(verified_via)
-            .with_status(status_str),
+            .with_status_text(status_str),
     );
     crate::diag::append(esp_for_diag, "VK8 after_record_image_verified\n");
 
@@ -1272,9 +1339,21 @@ fn native_load_and_start(
             .with_verified_via(verified.verified_via)
             .with_status(Status::SUCCESS)
             .with_note(&alloc::format!(
-                "backend={backend_tag} loader={V_NATIVE_PE_LOADER}"
+                "backend={backend_tag} loader={V_NATIVE_PE_LOADER} wx={}",
+                loaded.wx()
             )),
     );
+    if loaded.wx() == "failed_reverted" {
+        // The image still runs, with the firmware's mapping, but the W^X
+        // protection the loader claims didn't happen; say so separately so
+        // an audit doesn't have to parse notes to find it.
+        trust_log.record(
+            TrustEvent::new("wx_attributes_failed")
+                .with_path(path_for_log)
+                .with_verified_via(verified.verified_via)
+                .with_note("memory-attribute call failed; firmware mapping restored"),
+        );
+    }
     crate::diag::append(esp_for_flush, "N6 after_record_image_loaded_native\n");
 
     if !quirks.conout_fat_coupling {
@@ -1294,12 +1373,21 @@ fn native_load_and_start(
     // SAFETY: pe_loader validated PE; verified.bytes came from the
     // verify_kernel_bytes path above.
     let status = unsafe { pe_loader::start_image(loaded) };
-    // If we get here, the kernel returned (unusual — normally ExitBootServices makes this unreachable).
+    // If we get here, the image came back: It returned, or failed and
+    // called BS->Exit (a kernel that boots ExitBootServices-es instead).
     crate::diag::append_fmt(
         esp_for_flush,
         format_args!("N9 start_image_returned status={status:?}\n"),
     );
     Ok(status)
+}
+
+/// The result of a boot whose natively started image came back with
+/// `status`, as `BS->StartImage` gives it on the firmware path: An error
+/// is a failed boot, so the crash counter keeps it, and not a load error,
+/// so the image isn't started a second time through the firmware.
+fn image_returned(status: Status) -> Result<Status> {
+    status.to_result().map(|()| status)
 }
 
 /// Firmware load path: the v0.8.3 load_image + start_image sequence,
@@ -1375,6 +1463,6 @@ fn reconnect_console_drivers() {
     if let Ok(gop_handle) =
         uefi::boot::get_handle_for_protocol::<uefi::proto::console::gop::GraphicsOutput>()
     {
-        let _ = uefi::boot::connect_controller(gop_handle, None, None, true);
+        let _ = uefi::boot::connect_controller(gop_handle, &[], None, true);
     }
 }

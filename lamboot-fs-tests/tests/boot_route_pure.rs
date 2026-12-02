@@ -8,12 +8,14 @@
 //!
 //! Dual contract: the flexibility rows assert that every legitimate deployment
 //! (SB-off homelab, shim-verified enterprise, the operator `always`/`never`
-//! escape hatches incl. on a Config-4 db-direct box) takes the route the docs
-//! promise; the single security row is `Auto` + `ActiveDirect` (the C1 fix),
-//! which MUST route firmware so the firmware `db` check runs rather than
-//! executing an unauthenticated kernel through the native loader.
+//! escape hatches) takes the route the docs promise; the security rows are
+//! every mode under `ActiveDirect` (the C1 fix), which MUST route firmware so
+//! the firmware `db` check runs rather than executing an unauthenticated
+//! kernel through the native loader.
 
-use lamboot_fs_tests::boot_route_pure::{decide_load_route, LoadRoute, NativePeMode, SbPosture};
+use lamboot_fs_tests::boot_route_pure::{
+    always_refused, decide_load_route, LoadRoute, NativePeMode, SbPosture,
+};
 
 // ---- Never: rollback escape hatch — always firmware, every posture ----
 
@@ -41,7 +43,7 @@ fn never_direct_routes_firmware() {
     );
 }
 
-// ---- Always: explicit operator trust assertion — always native ----
+// ---- Always: operator asks for the native loader; refused only without a verifier ----
 
 #[test]
 fn always_disabled_routes_native() {
@@ -60,14 +62,33 @@ fn always_shim_routes_native() {
 }
 
 #[test]
-fn always_direct_routes_native_operator_escape() {
-    // Config-4 db-direct deployment where the operator EXPLICITLY set
-    // native_pe="always". The C1 fix must NOT clobber this — only Auto routes
-    // ActiveDirect to firmware.
+fn always_direct_routes_firmware() {
+    // Secure Boot on, no shim: `always` comes from policy.toml, a plain file
+    // anyone who can write the ESP can change, so it can't switch off the
+    // firmware db check. Honoring it booted unsigned kernels on machines that
+    // report Secure Boot as on.
     assert_eq!(
         decide_load_route(NativePeMode::Always, SbPosture::ActiveDirect),
-        LoadRoute::Native
+        LoadRoute::Firmware
     );
+}
+
+#[test]
+fn always_refused_only_under_active_direct() {
+    assert!(always_refused(
+        NativePeMode::Always,
+        SbPosture::ActiveDirect
+    ));
+    assert!(!always_refused(NativePeMode::Always, SbPosture::Disabled));
+    assert!(!always_refused(
+        NativePeMode::Always,
+        SbPosture::ActiveWithShim
+    ));
+    assert!(!always_refused(NativePeMode::Auto, SbPosture::ActiveDirect));
+    assert!(!always_refused(
+        NativePeMode::Never,
+        SbPosture::ActiveDirect
+    ));
 }
 
 // ---- Auto (default): native unless db-direct with no verifier ----
