@@ -103,12 +103,10 @@ Fix: Check that the kernel and initrd paths in the BLS entry point to files that
    ```
 4. **After VM snapshot restore**: The crash counter should auto-reset via vmgenid detection. If it doesn't, the vmgenid device may not be configured on the VM.
 
-### The machine powers off at boot with "Something has gone seriously wrong"
+### Shim reports "Failed to start MokManager"
 
-Shim prints `Failed to start MokManager: Not Found` and `Something has gone
-seriously wrong: import_mok_state() failed`, then switches the machine off.
 A MOK request is pending, and the shim LamBoot's entry starts has no
-MokManager beside it, which is the case on installs made before 0.17.0. Boot
+MokManager (`mmx64.efi`) beside it, so shim doesn't go on to boot. Boot
 the distribution's own entry from the firmware boot menu, then copy
 MokManager into place (`sudo cp /boot/efi/EFI/<distro>/mmx64.efi
 /boot/efi/EFI/LamBoot/`) or run `lamboot-install --update` from 0.17.0 or

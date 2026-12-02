@@ -290,13 +290,11 @@ script does the import on the target.
 
 Shim starts MokManager (`mmx64.efi`) from its own directory. LamBoot's entry
 starts LamBoot's copy of shim, so from 0.17.0 the installer copies MokManager
-beside it and keeps the two together on a shim refresh. An install made
-before 0.17.0 has no MokManager there, and with any MOK request pending
-(LamBoot's own, or one a driver package queued) shim prints "Something has
-gone seriously wrong: import_mok_state() failed" and powers the machine off
-at every boot of LamBoot's entry. `lamboot-install --update` repairs that,
-including when the update itself is refused as described above. See the
-troubleshooting guide for the way out without the installer.
+beside it and keeps the two together on a shim refresh, so a MOK enrollment
+completes from LamBoot's own boot entry. `lamboot-install --update` adds
+MokManager to an existing install, including when the update itself is
+refused as described above. If shim reports that it can't start MokManager,
+see the troubleshooting guide.
 
 ### Shim refresh
 

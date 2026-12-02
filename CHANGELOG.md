@@ -662,12 +662,9 @@ the trust log on the ESP is kept to a bounded size.
 - An unattended fresh install in that situation installs LamBoot and doesn't
   make it the default boot entry, and reports a partial result.
 - MokManager is installed beside LamBoot's copy of shim and kept with it on
-  a shim refresh. Shim starts MokManager from its own directory. Without
-  it, any pending MOK request (LamBoot's own, or one a driver package
-  queued) made shim print "Something has gone seriously wrong" and power
-  the machine off on every boot of LamBoot's entry. Every install behind
-  shim up to 0.16.5 is in that state. `lamboot-install --update` repairs it,
-  including when the update itself is refused for an untrusted certificate.
+  a shim refresh. Shim starts MokManager from its own directory, so a MOK
+  enrollment can now be completed from LamBoot's own boot entry.
+  `lamboot-install --update` adds it to an existing install.
 - Booting an ISO kept on the ESP no longer stops the ESP being written for
   the rest of that boot. The trust log lost everything after the ISO was
   mounted (which kernel, how it was verified), with "write requires a FAT

@@ -179,24 +179,20 @@ sudo reboot
 
 **Second-most likely:** you missed the 10-second "press any key" window on the first reboot. Same fix.
 
-**On an install made before 0.17.0:** LamBoot's directory on the ESP has no
-`mmx64.efi`, so shim can't start MokManager from LamBoot's entry at all. With
-a request pending it doesn't boot on quietly either: see "The machine powers
-off at boot" below.
+**Also check** that `mmx64.efi` is in LamBoot's directory on the ESP. Shim
+starts MokManager from its own directory; see the next entry.
 
-### The machine powers off at boot: "Something has gone seriously wrong"
+### Shim reports "Failed to start MokManager"
 
-**Symptom:** after `mokutil --import` (or after a driver package queued its
-own key), the screen shows `Failed to start MokManager: Not Found` and
-`Something has gone seriously wrong: import_mok_state() failed`, and the
-machine switches off. It does this at every boot of LamBoot's entry.
+**Symptom:** with a MOK request pending, shim prints `Failed to start
+MokManager: Not Found` and doesn't go on to boot.
 
-**Cause:** a MOK request is pending and there is no MokManager beside the
-shim that LamBoot's entry starts. Installs before 0.17.0 are in this state.
+**Cause:** there is no MokManager (`mmx64.efi`) beside the shim that
+LamBoot's entry starts.
 
 **Fix:** boot the distribution's own entry once from the firmware boot menu
-(its shim has MokManager and will process the request), or start from rescue
-media, then put MokManager in place:
+(its shim has MokManager and will process the request), then put MokManager
+in place:
 
 ```
 sudo cp /boot/efi/EFI/<distro>/mmx64.efi /boot/efi/EFI/LamBoot/
