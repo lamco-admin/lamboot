@@ -20,18 +20,58 @@ sudo ./lamboot-install --signed
 # → reboot → MokManager → Enroll MOK → passphrase → Yes → Reboot
 ```
 
+## From a package
+
+Each package carries the same signed binaries as the tarball. Installing the
+package puts the files on the system; `sudo lamboot-install` (add `--signed`
+under Secure Boot) then deploys LamBoot to the ESP.
+
+**Debian, Ubuntu, Proxmox** (apt.lamco.ai):
+
+```bash
+curl -fsSL https://apt.lamco.ai/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/lamco.gpg
+echo "deb [signed-by=/usr/share/keyrings/lamco.gpg] https://apt.lamco.ai stable main" | \
+  sudo tee /etc/apt/sources.list.d/lamco.list
+sudo apt update && sudo apt install lamboot
+```
+
+The companion toolkit installs beside it: `sudo apt install lamboot lamboot-tools`.
+
+**Arch** (AUR): `lamboot-bin`, and `lamboot-archinstall` for the guided
+installer. The same packages are in Lamco's signed repository:
+
+```
+# /etc/pacman.conf
+[lamco]
+SigLevel = Required
+Server = https://pacman.lamco.ai/$arch
+```
+
+```bash
+curl -fsSL https://pacman.lamco.ai/lamco.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 17B95B68A50CD3A7
+sudo pacman -Sy lamboot-bin
+```
+
+**Fedora, openSUSE, AlmaLinux** (openSUSE Build Service; replace `Fedora_44`
+with `Fedora_43`, `Fedora_42`, `openSUSE_Tumbleweed`, `openSUSE_Leap_16.0`,
+`AlmaLinux_10` or `AlmaLinux_9`):
+
+```bash
+sudo dnf config-manager addrepo \
+  --from-repofile=https://download.opensuse.org/repositories/home:/lamco-development:/lamboot/Fedora_44/home:lamco-development:lamboot.repo
+sudo dnf install lamboot
+```
+
 ## From source
 
 ```bash
-# Install toolchain
-rustup install nightly
-rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
-
-# Build
+# Stable Rust. rust-toolchain.toml selects the toolchain and both UEFI
+# targets, so rustup installs what is needed on the first build.
 ./build.sh
 
-# Output: dist/EFI/LamBoot/lambootx64.efi (~1.05 MB, x86_64)
-#         dist/EFI/LamBoot/lambootaa64.efi (~922 KB, aarch64)
+# Output: dist/EFI/LamBoot/lambootx64.efi (~1.18 MB, x86_64)
+#         dist/EFI/LamBoot/lambootaa64.efi (~1.0 MB, aarch64)
 ```
 
 ## Test in QEMU
