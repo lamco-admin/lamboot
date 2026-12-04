@@ -37,4 +37,4 @@ __all__ = ["__version__"]
 # here by tools/sync-versions.sh. Two packages ship this tool (LamBoot's and
 # lamboot-tools, which mirrors it), so the version is also how the entry
 # script tells which installed copy is the newer one.
-__version__ = "0.17.0"
+__version__ = "0.17.1"

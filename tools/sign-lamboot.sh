@@ -264,18 +264,19 @@ fi
 
 # Sign diagnostic modules
 SIGNED_COUNT=0
-MODULE_DIR="${DIST_DIR}/modules"
-if [ -d "$MODULE_DIR" ]; then
+# modules/ holds the x86_64 builds and modules-aa64/ the aarch64 ones.
+for MODULE_DIR in "${DIST_DIR}/modules" "${DIST_DIR}/modules-aa64"; do
+    [ -d "$MODULE_DIR" ] || continue
     for mod_file in "$MODULE_DIR"/*.efi; do
         [ -f "$mod_file" ] || continue
         case "$mod_file" in *-signed.efi) continue;; esac
 
         signed_file="${mod_file%.efi}-signed.efi"
         sign_with_sbat "$mod_file" "$signed_file"
-        echo "  Signed module: $(basename "$mod_file")"
+        echo "  Signed module: $(basename "$MODULE_DIR")/$(basename "$mod_file")"
         SIGNED_COUNT=$((SIGNED_COUNT + 1))
     done
-fi
+done
 
 # Sign filesystem drivers
 DRIVER_DIR="${DIST_DIR}/drivers"

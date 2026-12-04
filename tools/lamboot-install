@@ -46,7 +46,7 @@ fi
 
 # --- Constants ---
 
-readonly LAMBOOT_VERSION="0.17.0"
+readonly LAMBOOT_VERSION="0.17.1"
 readonly LAMBOOT_LABEL="LamBoot"
 
 readonly EFI_DIR="EFI/LamBoot"
@@ -232,7 +232,7 @@ emit_capabilities() {
     native_json=$(native_fs_json)
     via_driver_json=$(via_driver_fs_json)
     cat <<EOF
-{"protocol_version":${LAMBOOT_INSTALLER_PROTOCOL_VERSION},"tool":"lamboot-install","tool_version":"${LAMBOOT_VERSION}","lamboot_version":"${lamboot_version}","filesystems":{"native":${native_json},"via_driver":${via_driver_json}},"signing_modes":{"signed_release":true,"signed_mok":true,"signed_db":true,"unsigned":true},"secure_boot":{"shim_chain_supported":true,"shim_search_paths":["/EFI/ubuntu/shimx64.efi","/EFI/debian/shimx64.efi","/EFI/fedora/shimx64.efi","/EFI/centos/shimx64.efi","/EFI/rhel/shimx64.efi","/EFI/rocky/shimx64.efi","/EFI/almalinux/shimx64.efi","/EFI/opensuse/shimx64.efi","/EFI/proxmox/shimx64.efi","/EFI/systemd/shim.efi","/EFI/BOOT/BOOTX64.EFI"],"detect_default_loader":true},"trust_log_tokens":["shim_mok","degraded_trust_sb_direct","degraded_trust_sb_off","firmware_loadimage"],"commands":["install","update","remove"],"flags":["--esp","--signed","--no-shim","--no-mok","--with-drivers","--with-drivers-legacy","--with-modules","--update","--remove","--dry-run","--force","--force-foreign-esp","--quiet","--verbose","--fallback","--no-fallback","--replace-fallback","--replace","--no-bls","--keep-entries","--keep-logs","--install-toolkit","--no-install-toolkit","--kernel-firmware-db-signed","--set-default","--no-make-default","--no-efi-entry","--protocol-version","--capabilities","--json","--no-prompt","--root","--proxmox-host","--replace-grub","--refresh","--refresh-shim","--repair-bls","--capcheck-json"],"exit_codes":{"ok":0,"error":1,"partial":2,"noop":3,"unsafe":4,"abort":5,"not_applicable":6,"prerequisite_missing":7}}
+{"protocol_version":${LAMBOOT_INSTALLER_PROTOCOL_VERSION},"tool":"lamboot-install","tool_version":"${LAMBOOT_VERSION}","lamboot_version":"${lamboot_version}","filesystems":{"native":${native_json},"via_driver":${via_driver_json}},"signing_modes":{"signed_release":true,"signed_mok":true,"signed_db":true,"unsigned":true},"secure_boot":{"shim_chain_supported":true,"shim_search_paths":["/EFI/ubuntu/shim${EFI_SUFFIX}.efi","/EFI/debian/shim${EFI_SUFFIX}.efi","/EFI/fedora/shim${EFI_SUFFIX}.efi","/EFI/centos/shim${EFI_SUFFIX}.efi","/EFI/rhel/shim${EFI_SUFFIX}.efi","/EFI/rocky/shim${EFI_SUFFIX}.efi","/EFI/almalinux/shim${EFI_SUFFIX}.efi","/EFI/opensuse/shim${EFI_SUFFIX}.efi","/EFI/proxmox/shim${EFI_SUFFIX}.efi","/EFI/systemd/shim.efi","/EFI/BOOT/BOOT${EFI_SUFFIX^^}.EFI"],"detect_default_loader":true},"trust_log_tokens":["shim_mok","degraded_trust_sb_direct","degraded_trust_sb_off","firmware_loadimage"],"commands":["install","update","remove"],"flags":["--esp","--signed","--no-shim","--no-mok","--with-drivers","--with-drivers-legacy","--with-modules","--update","--remove","--dry-run","--force","--force-foreign-esp","--quiet","--verbose","--fallback","--no-fallback","--replace-fallback","--replace","--no-bls","--keep-entries","--keep-logs","--install-toolkit","--no-install-toolkit","--kernel-firmware-db-signed","--set-default","--no-make-default","--no-efi-entry","--protocol-version","--capabilities","--json","--no-prompt","--mok-password-stdin","--root","--proxmox-host","--replace-grub","--refresh","--refresh-shim","--repair-bls","--capcheck-json"],"exit_codes":{"ok":0,"error":1,"partial":2,"noop":3,"unsafe":4,"abort":5,"not_applicable":6,"prerequisite_missing":7}}
 EOF
 }
 
@@ -279,6 +279,8 @@ OPT_KERNEL_DB_SIGNED=0   # asserts kernel is firmware-DB-signed (rare); allows -
 OPT_NO_SHIM=0
 OPT_NO_MOK=0
 # v0.10.1 — lamboot-installer-protocol v1 flags
+OPT_MOK_PASSWORD_STDIN=0  # read the MOK enrollment password from standard input
+MOK_PASSWORD=""
 OPT_NO_PROMPT=0          # SPEC §7 — refuse to read from TTY; abort with EXIT_PREREQUISITE_MISSING
 OPT_JSON=0               # SPEC §5 — emit JSON event stream instead of pretty text
 OPT_ROOT=""              # SPEC §6 — chroot install target
@@ -332,6 +334,12 @@ OPT_CAPCHECK_JSON=""
 
 ESP=""
 ARCH=""
+# The suffix UEFI gives a binary's name on this architecture: shimx64.efi and
+# grubx64.efi on x86_64, shimaa64.efi and grubaa64.efi on aarch64.
+case "$(uname -m)" in
+    aarch64) EFI_SUFFIX="aa64" ;;
+    *)       EFI_SUFFIX="x64" ;;
+esac
 DISTRO_ID=""
 DISTRO_NAME=""
 DISTRO_VERSION=""
@@ -620,8 +628,8 @@ needs_update() {
 
 detect_arch() {
     case "$(uname -m)" in
-        x86_64)  ARCH="x86_64" ;;
-        aarch64) ARCH="aarch64" ;;
+        x86_64)  ARCH="x86_64"; EFI_SUFFIX="x64" ;;
+        aarch64) ARCH="aarch64"; EFI_SUFFIX="aa64" ;;
         *)       die "Unsupported architecture: $(uname -m)" ;;
     esac
 }
@@ -637,7 +645,7 @@ efi_source_binary() { esp_efi_source_filename "$ARCH" "$OPT_SIGNED"; }
 efi_loader_path() {
     if (( SECURE_BOOT )) && [ -n "$SHIM_SOURCE" ] && ! (( OPT_NO_SHIM )); then
         # Secure Boot: boot entry points to shim, which loads LamBoot
-        echo "\\EFI\\LamBoot\\shimx64.efi"
+        echo "\\EFI\\LamBoot\\shim${EFI_SUFFIX}.efi"
     else
         case "$ARCH" in
             x86_64)  echo "$EFI_LOADER_PATH" ;;
@@ -714,23 +722,26 @@ is_genuine_shim() {
 # them. Also the last of the candidates vet_shim_against_db falls back to.
 distro_shim_esp_paths() {
     printf '%s\n' \
-        "${ESP}/EFI/ubuntu/shimx64.efi" \
-        "${ESP}/EFI/debian/shimx64.efi" \
-        "${ESP}/EFI/fedora/shimx64.efi" \
-        "${ESP}/EFI/centos/shimx64.efi" \
-        "${ESP}/EFI/rhel/shimx64.efi" \
-        "${ESP}/EFI/rocky/shimx64.efi" \
-        "${ESP}/EFI/almalinux/shimx64.efi" \
-        "${ESP}/EFI/opensuse/shimx64.efi" \
-        "${ESP}/EFI/proxmox/shimx64.efi" \
+        "${ESP}/EFI/ubuntu/shim${EFI_SUFFIX}.efi" \
+        "${ESP}/EFI/debian/shim${EFI_SUFFIX}.efi" \
+        "${ESP}/EFI/fedora/shim${EFI_SUFFIX}.efi" \
+        "${ESP}/EFI/centos/shim${EFI_SUFFIX}.efi" \
+        "${ESP}/EFI/rhel/shim${EFI_SUFFIX}.efi" \
+        "${ESP}/EFI/rocky/shim${EFI_SUFFIX}.efi" \
+        "${ESP}/EFI/almalinux/shim${EFI_SUFFIX}.efi" \
+        "${ESP}/EFI/opensuse/shim${EFI_SUFFIX}.efi" \
+        "${ESP}/EFI/proxmox/shim${EFI_SUFFIX}.efi" \
         "${ESP}/EFI/systemd/shim.efi" \
-        "${ESP}/EFI/BOOT/BOOTX64.EFI"
+        "${ESP}/EFI/BOOT/BOOT${EFI_SUFFIX^^}.EFI"
 }
 
-# Find the distro's shim binary for Secure Boot chain loading
+# Find the distro's shim binary for Secure Boot chain loading. The ESP comes
+# first. On a fresh install nothing has put shim there yet: The distribution's
+# GRUB step does that, and it's the step an installer that installs LamBoot
+# instead (Calamares) replaces. shim-signed's own files are then the source.
 find_distro_shim() {
     local -a shim_paths
-    mapfile -t shim_paths < <(distro_shim_esp_paths)
+    mapfile -t shim_paths < <(distro_shim_esp_paths; distro_shim_package_paths)
 
     local path
     for path in "${shim_paths[@]}"; do
@@ -976,9 +987,9 @@ shim_db_trust() {
 SHIM_PACKAGE_DIR="/usr/lib/shim"
 distro_shim_package_paths() {
     printf '%s\n' \
-        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shimx64.efi.signed.latest" \
-        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shimx64.efi.signed" \
-        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shimx64.efi.signed.previous"
+        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shim${EFI_SUFFIX}.efi.signed.latest" \
+        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shim${EFI_SUFFIX}.efi.signed" \
+        "${OPT_ROOT}${SHIM_PACKAGE_DIR}/shim${EFI_SUFFIX}.efi.signed.previous"
 }
 
 # vet_shim_against_db SHIM_DST — make sure the shim about to be copied to
@@ -1616,6 +1627,20 @@ detect_existing() {
     fi
 }
 
+# Only a signed LamBoot can start under Secure Boot, so the signed binary is
+# chosen without being asked for when the tarball has one. Up to 0.17.0 an
+# install that didn't pass --signed stopped in Phase 4, and an installer that
+# runs one fixed command (Calamares) couldn't install under Secure Boot at all.
+# --force keeps the unsigned binary; under --root the installer decides, since
+# this machine's Secure Boot state isn't the target's.
+choose_signed_binary() {
+    (( SECURE_BOOT )) && ! (( OPT_SIGNED )) && ! (( OPT_FORCE )) || return 0
+    [[ -z "$OPT_ROOT" || "$OPT_ROOT" == "/" ]] || return 0
+    [ -f "${SRC_DIR}/EFI/LamBoot/$(esp_efi_source_filename "$ARCH" 1)" ] || return 0
+    OPT_SIGNED=1
+    detail "Secure Boot is on: installing the signed LamBoot binary"
+}
+
 phase1_detect_environment() {
     msg "Phase 1: Detecting environment..."
 
@@ -1646,6 +1671,7 @@ phase1_detect_environment() {
     detect_existing
     detect_secure_boot
     (( SECURE_BOOT )) && detail "Secure Boot: enabled" || true
+    choose_signed_binary
 
     if (( OPT_UPDATE )) && ! (( HAS_EXISTING )); then
         warn "No existing LamBoot installation found; performing fresh install."
@@ -3220,7 +3246,7 @@ install_secure_boot_chain() {
     # Install and --update (which the pacman hook runs) both come through
     # here, and a distribution's shim update can bring a shim signed only by a
     # CA this machine's db lacks; copying it would break an entry that boots.
-    local shim_dst="${ESP}/${EFI_DIR}/shimx64.efi"
+    local shim_dst="${ESP}/${EFI_DIR}/shim${EFI_SUFFIX}.efi"
     if ! vet_shim_against_db "$shim_dst"; then
         hold_default_for_untrusted_direct_entry
         return 0
@@ -3231,7 +3257,7 @@ install_secure_boot_chain() {
     if needs_update "$SHIM_SOURCE" "$shim_dst"; then
         atomic_copy "$SHIM_SOURCE" "$shim_dst" || warn "Failed to copy shim"
     fi
-    manifest_add "${EFI_DIR}/shimx64.efi"
+    manifest_add "${EFI_DIR}/shim${EFI_SUFFIX}.efi"
     install_mokmanager "$SHIM_SOURCE"
 
     # Deploy LamBoot as shim's expected chainload target. Upstream shim
@@ -3249,21 +3275,21 @@ install_secure_boot_chain() {
     # --dry-run handling as every other ESP write (a bare `cp -f` would follow a
     # symlinked component off-volume under --root and would write during a dry
     # run on --update/--refresh).
-    local upstream_dst="${ESP}/${EFI_DIR}/grubx64.efi"
+    local upstream_dst="${ESP}/${EFI_DIR}/grub${EFI_SUFFIX}.efi"
     if [ -f "$lamboot_src" ]; then
         atomic_copy "$lamboot_src" "$upstream_dst" \
-            || warn "Failed to create grubx64.efi shim chain link"
-        manifest_add "${EFI_DIR}/grubx64.efi"
+            || warn "Failed to create grub${EFI_SUFFIX}.efi shim chain link"
+        manifest_add "${EFI_DIR}/grub${EFI_SUFFIX}.efi"
     fi
 
     # Also place at the shim-embedded name if different (SUSE: grub.efi)
-    if [ -n "$shim_loader" ] && [ "$shim_loader" != "grubx64.efi" ]; then
+    if [ -n "$shim_loader" ] && [ "$shim_loader" != "grub${EFI_SUFFIX}.efi" ]; then
         local distro_dst="${ESP}/${EFI_DIR}/${shim_loader}"
         if [ -f "$lamboot_src" ]; then
             atomic_copy "$lamboot_src" "$distro_dst" \
                 || warn "Failed to create ${shim_loader} shim chain link"
             manifest_add "${EFI_DIR}/${shim_loader}"
-            detail "shim default loader detected as ${shim_loader}; LamBoot placed at both grubx64.efi and ${shim_loader}"
+            detail "shim default loader detected as ${shim_loader}; LamBoot placed at both grub${EFI_SUFFIX}.efi and ${shim_loader}"
         fi
     fi
 
@@ -3281,8 +3307,12 @@ install_secure_boot_chain() {
 install_mokmanager() {
     local src_dir name src
     src_dir=$(dirname "$1")
+    # The signed copy first: shim-signed's /usr/lib/shim holds the unsigned
+    # build under the plain name beside it, and shim refuses an unsigned
+    # MokManager with "Verification failed" before offering the enrollment
+    # (Calamares install, VM 106, 2026-12-04). An ESP has only the plain name.
     for name in mmx64.efi mmaa64.efi; do
-        for src in "${src_dir}/${name}" "${src_dir}/${name}.signed"; do
+        for src in "${src_dir}/${name}.signed" "${src_dir}/${name}"; do
             [ -f "$src" ] || continue
             if needs_update "$src" "${ESP}/${EFI_DIR}/${name}"; then
                 atomic_copy "$src" "${ESP}/${EFI_DIR}/${name}" \
@@ -3326,7 +3356,7 @@ refuse_unattended_update_shim_would_reject() {
     # shim. An install from before 0.17.0 has none there, and then a pending
     # request is passed over without a word on every boot of LamBoot's entry
     # (VM 133: mokutil --import, reboot, no blue screen, still not enrolled).
-    if [ -f "${ESP}/${EFI_DIR}/shimx64.efi" ] && find_distro_shim; then
+    if [ -f "${ESP}/${EFI_DIR}/shim${EFI_SUFFIX}.efi" ] && find_distro_shim; then
         install_mokmanager "$SHIM_SOURCE"
     fi
 
@@ -3345,6 +3375,47 @@ refuse_unattended_update_shim_would_reject() {
         printf 'ERROR: %s\n' "$msg" >&2
     fi
     exit "$EXIT_PREREQUISITE_MISSING"
+}
+
+# The GPT partition GUID boot entry NUM's device path names, in lower case;
+# empty when this efibootmgr doesn't print device paths or the entry isn't on
+# a GPT partition.
+efi_entry_partuuid() {
+    local line re='HD\([0-9]+,GPT,([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})'
+    line=$(efibootmgr 2>/dev/null | grep -E "^Boot$1[* ]") || return 0
+    [[ $line =~ $re ]] && printf '%s' "${BASH_REMATCH[1],,}"
+}
+
+# Whether a disk this machine has now holds a partition with GPT GUID GUID.
+# When no partition GUIDs can be read at all, the answer is yes, so nothing is
+# deleted on a guess.
+partuuid_present() {
+    local want="${1,,}" list
+    list=$( { lsblk -nro PARTUUID; blkid -s PARTUUID -o value; } 2>/dev/null \
+            | tr 'A-F' 'a-f' | grep -v '^$')
+    [ -n "$list" ] || return 0
+    printf '%s\n' "$list" | grep -qxF -- "$want"
+}
+
+# Delete LamBoot entries whose partition no disk has any more. Reinstalling
+# over an earlier install with a new partition table (Calamares' "Erase disk",
+# for one) gives the ESP a new GUID, and the earlier entry, kept because its
+# label matches, names a partition that's gone. Firmware skips it, so the new
+# install never boots. An entry naming a partition that's still there, this
+# ESP or another disk's, is left as it was.
+remove_entries_for_missing_partitions() {
+    local num part
+    for num in $(find_lamboot_entries); do
+        part=$(efi_entry_partuuid "$num")
+        [ -n "$part" ] || continue
+        partuuid_present "$part" && continue
+        if run "remove UEFI boot entry Boot${num} (its partition is gone)" \
+               efibootmgr --bootnum "$num" --delete-bootnum --quiet; then
+            ok "Removed UEFI boot entry Boot${num}, an earlier install's, whose partition is gone"
+        else
+            warn "Couldn't remove UEFI boot entry Boot${num}, whose partition is gone"
+        fi
+    done
 }
 
 # The loader path (\EFI\...\X.efi) boot entry NUM starts, from efibootmgr's
@@ -3540,6 +3611,16 @@ install_mok_enrollment() {
         return 0
     fi
 
+    # An installer that runs lamboot-install without a terminal can still hand
+    # it the password its user chose (Calamares does, from the users page), and
+    # the request is staged with that. MokManager asks for it on the next boot,
+    # so the install stays the default entry. Under --root the first-boot
+    # script does the import on the target instead.
+    if (( OPT_MOK_PASSWORD_STDIN )) && [[ -z "$OPT_ROOT" ]] \
+       && stage_mok_with_password "$cert_dst"; then
+        return 0
+    fi
+
     # v0.10.1: human-only guidance text; suppress under --json
     if (( ! OPT_JSON )); then
         echo ""
@@ -3612,7 +3693,37 @@ install_mok_enrollment() {
     else
         warn "mokutil --import failed. Enroll manually later with:"
         warn "  sudo mokutil --import ${cert_dst}"
+        # The same position as --no-prompt above: Nothing has staged the
+        # cert, so shim will refuse LamBoot. A run from a script with no
+        # terminal and no password on stdin ends up here.
+        PARTIAL_FAILURE=1
+        emit_event mok_enrollment_not_done install \
+            "reason=mokutil --import failed" "cert=${cert_dst}"
+        if (( OPT_SET_DEFAULT )) && ! (( OPT_SET_DEFAULT_EXPLICIT )); then
+            OPT_SET_DEFAULT=0
+            warn "LamBoot isn't made the default boot entry and gets no BootOrder guard. After the enrollment, lamboot-install --update makes it the default."
+        fi
     fi
+}
+
+# stage_mok_with_password CERT: Request the enrollment of CERT with the
+# password --mok-password-stdin read. mokutil takes the password and its
+# confirmation from standard input when that isn't a terminal. Returns 1 when
+# mokutil refuses it (an empty password, or one longer than 256 characters).
+stage_mok_with_password() {
+    local cert="$1"
+    if (( OPT_DRY_RUN )); then
+        detail "[dry-run] Would: mokutil --import ${cert} with the password from standard input"
+        return 0
+    fi
+    if ! printf '%s\n%s\n' "$MOK_PASSWORD" "$MOK_PASSWORD" | mokutil --import "$cert" >/dev/null 2>&1; then
+        warn "mokutil --import with the password from standard input failed"
+        return 1
+    fi
+    ok "MOK enrollment staged with the password given on standard input. On the next boot, confirm it at the blue MokManager screen with that password."
+    emit_event mok_enrollment_staged install \
+        "reason=password from --mok-password-stdin" "cert=${cert}"
+    return 0
 }
 
 # ============================================================================
@@ -3944,7 +4055,7 @@ nvram_loader_rels() {
     # shim and the grubx64.efi chain target are equally load-bearing. These
     # names match what install_secure_boot_chain writes.
     if (( SECURE_BOOT )) && [ -n "$SHIM_SOURCE" ] && ! (( OPT_NO_SHIM )); then
-        printf '%s\n' "${EFI_DIR}/shimx64.efi" "${EFI_DIR}/grubx64.efi"
+        printf '%s\n' "${EFI_DIR}/shim${EFI_SUFFIX}.efi" "${EFI_DIR}/grub${EFI_SUFFIX}.efi"
     fi
 }
 
@@ -4050,7 +4161,7 @@ warn_if_esp_on_separate_disk() {
         warn "  Under virtualization (${virt}), firmware usually only boot-indexes the disks"
         warn "  in the VM's configured boot order. If ${ESP_DISK} is NOT in that order, the"
         warn "  named 'LamBoot' UEFI entry is pruned on the next boot and LamBoot is reachable"
-        warn "  only via the \\EFI\\BOOT\\BOOTX64.EFI fallback."
+        warn "  only via the \\EFI\\BOOT\\BOOT${EFI_SUFFIX^^}.EFI fallback."
         warn "  Fix: add ${ESP_DISK} to the VM boot order (Proxmox:"
         warn "       qm set <vmid> --boot 'order=<esp-disk>;<other-disks>'), or pass --fallback"
         warn "       so the fallback path is kept current as well."
@@ -4063,6 +4174,7 @@ create_efi_entry() {
     # Snapshot the pre-LamBoot BootOrder before any --create / --bootorder
     # mutation below (covers the make-default-last reorder and set_default_entry).
     capture_prior_bootorder
+    remove_entries_for_missing_partitions
 
     local existing
     existing=$(find_lamboot_entry)
@@ -4153,7 +4265,7 @@ set_default_entry() {
     if [ ! -d /sys/firmware/efi/efivars ]; then
         msg "Skipping --set-default: not in UEFI runtime (no efivarfs)."
         msg "After firmware flip to UEFI, run: efibootmgr --bootorder <LamBoot-bootnum>,..."
-        msg "Or simpler: firmware fallback path (\\EFI\\BOOT\\BOOTX64.EFI) will pick up LamBoot automatically."
+        msg "Or simpler: firmware fallback path (\\EFI\\BOOT\\BOOT${EFI_SUFFIX^^}.EFI) will pick up LamBoot automatically."
         return 0
     fi
 
@@ -5084,11 +5196,11 @@ SHIM_REFRESH_REFUSED="/var/lib/lamboot/shim-refresh.refused"
 # whether this run set the shim chain up.
 shim_refresh_wanted() {
     local entry loader=""
-    [ -f "${ESP}/${EFI_DIR}/shimx64.efi" ] || return 1
+    [ -f "${ESP}/${EFI_DIR}/shim${EFI_SUFFIX}.efi" ] || return 1
     entry=$(find_lamboot_entry)
     [ -n "$entry" ] && loader=$(efi_entry_loader "$entry")
     if [ -n "$loader" ]; then
-        [ "${loader,,}" = '\efi\lamboot\shimx64.efi' ]
+        [ "${loader,,}" = "\\efi\\lamboot\\shim${EFI_SUFFIX}.efi" ]
         return
     fi
     (( SECURE_BOOT )) && [ -n "$SHIM_SOURCE" ] && ! (( OPT_NO_SHIM ))
@@ -5217,7 +5329,7 @@ do_refresh_shim() {
     detect_chroot
     detect_firmware_mode
     find_esp
-    local shim_dst="${ESP}/${EFI_DIR}/shimx64.efi"
+    local shim_dst="${ESP}/${EFI_DIR}/shim${EFI_SUFFIX}.efi"
     if [ ! -f "$shim_dst" ]; then
         detail "LamBoot has no copy of shim on ${ESP}; nothing to refresh"
         return 0
@@ -5255,7 +5367,7 @@ do_refresh_shim() {
     atomic_copy "$SHIM_SOURCE" "$shim_dst" \
         || { warn "Couldn't copy ${SHIM_SOURCE} over LamBoot's copy of shim"; PARTIAL_FAILURE=1; return 0; }
     (( OPT_DRY_RUN )) && return 0
-    manifest_rehash "${EFI_DIR}/shimx64.efi" "$shim_dst" \
+    manifest_rehash "${EFI_DIR}/shim${EFI_SUFFIX}.efi" "$shim_dst" \
         || warn "Couldn't record the new shim in the install manifest; the BootOrder guard leaves BootOrder alone until lamboot-install --update"
     ok "Refreshed LamBoot's copy of shim from ${SHIM_SOURCE}"
     # MokManager is signed with the shim it ships with; keep the pair together.
@@ -6976,6 +7088,10 @@ docs/specs/SPEC-LAMBOOT-INSTALLER-PROTOCOL-V1.md):
   --capabilities      Print machine-readable capabilities JSON and exit
   --json              Emit structured JSON events instead of prose
   --no-prompt         Non-interactive; defer prompts where possible
+  --mok-password-stdin
+                    Read the MOK enrollment password from the first line of
+                    standard input, so an installer can stage the enrollment
+                    without a terminal (ignored under --root)
                       (MOK enrollment, toolkit install, etc.)
   --root PATH         Install into PATH instead of "/"; defers NVRAM/MOK
                       writes to a first-boot systemd unit. For use by
@@ -7046,6 +7162,7 @@ parse_options() {
             --signed)       OPT_SIGNED=1 ;;
             --no-shim)      OPT_NO_SHIM=1 ;;
             --no-mok)       OPT_NO_MOK=1 ;;
+            --mok-password-stdin) OPT_MOK_PASSWORD_STDIN=1 ;;
             --install-toolkit)    OPT_INSTALL_TOOLKIT=1 ;;
             --no-install-toolkit) OPT_INSTALL_TOOLKIT=0 ;;
             --kernel-firmware-db-signed) OPT_KERNEL_DB_SIGNED=1 ;;
@@ -7075,6 +7192,13 @@ parse_options() {
         esac
         shift
     done
+
+    # The password is read once, here, before anything else can read standard
+    # input. It's kept in memory only and never written to a log or event.
+    if (( OPT_MOK_PASSWORD_STDIN )); then
+        IFS= read -r MOK_PASSWORD || true
+        [ -n "$MOK_PASSWORD" ] || warn "--mok-password-stdin: no password on standard input; the MOK enrollment can't be staged."
+    fi
 
     # Mutual exclusion — note that OPT_SET_DEFAULT defaults to 1 under install
     # mode; for --remove it must be silently disabled (not treated as conflict)

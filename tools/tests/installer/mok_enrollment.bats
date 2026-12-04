@@ -79,7 +79,15 @@ case "$1" in
     --list-enrolled) printf '%s\n' "$MOCK_ENROLLED"; rest_of_dump ;;
     --list-new) [ -n "$MOCK_NEW" ] && printf '%s\n' "$MOCK_NEW" ;;
     --test-key) echo "$2 is not enrolled" ;;
-    --import) cat > /dev/null ;;
+    --import)
+        cat > /dev/null
+        # Keep the hash a --hash-file request carried; the installer deletes the file.
+        prev=""
+        for a in "$@"; do
+            [ "$prev" = "--hash-file" ] && cp "$a" "${MOKUTIL_LOG}.hash"
+            prev="$a"
+        done
+        exit "${MOCK_IMPORT_RC:-0}" ;;
 esac
 exit 0
 EOF
@@ -257,6 +265,33 @@ unattended_update() {
     if grep -q 'first-boot-nvram.sh' "${BATS_TEST_TMPDIR}/out"; then return 1; fi
 }
 
+@test "sec: a failed MOK import doesn't put an entry shim refuses first either" {
+    # A run from a script: no --no-prompt, no terminal, no password on stdin.
+    export MOCK_IMPORT_RC=1
+    OPT_NO_PROMPT=0
+    OPT_SET_DEFAULT=1
+    OPT_SET_DEFAULT_EXPLICIT=0
+    PARTIAL_FAILURE=0
+    set -o pipefail
+    install_mok_enrollment < /dev/null > "${BATS_TEST_TMPDIR}/out" 2>&1
+    set +o pipefail
+    imported
+    [ "$OPT_SET_DEFAULT" -eq 0 ]
+    [ "$PARTIAL_FAILURE" -eq 1 ]
+    grep -q 'mokutil --import failed' "${BATS_TEST_TMPDIR}/out"
+}
+
+@test "flex: a MOK import that works leaves the default alone" {
+    OPT_NO_PROMPT=0
+    OPT_SET_DEFAULT=1
+    OPT_SET_DEFAULT_EXPLICIT=0
+    set -o pipefail
+    install_mok_enrollment < /dev/null > /dev/null 2>&1
+    set +o pipefail
+    imported
+    [ "$OPT_SET_DEFAULT" -eq 1 ]
+}
+
 @test "flex: --make-default by name is still honoured there" {
     OPT_NO_PROMPT=1
     OPT_SET_DEFAULT=1
@@ -281,6 +316,17 @@ unattended_update() {
     printf 'mm2' > "${BATS_TEST_TMPDIR}/usr/lib/shim/mmx64.efi.signed"
     lbq install_mokmanager "${BATS_TEST_TMPDIR}/usr/lib/shim/shimx64.efi.signed"
     [ "$(cat "${ESP}/${EFI_DIR}/mmx64.efi")" = "mm2" ]
+}
+
+@test "sec: beside an unsigned build of the same name the signed MokManager wins" {
+    # Debian's shim-signed: /usr/lib/shim has mmx64.efi (unsigned) and
+    # mmx64.efi.signed. Shim refuses the unsigned one before the enrollment.
+    mkdir -p "${BATS_TEST_TMPDIR}/usr/lib/shim"
+    printf 'shim' > "${BATS_TEST_TMPDIR}/usr/lib/shim/shimx64.efi.signed"
+    printf 'unsigned' > "${BATS_TEST_TMPDIR}/usr/lib/shim/mmx64.efi"
+    printf 'signed' > "${BATS_TEST_TMPDIR}/usr/lib/shim/mmx64.efi.signed"
+    lbq install_mokmanager "${BATS_TEST_TMPDIR}/usr/lib/shim/shimx64.efi.signed"
+    [ "$(cat "${ESP}/${EFI_DIR}/mmx64.efi")" = "signed" ]
 }
 
 @test "sec: a shim with no MokManager beside it is not an error" {

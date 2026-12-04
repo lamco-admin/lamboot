@@ -3,6 +3,11 @@
 # it did from its serial log and what it left on the ESP.
 #
 # usage: tools/ci/ovmf-scenarios.sh PATH/TO/lambootx64.efi PATH/TO/vmlinuz
+#        tools/ci/ovmf-scenarios.sh PATH/TO/lambootaa64.efi PATH/TO/arm64-vmlinuz
+#
+# The architecture comes from the loader's file name. For aarch64 the machine
+# is QEMU's "virt" under AAVMF, emulated unless the host is aarch64 with KVM.
+# QEMU_BIN, FW_CODE and FW_VARS override the emulator and the firmware files.
 #
 # The smoke test beside this one checks that LamBoot starts. These check
 # behaviour that compiling and the host tests can't reach, each one a case
@@ -19,24 +24,50 @@
 # Secure Boot is off throughout, no key is pressed, and nothing needs root.
 # Uses KVM when /dev/kvm is usable and plain emulation otherwise.
 set -euo pipefail
+# mkfs.vfat lives in sbin, which a plain user PATH often lacks.
+PATH="$PATH:/usr/sbin:/sbin"
 
 efi="${1:?usage: $0 PATH/TO/lambootx64.efi PATH/TO/vmlinuz}"
 kernel="${2:?usage: $0 PATH/TO/lambootx64.efi PATH/TO/vmlinuz}"
-code=/usr/share/OVMF/OVMF_CODE_4M.fd
-vars_template=/usr/share/OVMF/OVMF_VARS_4M.fd
-[ -r "$code" ] && [ -r "$vars_template" ] || { echo "OVMF not found under /usr/share/OVMF" >&2; exit 2; }
+case "$(basename "$efi")" in
+    *aa64*)
+        arch=aarch64 boot_name=BOOTAA64.EFI console=ttyAMA0
+        # The arm64 stub carries on without an initrd it was told to load, but
+        # gives up on a device tree it can't read.
+        refuse='dtb=\nope.dtb'
+        qemu="${QEMU_BIN:-qemu-system-aarch64}"
+        code="${FW_CODE:-/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd}"
+        vars_template="${FW_VARS:-/usr/share/AAVMF/AAVMF_VARS.fd}"
+        machine=(-machine virt -cpu cortex-a57)
+        ;;
+    *)
+        arch=x86_64 boot_name=BOOTX64.EFI console=ttyS0
+        refuse='initrd=\nope.img'
+        qemu="${QEMU_BIN:-qemu-system-x86_64}"
+        code="${FW_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
+        vars_template="${FW_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
+        machine=(-machine q35 -vga none)
+        ;;
+esac
+[ -r "$code" ] && [ -r "$vars_template" ] || { echo "firmware not found: $code, $vars_template" >&2; exit 2; }
 [ -r "$efi" ] || { echo "no such binary: $efi" >&2; exit 2; }
 [ -r "$kernel" ] || { echo "kernel not readable: $kernel" >&2; exit 2; }
 
 accel=()
 wait_secs=90
-if [ -w /dev/kvm ]; then
+slow=1
+if [ -w /dev/kvm ] && [ "$(uname -m)" = "$arch" ]; then
     accel=(-enable-kvm -cpu host)
     wait_secs=40
+elif [ "$arch" = aarch64 ]; then
+    # A whole aarch64 machine emulated on another architecture is slow.
+    wait_secs=420
+    slow=4
 fi
 
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/lamboot-scenarios.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+# KEEP_WORK=1 leaves the images and serial logs behind and says where.
+if [ -n "${KEEP_WORK:-}" ]; then echo "work directory: $work"; else trap 'rm -rf "$work"' EXIT; fi
 failed=0
 
 # new_esp NAME: an ESP image with LamBoot as the removable-media loader.
@@ -45,7 +76,7 @@ new_esp() {
     dd if=/dev/zero of="$img" bs=1M count=96 status=none
     mkfs.vfat -n LAMBOOT "$img" >/dev/null
     mmd -i "$img" ::/EFI ::/EFI/BOOT ::/EFI/LamBoot
-    mcopy -i "$img" "$efi" ::/EFI/BOOT/BOOTX64.EFI
+    mcopy -i "$img" "$efi" "::/EFI/BOOT/${boot_name}"
     printf '%s\n' "$img"
 }
 
@@ -68,12 +99,11 @@ policy() {
 boot() {
     local name="$1" secs="${2:-$wait_secs}"
     cp "$vars_template" "${work}/${name}.vars"
-    timeout "$secs" qemu-system-x86_64 "${accel[@]}" \
-        -machine q35 -m 1024 \
+    timeout "$secs" "$qemu" "${machine[@]}" "${accel[@]}" -m 1024 \
         -drive if=pflash,format=raw,readonly=on,file="$code" \
         -drive if=pflash,format=raw,file="${work}/${name}.vars" \
         -drive format=raw,file="${work}/${name}.img" \
-        -net none -display none -vga none -monitor none -no-reboot \
+        -net none -display none -monitor none -no-reboot \
         -serial file:"${work}/${name}.serial" </dev/null >/dev/null 2>&1 || true
 }
 
@@ -87,31 +117,33 @@ fail() {
 has() { grep -a -q -- "$2" "${work}/$1.serial"; }
 
 # --- shared-kernel and exit-trap, in one boot --------------------------------
-# z-bad sorts first and is the default. Its initrd doesn't exist, so the
-# kernel's EFI stub gives up and calls Exit.
+# z-bad sorts first and is the default. It names a file that doesn't exist
+# (an initrd on x86_64, a device tree on aarch64), so the kernel's EFI stub
+# gives up and calls Exit.
 img=$(new_esp trap)
-entry "$img" z-bad.conf "Bad entry" 'console=ttyS0 lbbad initrd=\nope.img'
-entry "$img" a-good.conf "Good entry" 'console=ttyS0 lbgood panic=0'
+entry "$img" z-bad.conf "Bad entry" "console=${console} lbbad ${refuse}"
+entry "$img" a-good.conf "Good entry" "console=${console} lbgood panic=0"
 policy "$img" 'version = 1\n'
 boot trap
 if has trap 'Found 2 boot entries'; then ok "shared-kernel: both entries on one kernel are listed"
 else fail "shared-kernel: expected two boot entries" trap; fi
-if has trap "'Bad entry' failed to start" && has trap 'Command line: console=ttyS0 lbgood'; then
+# x86_64 prints "Command line:", arm64 only "Kernel command line:".
+if has trap "'Bad entry' failed to start" && has trap "ommand line: console=${console} lbgood"; then
     ok "exit-trap: the failing entry came back and the other one started"
 else fail "exit-trap: expected the bad entry to fail and the good one to start" trap; fi
 
 # --- sb-required --------------------------------------------------------------
 img=$(new_esp sbreq)
-entry "$img" a.conf "Entry" 'console=ttyS0 panic=0'
+entry "$img" a.conf "Entry" "console=${console} panic=0"
 policy "$img" 'version = 1\ndefault_timeout_ms = 1000\n[security]\nsecure_boot_required = true\n'
-boot sbreq 25
+boot sbreq $((25 * slow))
 if has sbreq 'secure_boot_required' && ! has sbreq 'Linux version'; then
     ok "sb-required: the menu is held and no kernel starts"
 else fail "sb-required: expected a held menu and no kernel" sbreq; fi
 
 # --- no-loader-dir ------------------------------------------------------------
 img=$(new_esp noloader)
-boot noloader 20
+boot noloader $((20 * slow))
 if mcopy -n -i "$img" ::/loader/boot-trust.log "${work}/noloader.trust" 2>/dev/null \
     && grep -q '"event":"boot_start"' "${work}/noloader.trust" \
     && ! has noloader 'trust-log append failed'; then

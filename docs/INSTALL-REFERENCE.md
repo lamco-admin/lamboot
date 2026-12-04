@@ -82,7 +82,7 @@ Grouped by purpose. Every long option the parser accepts is listed.
 
 | Flag | Effect |
 |---|---|
-| `--signed` | Deploy the pre-signed binary. Required for Secure Boot |
+| `--signed` | Deploy the pre-signed binary. From 0.17.1 it's chosen without the flag when Secure Boot is on and the tree has a signed binary (`--force` keeps the unsigned one; under `--root` the installer passes it) |
 | `--no-shim` | Skip shim-chain setup even when SB is on. **Requires a firmware-DB-signed kernel** — pair with `--kernel-firmware-db-signed`. Stock MOK-chained distro kernels will fail to load under LamBoot without shim |
 | `--no-mok` | Skip the MOK-enrollment prompt. Shim is still deployed; trust relies on a pre-enrolled MokList |
 | `--kernel-firmware-db-signed` | Assert the kernel is signed by a cert in firmware DB. Unblocks `--no-shim` under SB. Rare |
@@ -139,6 +139,7 @@ framework.
 | `--capabilities` | Print the capability JSON (filesystems, signing modes, SB, flags, exit codes) and exit. Pure read; no privileged ops |
 | `--json` | Emit structured JSON events on stdout instead of human text |
 | `--no-prompt` | Non-interactive: never prompt; exit with a documented code where input would be required |
+| `--mok-password-stdin` | Read the MOK enrollment password from the first line of standard input, so an unattended install can stage the enrollment (from 0.17.1; ignored under `--root`) |
 | `--capcheck-json PATH` | Consume a `lamboot-capcheck` audit JSON (schema v1) for install hints (driver selection, SB setup, warnings). No subprocess call; capcheck is not a runtime dependency. Does not override explicit flags. `--capcheck-json=PATH` also accepted |
 
 ### Toolkit recommendation
@@ -285,6 +286,21 @@ nor in firmware db:
 A pending request doesn't count as trust: nothing is trusted until it is
 confirmed at MokManager. `--root` installs are unchanged; their first-boot
 script does the import on the target.
+
+**An installer can supply the password** (from 0.17.1) with
+`--mok-password-stdin`: lamboot-install reads the first line of standard
+input as the enrollment password and stages the request with it, without a
+terminal. A fresh install then stays the default entry and exits 0, and on the
+next boot shim shows the blue MokManager screen, where the key is enrolled
+with that password. Calamares passes the password its user chose for the new
+account. The password is kept in memory only and never written to a log or a
+JSON event. Under `--root` the option is ignored, since the first-boot script
+does the import on the target.
+
+On a fresh install the ESP has no shim yet, because the distribution's GRUB
+step, which puts it there, is the step such an installer replaces. From 0.17.1
+the installer then takes shim and MokManager from shim-signed's files under
+`/usr/lib/shim`.
 
 ### MokManager
 

@@ -64,6 +64,24 @@ if rustup target list --installed | grep -q aarch64-unknown-uefi; then
         SIZE=$(stat -c %s "$AA64_OUT" 2>/dev/null || stat -f %z "$AA64_OUT")
         echo "  Built: lambootaa64.efi ($(( SIZE / 1024 ))KB)"
     fi
+
+    # The modules are per-architecture programs under the same file names, so
+    # the aarch64 builds get their own directory. package-release.sh puts them
+    # at EFI/LamBoot/modules/ in the aarch64 tarball.
+    echo "Building modules (aarch64)..."
+    mkdir -p "$DIST_DIR/modules-aa64"
+    if cargo build --locked --target aarch64-unknown-uefi --release -p nvme-diag -p mem-quick -p pci-inventory -p diag-shell; then
+        for mod_name in nvme-diag mem-quick pci-inventory diag-shell; do
+            MOD_FILE="target/aarch64-unknown-uefi/release/${mod_name}.efi"
+            if [ -f "$MOD_FILE" ]; then
+                cp "$MOD_FILE" "$DIST_DIR/modules-aa64/"
+                echo "  Built: modules-aa64/${mod_name}.efi"
+            fi
+        done
+    else
+        rm -f "$DIST_DIR"/modules-aa64/*.efi
+        echo "  WARNING: aarch64 module build failed; no aarch64 modules staged" >&2
+    fi
 else
     echo "Skipping aarch64 (target not installed — run: rustup target add aarch64-unknown-uefi)"
 fi
@@ -71,6 +89,9 @@ fi
 # Copy supporting files
 cp examples/policy.toml "$DIST_DIR/" 2>/dev/null || true
 cp lamboot-modules/manifest.toml "$DIST_DIR/modules/" 2>/dev/null || true
+if [ -d "$DIST_DIR/modules-aa64" ]; then
+    cp lamboot-modules/manifest.toml "$DIST_DIR/modules-aa64/" 2>/dev/null || true
+fi
 
 # Kernel hooks (Debian/Ubuntu postinst.d + postrm.d scripts) — install script
 # expects these at dist/kernel-hooks/ relative to dist/EFI/LamBoot/, so parallel

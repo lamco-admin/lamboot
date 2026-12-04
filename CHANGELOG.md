@@ -4,6 +4,79 @@ All notable changes to LamBoot are documented here. Format inspired by Keep a Ch
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-04
+
+The first LamBoot release for arm64. Beside the x86_64 tarball there's now an
+aarch64 one, with `lambootaa64.efi` and the diagnostic modules built for
+aarch64 and signed like the x86_64 ones, and the installer sets up the Secure
+Boot chain on aarch64 machines. It also makes LamBoot install from Calamares
+under Secure Boot, fixes an unattended install that made LamBoot the default
+when its certificate couldn't be staged for enrollment, and fixes a reinstall
+that left LamBoot's boot entry pointing at an erased partition.
+
+### Added
+
+- An aarch64 release tarball, `lamboot-0.17.1-aarch64.tar.gz`. It carries
+  `lambootaa64.efi` and the four diagnostic modules built for aarch64, each
+  signed with both db certificates, and no x86_64 binaries.
+- The installer sets up the Secure Boot chain on aarch64. The names follow
+  the machine: `shimaa64.efi`, `grubaa64.efi`, `mmaa64.efi` and
+  `BOOTAA64.EFI` there, the `x64` names on x86_64. It was x86_64 only.
+- `tools/ci/ovmf-scenarios.sh` runs its five scenarios on aarch64 too, under
+  AAVMF.
+
+### Fixed
+
+- LamBoot installs from Calamares under Secure Boot. Calamares runs one
+  command, `lamboot-install --esp /boot/efi --no-prompt`, inside the target,
+  and on 2026-12-03 that failed three ways. Now: Under Secure Boot the signed
+  binary is chosen without `--signed` when the tree has one (`--force` keeps
+  the unsigned one, and under `--root` the installer still decides). When the
+  ESP has no shim yet, as on a fresh install, shim and MokManager come from
+  shim-signed's files under `/usr/lib/shim`, taking the signed MokManager
+  over the unsigned build that sits beside it. A new option,
+  `--mok-password-stdin`, lets an installer hand lamboot-install the
+  enrollment password on standard input; Calamares passes the password its
+  user chose, so the install stays the default entry and exits 0, and the
+  first boot shows MokManager.
+- A failed `mokutil --import` no longer leaves LamBoot first in the boot
+  order. An install run from a script, with no terminal and no password on
+  standard input, couldn't stage the certificate and made LamBoot the
+  default all the same; shim then refused it at every start. The installer
+  now keeps the existing loader first, as it does with `--no-prompt`, exits
+  2, and says to run `lamboot-install --update` after the enrollment.
+- Reinstalling over an earlier LamBoot install with a new partition table
+  left LamBoot unbootable. The earlier install's boot entry was kept because
+  its label matched, but it named the old ESP, which was gone, so firmware
+  skipped it. The installer now deletes LamBoot entries whose partition no
+  disk has, then creates a new one. An entry for a partition that's still
+  there, this ESP or another disk's, is kept as before.
+
+### Tested
+
+All on lamboot-dev f80bc6d. Later commits before the release change only
+documentation and CI configuration.
+
+- Debian 13 on an emulated aarch64 machine (QEMU `virt`, AAVMF), from the
+  aarch64 tarball: With Secure Boot off, installed and booted through
+  LamBoot, which read the kernel from the ext4 root natively. With Secure
+  Boot on (Microsoft keys), installed the way an installer runs it, with
+  `--no-prompt` and the enrollment password on standard input and no
+  `--signed`. LamBoot's signed binary was chosen, the enrollment was
+  confirmed in MokManager with that password, and the machine booted
+  through Debian's shim into LamBoot, which verified the kernel through
+  MOK.
+- Debian 13 on x86_64 (QEMU q35, OVMF, Microsoft keys) through Calamares
+  with the bootloader module from Calamares pull request 2525, from the
+  amd64 package: An "Erase disk" install under Secure Boot exited 0, made
+  LamBoot the default, and staged the key enrollment with the password of
+  the account created in Calamares. On the first boot MokManager accepted
+  that password, and the machine booted through shim into LamBoot, which
+  verified the kernel through MOK. An install over an earlier LamBoot
+  install replaced the earlier boot entry.
+- The arm64 package was checked for its contents only, not installed.
+- Physical arm64 hardware hasn't run this release yet.
+
 ## [0.17.0] - 2026-12-02
 
 Every native filesystem reader moves to its October 2026 release, so LamBoot

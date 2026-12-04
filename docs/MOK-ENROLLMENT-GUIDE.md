@@ -43,6 +43,10 @@ Two things changed in 0.17.0:
   `mokutil --import` command to run. Run that command yourself, reboot, and
   continue from §3.
 
+From 0.17.1, an install from Calamares stages the import with the password
+you chose for your account on Calamares' users page. The first boot shows
+MokManager: Enroll the key with that password and continue from §4.
+
 ---
 
 ## 3. What happens on the next reboot

@@ -20,9 +20,20 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
 VERSION=$(awk -F'"' '/^version/ {print $2; exit}' Cargo.toml)
+# x86_64 unless --arch aarch64. Each architecture gets its own tarball: the
+# loader and the modules are that architecture's, and everything else is shared.
 ARCH="x86_64"
+if [[ "${1:-}" == "--arch" ]]; then
+    ARCH="${2:?--arch needs x86_64 or aarch64}"
+    shift 2
+fi
+case "$ARCH" in
+    x86_64)  LOADER="lambootx64" ;;
+    aarch64) LOADER="lambootaa64" ;;
+    *) echo "ABORT: unknown architecture '$ARCH' (x86_64 or aarch64)" >&2; exit 1 ;;
+esac
 # Not /tmp: on the build host that is RAM shared by every session.
-STAGING="/var/tmp/lamboot-release-${VERSION}"
+STAGING="/var/tmp/lamboot-release-${VERSION}-${ARCH}"
 TARBALL_NAME="lamboot-${VERSION}-${ARCH}.tar.gz"
 OUTPUT_DIR="${1:-dist}"
 
@@ -30,12 +41,11 @@ echo "══ Packaging LamBoot v${VERSION} (${ARCH}) ══"
 
 # Sanity checks
 REQUIRED=(
-    dist/EFI/LamBoot/lambootx64.efi
-    dist/EFI/LamBoot/lambootx64-signed.efi
+    "dist/EFI/LamBoot/${LOADER}.efi"
+    "dist/EFI/LamBoot/${LOADER}-signed.efi"
     dist/EFI/LamBoot/db.der
     dist/EFI/LamBoot/modules/manifest.toml
     dist/EFI/LamBoot/policy.toml
-    dist/OVMF_VARS_lamboot.fd
     dist/kernel-hooks/zz-lamboot-postinst
     dist/kernel-hooks/zz-lamboot-postrm
     dist/pacman-hooks/95-lamboot.hook
@@ -54,6 +64,15 @@ REQUIRED=(
     THIRD_PARTY_NOTICES.md
     packaging/tarball-README.md
 )
+
+if [[ "$ARCH" == x86_64 ]]; then
+    # The pre-enrolled OVMF variable store is an x86_64 firmware image.
+    REQUIRED+=(dist/OVMF_VARS_lamboot.fd)
+else
+    for m in nvme-diag mem-quick pci-inventory diag-shell; do
+        REQUIRED+=("dist/EFI/LamBoot/modules-aa64/${m}-signed.efi")
+    done
+fi
 
 missing=0
 for f in "${REQUIRED[@]}"; do
@@ -137,8 +156,18 @@ rm -rf EFI/LamBoot/drivers
 # EFI/LamBoot/entries/, and their placeholder root= would only mislead.
 rm -rf EFI/LamBoot/entries
 
-# OVMF VARS (Proxmox zero-touch, Config 4)
-cp "$REPO_ROOT/dist/OVMF_VARS_lamboot.fd" ./OVMF_VARS_lamboot.fd
+# One architecture per tarball. The aarch64 one carries the aarch64 loader and
+# the aarch64 modules under the usual names; the x86_64 one keeps the aarch64
+# loader it has always carried and never the aarch64 modules.
+if [[ "$ARCH" == aarch64 ]]; then
+    rm -f EFI/LamBoot/lambootx64.efi EFI/LamBoot/lambootx64-signed.efi
+    rm -rf EFI/LamBoot/modules
+    mv EFI/LamBoot/modules-aa64 EFI/LamBoot/modules
+else
+    rm -rf EFI/LamBoot/modules-aa64
+    # OVMF VARS (Proxmox zero-touch, Config 4)
+    cp "$REPO_ROOT/dist/OVMF_VARS_lamboot.fd" ./OVMF_VARS_lamboot.fd
+fi
 
 # Signing cert (public, for MOK enrollment by users)
 cp "$REPO_ROOT/dist/EFI/LamBoot/db.der" ./lamboot-signing.der
@@ -155,8 +184,8 @@ mkdir -p systemd
 cp -a "$REPO_ROOT/dist/systemd"/* systemd/ 2>/dev/null || true
 
 # No builder's home directory in the shipped loader (build.sh remaps them).
-if strings -a "$REPO_ROOT/dist/EFI/LamBoot/lambootx64-signed.efi" | grep -q -E '/home/|/root/'; then
-    echo "ABORT: lambootx64-signed.efi embeds build-machine paths; build with ./build.sh" >&2
+if strings -a "$REPO_ROOT/dist/EFI/LamBoot/${LOADER}-signed.efi" | grep -q -E '/home/|/root/'; then
+    echo "ABORT: ${LOADER}-signed.efi embeds build-machine paths; build with ./build.sh" >&2
     exit 1
 fi
 
@@ -376,6 +405,7 @@ echo "✓ every signed binary carries the SBAT entry for ${VERSION}"
 # Boot with no enrollment step, so what it holds is part of the release. An
 # earlier build shipped one made with the superseded signing certificate, and
 # one before that had no Microsoft 2023 CAs and an empty dbx.
+if [[ "$ARCH" == x86_64 ]]; then
 echo
 echo "══ VARS file gate ══"
 VARS_FILE="./OVMF_VARS_lamboot.fd"
@@ -415,10 +445,12 @@ if grep -q '^name=Boot[0-9A-F]\{4\} ' <<< "$vars_listing" && grep -q 'HARDDISK' 
     echo "  note: the vars file carries a boot entry for a disk, left from booting it; it's harmless, and a rebuild from the template removes it"
 fi
 echo "✓ the vars file holds the signing certificate, the 2011 and 2023 CAs and dbx"
+fi
 
 # Bytecode from running the Python tools and tests in the dev tree is
 # build-host residue, not part of the release.
 find . -name '__pycache__' -type d -prune -exec rm -rf {} +
+find . -name '.pytest_cache' -type d -prune -exec rm -rf {} +
 find . -name '*.pyc' -delete
 
 # Checksum manifest for reproducibility
