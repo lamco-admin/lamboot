@@ -367,7 +367,7 @@ LamBoot ships no third-party filesystem drivers. It still loads a UEFI filesyste
 | **Per-image authentication record** | **Yes (JSON on the ESP)** | No | No | Optional activity log | No |
 | Secure Boot | **Certificate in `db`, or shim with MOK** | Shim, signed by distributions | Shim, or own keys | Shim with MOK | Shim with a user-enrolled MOK |
 | TPM measurement | **PCR 4, 5, 12** | Yes, and a TPM2 key protector | Yes; pcrlock support | No | Yes |
-| Filesystems read | **ext4, btrfs, XFS, ZFS, exFAT, FAT, LVM and install media, in Rust, compiled in** | Most, in C (Ubuntu 26.10's signed build drops several) | FAT only | Through separate C drivers | Through separate C drivers |
+| Filesystems read | **ext4, btrfs, XFS, ZFS, exFAT, FAT, LVM and install media, in Rust, compiled in** | Most, in C | FAT only | Through separate C drivers | Through separate C drivers |
 | Proxmox integration | **Host-side boot-health monitoring, fleet tools** | None | None | None | None |
 | Architectures | x86_64, aarch64 | Many | x86_64, aarch64, riscv64, loongarch64 | x86_64, aarch64 | x86_64, aarch64 |
 | License | MIT OR Apache-2.0 | GPL-3.0-or-later | LGPL-2.1-or-later | GPL-3.0 (parts BSD) | Apache-2.0 |
