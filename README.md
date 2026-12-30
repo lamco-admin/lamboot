@@ -411,7 +411,7 @@ See [`LICENSE`](LICENSE), [`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICEN
 ## Contact
 
 - **General:** `office@lamco.io`
-- **Security disclosure:** `security@lamco.io` — see [`SECURITY.md`](SECURITY.md) for GPG key
+- **Security disclosure:** `office@lamco.io` — see [`SECURITY.md`](SECURITY.md) for GPG key
 - **Issues / discussion:** [github.com/lamco-admin/lamboot](https://github.com/lamco-admin/lamboot) (public repo)
 
 **Development happens in a private repo.** The public repo mirrors each release. Pull requests and issues on the public repo are welcome.

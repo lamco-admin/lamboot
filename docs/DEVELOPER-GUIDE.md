@@ -293,7 +293,7 @@ See `CONTRIBUTING.md` for:
 ## 11. Where to ask questions
 
 - **Code-level:** open a GitHub Discussion on the public repo.
-- **Security:** `security@lamco.io` only. Do not file public issues for suspected vulnerabilities.
+- **Security:** `office@lamco.io` only. Do not file public issues for suspected vulnerabilities.
 - **Packaging / distro integration:** GitHub Issues on the public repo.
 
 ---

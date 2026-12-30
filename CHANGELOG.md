@@ -3162,7 +3162,7 @@ empirical data shows naive operators aren't reading the diagnostic.
 - **Debian bug to be filed** against `systemd` or `linux-base`
   describing the mid-upgrade sort-key emission flip surfaced on
   VM 100. Draft preserved in this commit's referenced design doc;
-  filing is operator action (lamberson@yahoo.com identity).
+  filing is operator action.
 - **uapi-group BLS spec addendum** proposal — non-normative
   recommendation that bootloaders MAY treat machine-id-shared
   mixed-cohort entries as inheriting from the homogeneous neighbor

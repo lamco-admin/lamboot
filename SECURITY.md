@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-If you believe you've found a security vulnerability in LamBoot, please report it privately, either through GitHub's private vulnerability reporting (the repository's **Security** tab, then **Report a vulnerability**) or by email to **security@lamco.io** (or **office@lamco.io**). We'd like a responsible-disclosure process:
+If you believe you've found a security vulnerability in LamBoot, please report it privately, either through GitHub's private vulnerability reporting (the repository's **Security** tab, then **Report a vulnerability**) or by email to **office@lamco.io**. We'd like a responsible-disclosure process:
 
 1. Send us a description of the issue, affected versions, and any proof-of-concept.
 2. If you email, you can encrypt to the key that signs our releases: `CA11F781516743D5D9A1A12F17B95B68A50CD3A7` (`gpg --recv-keys CA11F781516743D5D9A1A12F17B95B68A50CD3A7`).
