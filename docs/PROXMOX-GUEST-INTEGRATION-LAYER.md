@@ -13,8 +13,8 @@
 
 This layer is the **host-side software on a Proxmox VE node that interacts
 with LamBoot-running guest VMs**. It is distinct from — and orthogonal to
-— installing LamBoot as the **host node's** own bootloader (that is the
-PATH A/B/C work described in `proxmox-host-install/`).
+— installing LamBoot as the **host node's** own bootloader (see
+`lamboot-install --proxmox-host` in the [install reference](INSTALL-REFERENCE.md)).
 
 What this layer does:
 
@@ -42,7 +42,7 @@ What this layer is **not**:
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│ Proxmox host (e.g. pve2)                                             │
+│ Proxmox host                                                         │
 │                                                                      │
 │  /etc/lamboot/fleet.toml         ← operator-edited; v1 schema        │
 │           │                                                          │
@@ -68,7 +68,7 @@ What this layer is **not**:
                                  │           file=/var/lib/lamboot/<vmid>.json
                                  ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ Guest VM (e.g. 364)                                                  │
+│ Guest VM (e.g. 201)                                                  │
 │                                                                      │
 │  LamBoot reads fw_cfg blob at startup                                │
 │   → identifies its own VMID + fleet ID + role                        │
@@ -156,11 +156,11 @@ See §5 for the full schema. The minimum useful config is:
 schema = "v1"
 
 [fleet]
-id = "lamco-pve2"
-description = "pve2.a.lamco.io test fleet"
+id = "prod-cluster"
+description = "Web servers"
 
 [roles]
-"364" = "lamboot-archinstall-target"
+"201" = "webserver"
 ```
 
 ### 4.4 Attach the hookscript + `fw_cfg` args to each LamBoot guest
@@ -224,16 +224,16 @@ schema = "v1"             # REQUIRED. Hookscript silently returns {} if mismatch
 
 ```toml
 [fleet]
-id          = "lamco-pve2"            # Free-form; surfaces in guest JSON + logs
-description = "pve2 test fleet"       # Optional; not surfaced to guest
+id          = "prod-cluster"          # Free-form; surfaces in guest JSON + logs
+description = "Web servers"           # Optional; not surfaced to guest
 ```
 
 ### 5.3 `[roles]` — explicit VMID → role-name map
 
 ```toml
 [roles]
-"364" = "lamboot-archinstall-target"
-"365" = "lamboot-archinstall-target"
+"201" = "webserver"
+"202" = "webserver"
 ```
 
 Keys are **VMID strings** (quoted). Values are arbitrary role names. An
@@ -304,10 +304,10 @@ Read by guest from: `/sys/firmware/qemu_fw_cfg/by_name/opt/lamboot/config/raw`
 ```json
 {
   "schema_version": "v1",
-  "vmid": "364",
-  "hostname": "pve2",
-  "fleet_id": "lamco-pve2",
-  "role": "lamboot-archinstall-target",
+  "vmid": "201",
+  "hostname": "pve-node1",
+  "fleet_id": "prod-cluster",
+  "role": "webserver",
   "written_by": "lamboot-hookscript 0.8.4",
   "written_at": "2026-05-29T00:20:58Z",
   "tags_at_setup": []
@@ -451,8 +451,8 @@ Per VM:
 
 ```json
 {
-  "vmid": 364,
-  "name": "arch-btrfs-lbi",
+  "vmid": 201,
+  "name": "web-1",
   "state": "BootedOK",
   "crash_count": 0,
   "last_entry": "Arch Linux (7.0.10-arch1-1)",
@@ -487,11 +487,11 @@ goes to `stdout`; the hookscript reads it and appends it as one line to
 One line per hookscript invocation. Format:
 
 ```
-[2026-05-28T19:20:58] VM 364 (pre-start): Refreshed /var/lib/lamboot/364.json (fleet=lamco-pve2 role=lamboot-archinstall-target)
-[2026-05-28T19:20:58] VM 364 (pre-start): VM starting
-[2026-05-28T19:21:03] VM 364 (post-start): VM started
-[2026-05-28T19:45:12] VM 364 (post-stop): VM stopped, capturing boot health
-[2026-05-28T19:45:13] VM 364 (post-stop): Boot health captured
+[2026-05-28T19:20:58] VM 201 (pre-start): Refreshed /var/lib/lamboot/201.json (fleet=prod-cluster role=webserver)
+[2026-05-28T19:20:58] VM 201 (pre-start): VM starting
+[2026-05-28T19:21:03] VM 201 (post-start): VM started
+[2026-05-28T19:45:12] VM 201 (post-stop): VM stopped, capturing boot health
+[2026-05-28T19:45:13] VM 201 (post-stop): Boot health captured
 ```
 
 Tail this when debugging. There's no rotation — operator's responsibility
@@ -504,8 +504,8 @@ shape). Append-only. Suitable for ingestion into log-shipping pipelines
 (Loki, Vector, etc.) or for `jq` analysis:
 
 ```bash
-# Show last 10 records for VM 364
-grep '"vmid": *364' /var/log/lamboot/fleet.jsonl | tail -10 | jq
+# Show last 10 records for VM 201
+grep '"vmid": *201' /var/log/lamboot/fleet.jsonl | tail -10 | jq
 
 # Count crash-loops in the fleet over the log's lifetime
 jq -c 'select(.status == "critical")' /var/log/lamboot/fleet.jsonl | wc -l
@@ -517,7 +517,7 @@ Always exactly the data the guest will see on its next boot. Cheap
 to `cat` for debugging:
 
 ```bash
-cat /var/lib/lamboot/364.json | jq
+cat /var/lib/lamboot/201.json | jq
 ```
 
 ---
@@ -529,7 +529,7 @@ cat /var/lib/lamboot/364.json | jq
 Three causes, in order of frequency:
 
 1. **fleet.toml schema mistake.** The role table is `[roles]
-   "364" = "..."` (flat string-keyed), NOT `[vms.364] role = "..."`.
+   "201" = "..."` (flat string-keyed), NOT `[vms.201] role = "..."`.
    The hookscript looks at `fleet->{roles}{$vmid}`, not nested tables.
 2. **`inject_role = false`** in `[hookscript]`. Either explicitly set
    it to `true` or remove the line (default is on).
@@ -598,8 +598,8 @@ Drop-in `/etc/logrotate.d/lamboot`:
 ## 12. Limitations / known issues
 
 1. **NFS-storage efidisk reads via qemu-nbd are flaky.** Monitor invocations
-   for VMs whose efidisk0 is on NFS may fail silently. Filed; tracked
-   in `lamboot-tools-dev` SPEC-LAMBOOT-PVE-SETUP.
+   for VMs whose efidisk0 is on NFS may fail silently. A known
+   limit.
 
 2. **post-start phase is a no-op.** Reserved for future use; documented
    so anyone adding a post-start handler can do so without surprises.
@@ -608,7 +608,7 @@ Drop-in `/etc/logrotate.d/lamboot`:
 
 4. **fleet.toml has no JSON Schema or formal validation.** Misshapen
    TOML silently degrades to "empty config" — no startup-time check tells
-   the operator they have a typo. Future work in SDS-2.
+   the operator they have a typo. Future work.
 
 5. **No HA-cluster awareness.** Each Proxmox node reads its own
    fleet.toml. If you live-migrate a VM between nodes, the target node's
@@ -639,21 +639,21 @@ Drop-in `/etc/logrotate.d/lamboot`:
 After install, this is the minimal sequence to confirm everything works:
 
 ```bash
-# Pick a LamBoot guest VMID (e.g. 364).
+# Pick a LamBoot guest VMID (e.g. 201).
 
 # 1. Manually invoke pre-start (idempotent).
-/var/lib/vz/snippets/lamboot-hookscript.pl 364 pre-start
+/var/lib/vz/snippets/lamboot-hookscript.pl 201 pre-start
 
 # 2. Inspect the JSON the guest will see.
-cat /var/lib/lamboot/364.json | jq
-# Expect: schema_version=v1, vmid=364, fleet_id, role all populated.
+cat /var/lib/lamboot/201.json | jq
+# Expect: schema_version=v1, vmid=201, fleet_id, role all populated.
 
 # 3. Confirm the hookscript wrote audit log.
 tail -3 /var/log/lamboot/hookscript.log
-# Expect: lines for VM 364 (pre-start) including "Refreshed ...".
+# Expect: lines for VM 201 (pre-start) including "Refreshed ...".
 
 # 4. Cold-start the VM so it picks up the -fw_cfg arg.
-qm stop 364 && qm start 364
+qm stop 201 && qm start 201
 
 # 5. After VM is booted, SSH in as a non-root user and read the blob.
 ssh <user>@<vm-ip> cat /sys/firmware/qemu_fw_cfg/by_name/opt/lamboot/config/raw | jq
@@ -661,10 +661,10 @@ ssh <user>@<vm-ip> cat /sys/firmware/qemu_fw_cfg/by_name/opt/lamboot/config/raw 
 # `modprobe qemu_fw_cfg` first, then re-cat.
 
 # 6. Stop the VM and confirm post-stop captured boot health.
-qm stop 364
+qm stop 201
 sleep 5
 tail -1 /var/log/lamboot/fleet.jsonl | jq
-# Expect: a record for vmid=364, status=healthy (or other), with the
+# Expect: a record for vmid=201, status=healthy (or other), with the
 # LamBoot state/crash_count/last_entry/timestamp fields populated.
 ```
 
@@ -677,15 +677,13 @@ If any of these don't match expectations, see §11.
 This document covers what works **today**. Larger, planned expansions
 that would change the surface described here:
 
-- **SDS-2 (`lamboot-pve-setup` proper tool):** automates §4.4 across an
-  entire fleet, handles TOML editing safely, provides a `lamboot-pve-setup
-  status` command. Not shipped yet; scheduled later per operator decision.
+- **`lamboot-pve-setup`** from the lamboot-tools package automates §4.4 for each
+  VM, and `lamboot-pve-fleet` for all of a node's.
 - **Cluster-wide fleet.toml aggregation:** replace per-node fleet.toml
   with a Proxmox cluster filesystem (`/etc/pve/lamboot/fleet.toml`)
   source of truth. Designed but not implemented; would obsolete §12 item 5.
 - **Fleet-wide rolling boot-health aggregation:** Loki/Vector recipes,
-  or a dedicated `lamboot-fleet-status` aggregator. Tracked in
-  `proxmox-host-install/PVE2-HANDOVER-2026-05-27.md`.
+  or a dedicated `lamboot-fleet-status` aggregator.
 
 Document changes to the schema here will accompany schema bumps in the
 hookscript (from v1 to v2 etc.); old fleet.toml files at v1 will continue

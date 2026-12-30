@@ -236,8 +236,6 @@ secure_boot_required = false
 measured_boot = true
 crash_threshold = 3
 fallback_order = ["fedora-6.11.0", "fallback"]
-allowlist = ["\\EFI\\fedora\\*", "\\EFI\\Microsoft\\*"]
-denylist = []
 
 [watchdog]
 enabled = true

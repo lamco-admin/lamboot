@@ -83,14 +83,14 @@ If the system fails to boot 3 times in a row (without `lamboot-mark-success.serv
 
 ```toml
 [security]
-# Only allow Fedora and Windows entries
-allowlist = ["\\EFI\\fedora\\*", "\\EFI\\Microsoft\\*", "\\EFI\\Linux\\*"]
+# Only kernels, Unified Kernel Images and Windows
+allowlist = ["*\\vmlinuz*", "\\EFI\\Linux\\*", "\\EFI\\Microsoft\\*"]
 
-# Block a known-bad kernel
-denylist = ["\\EFI\\Linux\\vmlinuz-6.18.0-broken"]
+# Hide one bad kernel
+denylist = ["*\\vmlinuz-6.18.0-broken"]
 ```
 
-Path matching is case-insensitive. Wildcards match any substring when placed at the start (`*suffix`), end (`prefix*`), or both (`*middle*`).
+Everything the list doesn't name disappears from the menu, your kernels included. Path matching is case-insensitive. Wildcards match any substring when placed at the start (`*suffix`), end (`prefix*`), or both (`*middle*`).
 
 ### `[modules]` Section
 

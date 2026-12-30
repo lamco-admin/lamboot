@@ -41,7 +41,7 @@ The two paths that work under SB:
 
 Mixing the two — e.g. enrolling to MOK only and expecting LamBoot to boot directly — silently fails by falling back to a different Boot#### entry. Diagnose with `efibootmgr` post-boot: `BootCurrent` will not match LamBoot's Boot####.
 
-This pitfall was observed during v0.9.1 sprint testing on a Fedora workstation: `virt-fw-vars --add-mok` alone left LamBoot un-bootable directly under SB; adding `--add-db` for the same cert fixed it.
+This pitfall was observed in testing on Fedora: `virt-fw-vars --add-mok` alone left LamBoot un-bootable directly under SB; adding `--add-db` for the same cert fixed it.
 
 ---
 
@@ -253,8 +253,8 @@ Rule of thumb: §5 if you have a fleet template you trust; §5a if the VM has be
 ### 5a.2 The procedure (ZFS-backed example)
 
 ```bash
-VMID=108
-ZFS_DS="MonsterStore/vm-${VMID}-disk-1"          # adjust to your pool/disk
+VMID=201
+ZFS_DS="rpool/data/vm-${VMID}-disk-1"             # adjust to your pool/disk
 ZVOL="/dev/zvol/${ZFS_DS}"
 CERT="/path/to/keys/db.der"                       # LamBoot signing cert
 GUID="4c414d42-4f4f-5400-0000-000000000001"       # LamBoot vendor GUID
@@ -361,62 +361,7 @@ The existing ~540KB of OVMF VARS content stays at the start of the now-4MB zvol;
 
 **Do not use `--fresh-template`-style replacement on a VM you want to preserve.** Replacing the efidisk with a fresh `OVMF_VARS_4M.ms.fd` wipes `BootOrder` and all `Boot####` entries; the VM may no longer boot until you recreate the distro boot entry via `grub-install` from a rescue environment.
 
-### 5a.5 Live data: aibox (Debian 13, ZFS, ext2 /boot) — 2026-05-21
-
-First end-to-end exercise of §5a + Config 3 with `db` pre-enrolled (per `SECURE-BOOT-DEPLOYMENT.md §4.1`). VM 108 on a Proxmox host, ZFS-backed efidisk, Debian 13 trixie guest with `/boot=ext2`.
-
-**Pre-install state:**
-- `efidisk0: AB:vm-108-disk-1,efitype=4m,pre-enrolled-keys=1,size=1M` (1MB allocated — §5a.4 anomaly)
-- ZFS zvol `MonsterStore/vm-108-disk-1`, blockdev size 1048576
-- Existing UEFI state non-trivial: Debian PK (not Microsoft's), MS UEFI CA + MS PCA + Debian's KEK in `db`, MokList already enrolled with `DKMS module signing key` + `NVIDIA Module Signing` (per `--extract-certs` on a backup of the pre-modification VARS)
-
-**Expand step (§5a.4):**
-- `zfs set volsize=4M MonsterStore/vm-108-disk-1` → new size 4194304
-- `qm set 108 --efidisk0 AB:vm-108-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M`
-- All existing variables, BootOrder, and MokList preserved (verified by `--extract-certs` before/after)
-
-**Inject step (§5a.2):**
-- `dd` zvol → `vars.bak` (4194304 bytes)
-- `virt-fw-vars --inplace vars.new --add-db 4c414d42-4f4f-5400-0000-000000000001 db.der`
-- `db` blob grew 3143 → 4225 bytes (delta 1082 = expected for 1038-byte DER cert + EFI_SIGNATURE_LIST overhead)
-- Verification by `--extract-certs` produced `db-4c414d42-4f4f-5400-0000-000000000001-LamBootReleaseSigningKey2026.pem` with sha256 fingerprint matching expected `51:3A:22:B6:F1:6A:5A:13:…:14:2`
-- `dd` vars.new → zvol; round-trip re-read confirms cert on disk
-
-**Install step (`lamboot-install --signed`, in-guest):**
-- Auto-detected shim at `/boot/efi/EFI/debian/shimx64.efi`; deployed Config 3 layout (`SECURE-BOOT-DEPLOYMENT.md §4`)
-- `/boot/efi/EFI/LamBoot/` contains: `shimx64.efi` (957KB Debian shim), `grubx64.efi` (484KB LamBoot signed binary), `lambootx64.efi` (also LamBoot signed; same sha256), `policy.toml`, `db.der`, `drivers/`, `modules/`, `reports/`
-- 5 BLS entries generated for kernels 6.12.{69,73,74+1,85,88}+deb13-amd64
-- `efibootmgr --create` made `Boot0001* LamBoot → \EFI\LamBoot\shimx64.efi`; **inserted at head of BootOrder** by default
-
-**Observed first boot:**
-- `BootCurrent: 0001` — firmware loaded LamBoot's shim, not Debian's shim
-- LamBoot 0.9.0 ran, discovered 5 entries in 1000 ms, selected `bls-debian-6.12.88`
-- Kernel `6.12.88+deb13-amd64` booted normally; Debian came up clean
-- `boot.json` reports `entry_type: linux_legacy` — kernel loaded via firmware LoadImage, **not** SDS-3 native PE loader
-
-**Open issues surfaced:**
-
-1. **`entry_type: linux_legacy` on Debian 13 / ext2 — expected or regression?**
-   The Fedora 122 cross-distro reference (CROSS-DISTRO-TEST-RESULTS-2026-04-25 §1) produced `loader=native_pe_loader backend=ext4-view@0.9.3`. aibox produced `linux_legacy` with no native loader event. Two non-exclusive hypotheses:
-   - ext4-view's ext2 support: does ext4-view enumerate ext2 superblocks? If it does, SDS-3 should have engaged. If it doesn't, this is the first ext2-`/boot` data point that should be filed as a v0.9.x test row.
-   - Debian shim-protocol interaction: Debian's shim may register a different `SecurityArchProtocol` or `ShimLock` shape than Fedora's, causing LamBoot to prefer the legacy path.
-   Reproducer: any Debian guest with ext2 `/boot` under SB+shim, install LamBoot, examine `boot.json`. If `linux_legacy` is consistent, the right fix is to extend ext4-view ext2 coverage or extend SDS-3's filesystem matcher.
-
-2. **v0.9.0 summary `boot.json` cannot prove `verified_via=shim_db`.**
-   The trust-log richness the cross-distro test results doc shows (per-event `verified_via`, `image_loaded_native`, PCR measurements) is only emitted on the `native_pe` path. On `linux_legacy`, `boot.json` records timing and entry selection but no per-event verification trace. For evidence of the firmware-db trust path on this run, see §`SECURE-BOOT-DEPLOYMENT.md §4.1` "On evidence" — boot success itself is the proof under this binary version.
-
-3. **Both `grubx64.efi` and `lambootx64.efi` are the signed binary.**
-   sha256 `2f14750c…` matches `dist/EFI/LamBoot/lambootx64-signed.efi`. The unsigned `dist/EFI/LamBoot/lambootx64.efi` (sha256 `523f1249…`) was NOT deployed. Worth confirming this is the intended install-script behavior; if so, the spec wording for the unsigned-binary slot (`SPEC-LAMBOOT-INSTALL.md §1.2`) may be stale.
-
-4. **`lamboot_version=0.9.0` in `boot.json` while dev tree `Cargo.toml` is `0.9.1`.**
-   The installed binary is from a v0.9.0 build of LamBoot, not freshly rebuilt against v0.9.1 source. This is expected when using `dist/` artifacts, but worth flagging — anyone running this procedure to validate v0.9.1 behavior needs to rebuild `dist/` first (`./build.sh`).
-
-5. **Debian PK observed in pre-existing VARS.**
-   Stock Proxmox `pre-enrolled-keys=1` is documented to enroll Microsoft's PK. aibox had Debian's PK already, suggesting prior `mokutil`/`update-secureboot-policy` activity in this guest. Not a v0.9.x concern but worth noting in §5a.1's "preserve per-VM state" rationale.
-
-**Confirmed working: §5a + §4.1 hybrid path on Debian 13 + SB + ZFS efidisk + ext2 /boot.** Doesn't fill `P-TM-1` (which wants `verified_via=shim_mok`, a different code path), but populates a previously-blank cell in the test matrix.
-
-### 5a.6 Bringing a VM made from an earlier `OVMF_VARS_lamboot.fd` up to date
+### 5a.5 Bringing a VM made from an earlier `OVMF_VARS_lamboot.fd` up to date
 
 Earlier builds of the file (the last one has sha256 `eb5c30304cb42d35914773e83d7f0f611b7392918e133b83dc9a5992b433684c`) trust LamBoot but hold neither the 2023 CAs nor a real `dbx`, so such a VM refuses shims signed only by Microsoft UEFI CA 2023 and still runs ones Microsoft has revoked. §5 with the current file fixes both and resets the VM's boot entries. To keep them, use the §5a.2 procedure with this as step 3 (virt-firmware 26.10 or later, which has the 2023 certificates and `--add-dbx`):
 

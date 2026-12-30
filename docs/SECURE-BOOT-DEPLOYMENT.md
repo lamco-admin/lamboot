@@ -132,10 +132,10 @@ LamBoot cert ──signed──→  grubx64.efi (= lambootx64-signed.efi renamed
 
 Mechanics: shim's verification order is firmware `db` first, MOK second, hash list third. Because LamBoot's cert is now in `db`, shim's first check succeeds — it never queries MOK, so there's nothing for MokManager to prompt the user about.
 
-**On evidence:** the v0.9.0 release binary writes a *summary*-format `boot.json` to `/boot/efi/EFI/LamBoot/reports/` that records the selected entry and timing but does **not** include a `verified_via` field. The cross-distro test results documented `verified_via=shim_mok`-style events from a richer trust-log path that runs only when SDS-3's native PE loader is exercised (entry_type `native_pe`). When the BLS entry resolves to firmware `LoadImage` instead (entry_type `linux_legacy`, observed on Debian 13/ext2 in §`OVMF-VARS-PROXMOX.md` §5a.5), no `verified_via` is emitted by LamBoot — verification still happens, but in shim itself (where LamBoot can't observe it).
+**On evidence:** the v0.9.0 release binary writes a *summary*-format `boot.json` to `/boot/efi/EFI/LamBoot/reports/` that records the selected entry and timing but does **not** include a `verified_via` field. The cross-distro test results documented `verified_via=shim_mok`-style events from a richer trust-log path that runs only when SDS-3's native PE loader is exercised (entry_type `native_pe`). When the BLS entry resolves to firmware `LoadImage` instead (entry_type `linux_legacy`, observed on Debian 13 with ext2), no `verified_via` is emitted by LamBoot — verification still happens, but in shim itself (where LamBoot can't observe it).
 
 Practical observability for this path is therefore indirect:
-- **Boot succeeds** — shim accepted LamBoot's `grubx64.efi`, which only happens if the cert is in db or MOK; combined with our pve1 step having only touched db (not MOK), boot success is the trust-path proof.
+- **Boot succeeds** — shim accepted LamBoot's `grubx64.efi`, which only happens if the cert is in db or MOK; with the certificate only in db (not MOK), boot success is the trust-path proof.
 - **`BootCurrent`** post-boot should match LamBoot's `Boot####`; if it dropped to the distro shim entry, db trust failed and firmware fell through to the next BootOrder entry.
 
 For richer trust evidence, configure `policy.toml` to force native PE loader on this kernel and re-test (caveat: native PE loader requires LamBoot's own backend to read `/boot`, which currently means ext4-via-ext4-view; ext2 and other filesystems fall back to legacy LoadImage).
@@ -348,9 +348,9 @@ Each row must pass end-to-end on a fresh VM:
 
 | VM | Config | Signed? | What it proves |
 |---|---|---|---|
-| fedora-lamboot (201) SB-off | 1 | No | Baseline unsigned install |
-| debway (100) SB-off | 1 | No | Baseline cross-distro |
-| ubuntu-wayland-test (120) stock OVMF | 3 | Yes | Shim chain + MOK on Ubuntu |
+| A Fedora VM, Secure Boot off | 1 | No | Baseline unsigned install |
+| A Debian VM, Secure Boot off | 1 | No | Baseline cross-distro |
+| An Ubuntu VM, stock OVMF | 3 | Yes | Shim chain + MOK on Ubuntu |
 | A Debian VM with SB forced on | 3 | Yes | Shim chain + MOK on Debian |
 | A Fedora VM with SB forced on | 3 | Yes | Shim chain + MOK on Fedora |
 | Any VM with `OVMF_VARS_lamboot.fd` swapped | 4 | Yes | Proxmox zero-touch |

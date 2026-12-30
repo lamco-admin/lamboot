@@ -171,14 +171,14 @@ Control which EFI paths appear in the boot menu:
 
 ```toml
 [security]
-# Only show entries from specific directories
-allowlist = ["\\EFI\\fedora\\*", "\\EFI\\Linux\\*"]
+# Only kernels, Unified Kernel Images and Windows
+allowlist = ["*\\vmlinuz*", "\\EFI\\Linux\\*", "\\EFI\\Microsoft\\*"]
 
-# Block a specific binary
-denylist = ["\\EFI\\Linux\\vmlinuz-6.18.0-broken"]
+# Hide one bad kernel
+denylist = ["*\\vmlinuz-6.18.0-broken"]
 ```
 
-- If `allowlist` is empty, all paths are allowed (unless denied)
+- If `allowlist` is empty, all paths are allowed (unless denied). Everything a list doesn't name disappears from the menu, your kernels included
 - `denylist` overrides `allowlist`
 - Matching is case-insensitive
 - `*` wildcards supported at start, end, or both positions

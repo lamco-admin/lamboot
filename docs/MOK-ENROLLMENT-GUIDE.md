@@ -103,15 +103,15 @@ Continue
 You'll see the cert's fingerprint and subject. For LamBoot production keys, expect:
 
 ```
-Subject: C=US, ST=IL, O=Lamco Development, OU=LamBoot,
+Subject: C=US, ST=IL, O=Lamco Development LLC, OU=LamBoot,
          CN=LamBoot Release Signing Key 2026,
          emailAddress=office@lamco.io
-Issued: Apr 21 02:29:13 2026 GMT
-Expires: Apr 20 02:29:13 2029 GMT
+Issued: Jun 21 16:06:38 2026 GMT
+Expires: Jun 20 16:06:38 2029 GMT
 Public key: RSA 2048
 ```
 
-If the subject says anything else (especially "LamBoot Dev"), **do not enroll** — that's a dev key that shouldn't exist in a production release. Abort with Esc and investigate.
+LamBoot 0.16.5 and earlier came with a certificate for the same key that says `O=Lamco Development`, issued Apr 21 2026. It's genuine too. If the subject has any other `CN`, **do not enroll**: Abort with Esc and [report it](../SECURITY.md).
 
 **Press any key to return to the previous screen.**
 
