@@ -262,13 +262,13 @@ The VM/system will fall through to the next `BootOrder` entry. You can still boo
 sudo efibootmgr | grep LamBoot
 sudo efibootmgr -B -b <HEX>   # e.g., -b 0003
 
+# Remove pending MOK import (if any)
+sudo mokutil --revoke-import
+# or, if already enrolled (needs the file, so before the next step):
+sudo mokutil --delete /boot/efi/EFI/LamBoot/db.der
+
 # Remove LamBoot files
 sudo rm -rf /boot/efi/EFI/LamBoot
-
-# Remove pending MOK import (if any)
-sudo mokutil --reset
-# or, if already enrolled:
-sudo mokutil --delete /boot/efi/EFI/LamBoot/db.der
 ```
 
 Reboot. System boots via the original bootloader.
@@ -299,7 +299,7 @@ qm start <VMID>
 
 ```
 sudo mokutil --list-enrolled                    # what's currently enrolled
-sudo mokutil --reset                            # cancel pending imports
+sudo mokutil --revoke-import                    # cancel pending imports
 sudo mokutil --delete <cert.der>                # remove an enrolled cert
                                                 # (requires reboot + MokManager again)
 ```

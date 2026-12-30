@@ -254,7 +254,7 @@ sudo reboot
 **Fix:**
 ```
 # Boot back to Linux via firmware fallback (F12)
-sudo mokutil --reset       # cancel the pending import
+sudo mokutil --revoke-import   # cancel the pending import
 # Then try direct db enrollment (Config 2) instead of MOK (Config 3)
 # Requires firmware-setup access; see docs/SECURE-BOOT-DEPLOYMENT.md §5
 ```
@@ -267,6 +267,12 @@ sudo mokutil --delete /boot/efi/EFI/LamBoot/db.der
 sudo reboot
 # MokManager appears again; select "Delete MOK" and confirm
 ```
+
+Do this before `lamboot-install --remove`, which deletes that file and leaves
+the key enrolled. If LamBoot is already removed, `sudo mokutil --export` writes
+the enrolled keys to files in the current directory. Look for LamBoot's with
+`openssl x509 -inform der -in MOK-0001.der -noout -subject`, and give that file
+to `mokutil --delete`.
 
 ### Everything is hopeless — emergency firmware-level recovery
 
