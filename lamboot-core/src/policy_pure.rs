@@ -55,6 +55,9 @@ pub struct Policy {
     /// over `default_entry` when both are set and `default_pattern`
     /// has at least one match.
     pub default_pattern: Option<String>,
+    /// The `default` line of `loader.conf`, not a key of `policy.toml`. Below
+    /// every choice made in LamBoot.
+    pub loader_conf_default: Option<String>,
     /// Bug 22 / v0.10 — when true, `bls_sort_compare` ignores the
     /// `sort-key` field entirely (skipping both the presence test and
     /// the value comparison) and falls through to version + filename
@@ -80,6 +83,10 @@ pub struct Policy {
     /// SDS-3: native PE loader policy. Default Auto.
     /// Consumed by `boot.rs` to gate native-vs-firmware load path.
     pub loader_native_pe: LoaderNativePeMode,
+    /// How Windows Boot Manager is started. Default Auto.
+    pub windows_start: WindowsStart,
+    /// Whether other disks' ESPs are searched for boot loaders.
+    pub other_disks: bool,
     /// v0.11.0: gates the `diag::append` breadcrumbs throughout the boot
     /// path. Default false (no breadcrumbs written). Set
     /// `[diagnostics] verbose = true` in policy.toml to capture a full
@@ -103,6 +110,96 @@ pub struct Policy {
     /// OS-side `efibootmgr` write. Set `[boot-entry] self_install = false` to opt
     /// out (operators who manage firmware boot order externally).
     pub self_install_boot_entry: bool,
+    /// `[menu] editor`: when the menu lets the operator edit a Linux entry's
+    /// command line for one start.
+    pub editor: EditorRule,
+    /// `[menu] snapshots`: whether the menu offers the btrfs snapshots of the
+    /// installed system. Default true.
+    pub snapshots: bool,
+    /// `[menu] console_mode = "native"`: the resolution the display's EDID
+    /// prefers, for the menu and on to the OS. Default false.
+    pub native_resolution: bool,
+}
+
+/// When the menu's command line editor is offered.
+///
+/// An ESP policy may say `always`: whoever can write `policy.toml` can already
+/// put any command line in a boot entry there, under Secure Boot too, so the
+/// setting hands that person nothing. It does let whoever sits at the console
+/// do the same, which is why the default withholds it under Secure Boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorRule {
+    Off,
+    WithoutSecureBoot,
+    Always,
+}
+
+impl EditorRule {
+    /// A value that isn't recognized turns the editor off: the person who wrote
+    /// it meant to restrict or allow something, and only off is safe for both.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "without-secure-boot" => Self::WithoutSecureBoot,
+            "always" => Self::Always,
+            "off" => Self::Off,
+            other => {
+                log::warn!(
+                    "policy.toml [menu].editor = {other:?} not recognized \
+                     (valid: \"off\" | \"without-secure-boot\" | \"always\"); the editor is off"
+                );
+                Self::Off
+            }
+        }
+    }
+
+    /// Why an entry of this kind can't be edited, or `None` when it can.
+    ///
+    /// A UKI's stub ignores a command line passed to it under Secure Boot, so
+    /// `always` doesn't offer the editor there.
+    pub fn refusal(self, secure_boot: bool, target: EditTarget) -> Option<EditRefusal> {
+        match (self, target) {
+            (_, EditTarget::Other) => Some(EditRefusal::NotLinux),
+            (Self::Off, _) => Some(EditRefusal::PolicyOff),
+            (_, EditTarget::Uki) if secure_boot => Some(EditRefusal::UkiUnderSecureBoot),
+            (Self::WithoutSecureBoot, _) if secure_boot => Some(EditRefusal::SecureBoot),
+            _ => None,
+        }
+    }
+}
+
+/// What the editor needs to know about an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditTarget {
+    /// A kernel LamBoot passes the command line to
+    Linux,
+    Uki,
+    /// Another loader, a tool or an ISO
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditRefusal {
+    NotLinux,
+    /// Such as an entry that needs an add-on; the menu decides this itself
+    CannotStart,
+    PolicyOff,
+    SecureBoot,
+    UkiUnderSecureBoot,
+}
+
+impl EditRefusal {
+    /// The one line the menu shows.
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::NotLinux => "This entry has no command line to edit.",
+            Self::CannotStart => "This entry can't start, so there's nothing to edit.",
+            Self::PolicyOff => "Editing is off (policy.toml [menu] editor).",
+            Self::SecureBoot => "Editing is off under Secure Boot (policy.toml [menu] editor).",
+            Self::UkiUnderSecureBoot => {
+                "Secure Boot is on: This UKI's stub ignores a changed command line."
+            }
+        }
+    }
 }
 
 /// Legacy UEFI-filesystem-driver load policy (SDS-6).
@@ -145,6 +242,43 @@ impl DriversLegacyMode {
                 );
                 Self::Auto
             }
+        }
+    }
+}
+
+/// How Windows Boot Manager is started (`[loader] windows_start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsStart {
+    /// By the firmware when there's a TPM, so that BitLocker finds the
+    /// measurements it was set up with; directly otherwise.
+    Auto,
+    /// Always by the firmware, through `BootNext` and a restart
+    BootNext,
+    /// Always directly
+    Direct,
+}
+
+impl WindowsStart {
+    pub fn parse(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "bootnext" => Self::BootNext,
+            "direct" => Self::Direct,
+            other => {
+                log::warn!(
+                    "policy.toml [loader].windows_start = {other:?} not recognized \
+                     (valid: \"auto\" | \"bootnext\" | \"direct\"); defaulting to \"auto\""
+                );
+                Self::Auto
+            }
+        }
+    }
+
+    pub fn by_firmware(self, has_tpm: bool) -> bool {
+        match self {
+            Self::Auto => has_tpm,
+            Self::BootNext => true,
+            Self::Direct => false,
         }
     }
 }
@@ -208,6 +342,7 @@ impl Default for Policy {
             default_timeout_ms: DEFAULT_TIMEOUT_MS,
             default_entry: None,
             default_pattern: None,
+            loader_conf_default: None,
             bls_ignore_sort_key: false,
             // SB-required stays opt-in since SB-off is a valid homelab
             // posture; measured_boot defaults on because it's free
@@ -223,10 +358,15 @@ impl Default for Policy {
             modules_enabled: true,
             drivers_legacy: DriversLegacyMode::Auto,
             loader_native_pe: LoaderNativePeMode::Auto,
+            windows_start: WindowsStart::Auto,
+            other_disks: true,
             diagnostics_verbose: false,
             iso_enabled: false,
             iso_optical_enabled: false,
             self_install_boot_entry: true,
+            editor: EditorRule::WithoutSecureBoot,
+            snapshots: true,
+            native_resolution: false,
         }
     }
 }
@@ -441,6 +581,14 @@ fn apply_config_value(policy: &mut Policy, qualified_key: &str, raw_value: &str)
             policy.loader_native_pe = LoaderNativePeMode::parse(value);
         }
 
+        "loader.windows_start" => {
+            policy.windows_start = WindowsStart::parse(value);
+        }
+
+        "discovery.other_disks" => {
+            policy.other_disks = value != "false";
+        }
+
         // [diagnostics] section — v0.11.0
         "diagnostics.verbose" => {
             policy.diagnostics_verbose = value == "true";
@@ -455,6 +603,24 @@ fn apply_config_value(policy: &mut Policy, qualified_key: &str, raw_value: &str)
         // literal `false` disables it, so a malformed value fails safe to on.
         "boot-entry.self_install" => {
             policy.self_install_boot_entry = value != "false";
+        }
+        // Only the literal `false` turns it off, as with `self_install`.
+        "menu.snapshots" => {
+            policy.snapshots = value != "false";
+        }
+        "menu.console_mode" => match value {
+            "native" => policy.native_resolution = true,
+            "keep" => policy.native_resolution = false,
+            other => {
+                log::warn!(
+                    "policy.toml [menu].console_mode = {other:?} not recognized \
+                     (valid: \"keep\" | \"native\"); the mode is kept"
+                );
+                policy.native_resolution = false;
+            }
+        },
+        "menu.editor" => {
+            policy.editor = EditorRule::parse(value);
         }
         _ => {
             log::debug!("Unknown config key: {qualified_key}");
@@ -478,6 +644,18 @@ pub fn parse_toml_array(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect()
+}
+
+/// The entry a `loader.conf` names as its default: The last `default` line, as
+/// in systemd-boot. `@saved` and other `@` words name no entry.
+pub fn loader_conf_default(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.trim().split_once(char::is_whitespace))
+        .filter(|(key, _)| *key == "default")
+        .map(|(_, value)| value.trim())
+        .next_back()
+        .filter(|value| !value.is_empty() && !value.starts_with('@'))
+        .map(String::from)
 }
 
 /// Match a path against a pattern in which `*` stands for any run of

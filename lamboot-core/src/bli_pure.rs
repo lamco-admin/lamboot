@@ -16,7 +16,12 @@
     reason = "host tests need pub; lamboot-core treats items as crate-internal"
 )]
 
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
+
+use crate::{
+    bls_parse::split_boot_counter, default_pick_pure::without_suffix,
+    uki_entries_pure::UkiProfileEntry,
+};
 
 /// `LoaderFeatures` bits, as numbered in the Boot Loader Interface.
 pub const FEATURE_CONFIG_TIMEOUT: u64 = 1 << 0;
@@ -25,27 +30,72 @@ pub const FEATURE_ENTRY_DEFAULT: u64 = 1 << 2;
 pub const FEATURE_ENTRY_ONE_SHOT: u64 = 1 << 3;
 pub const FEATURE_BOOT_COUNTING: u64 = 1 << 4;
 pub const FEATURE_XBOOTLDR: u64 = 1 << 5;
+pub const FEATURE_RANDOM_SEED: u64 = 1 << 6;
 pub const FEATURE_SORT_KEY: u64 = 1 << 8;
+pub const FEATURE_SAVED_ENTRY: u64 = 1 << 9;
 pub const FEATURE_RETAIN_SHIM: u64 = 1 << 12;
+pub const FEATURE_MULTI_PROFILE_UKI: u64 = 1 << 14;
+pub const FEATURE_TYPE1_UKI: u64 = 1 << 16;
 pub const FEATURE_TPM2_ACTIVE_PCR_BANKS: u64 = 1 << 18;
 pub const FEATURE_ENTRY_PREFERRED: u64 = 1 << 19;
+pub const FEATURE_KEYBOARD_LAYOUT: u64 = 1 << 20;
+pub const FEATURE_SMBIOS_MEASURED: u64 = 1 << 21;
+pub const FEATURE_FACTORY_RESET: u64 = 1 << 22;
+pub const FEATURE_ENTRY_ADDONS: u64 = 1 << 24;
 
 /// What LamBoot honours or provides. Only bits LamBoot actually implements:
 /// `systemctl reboot --boot-loader-entry=` and `bootctl` trust these.
-/// Not claimed: random seed (6), drop-in drivers (7), `@saved` (9),
-/// devicetree (10), Secure Boot key enrollment (11), `menu-disabled` (13,
-/// LamBoot always lets a key interrupt), multi-profile UKIs (14), network boot
-/// (15, 17), the `uki` BLS field (16), keyboard layout (20), SMBIOS (21).
+/// Not claimed: drop-in drivers (7), devicetree (10), Secure Boot key
+/// enrollment (11), `menu-disabled` (13, LamBoot always lets a key interrupt),
+/// network boot (15, 17), fwupd (23), `efi-next-boot` (25). The keyboard layout
+/// (20) and SMBIOS (21) bits depend on the machine: [`features`] adds them.
 pub const LAMBOOT_FEATURES: u64 = FEATURE_CONFIG_TIMEOUT
     | FEATURE_CONFIG_TIMEOUT_ONE_SHOT
     | FEATURE_ENTRY_DEFAULT
     | FEATURE_ENTRY_ONE_SHOT
     | FEATURE_BOOT_COUNTING
     | FEATURE_XBOOTLDR
+    | FEATURE_RANDOM_SEED
     | FEATURE_SORT_KEY
+    | FEATURE_SAVED_ENTRY
     | FEATURE_RETAIN_SHIM
+    | FEATURE_MULTI_PROFILE_UKI
+    | FEATURE_TYPE1_UKI
     | FEATURE_TPM2_ACTIVE_PCR_BANKS
-    | FEATURE_ENTRY_PREFERRED;
+    | FEATURE_ENTRY_PREFERRED
+    | FEATURE_FACTORY_RESET
+    | FEATURE_ENTRY_ADDONS;
+
+/// `LoaderFeatures` for this boot: two features are claimed only when the
+/// firmware gave a keyboard layout, and when SMBIOS is measured.
+pub fn features(keyboard_layout: bool, smbios_measured: bool) -> u64 {
+    let mut bits = LAMBOOT_FEATURES;
+    if keyboard_layout {
+        bits |= FEATURE_KEYBOARD_LAYOUT;
+    }
+    if smbios_measured {
+        bits |= FEATURE_SMBIOS_MEASURED;
+    }
+    bits
+}
+
+/// The one variable under systemd's own vendor GUID that a factory reset keeps,
+/// because the OS reads it on the next boot to reset its partitions.
+pub const FACTORY_RESET_KEEPS: &str = "FactoryResetRequest";
+
+/// A boolean as systemd spells them.
+pub fn parse_boolean(s: &str) -> Option<bool> {
+    const YES: [&str; 6] = ["1", "yes", "y", "true", "t", "on"];
+    const NO: [&str; 6] = ["0", "no", "n", "false", "f", "off"];
+    let is = |words: &[&str]| words.iter().any(|w| s.eq_ignore_ascii_case(w));
+    if is(&YES) {
+        Some(true)
+    } else if is(&NO) {
+        Some(false)
+    } else {
+        None
+    }
+}
 
 /// A `LoaderConfigTimeout` / `LoaderConfigTimeoutOneShot` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,25 +143,32 @@ pub fn timeout_ms(req: TimeoutRequest, one_shot: bool) -> u32 {
     }
 }
 
-/// The interface's identifier for a LamBoot entry.
-///
-/// A BLS Type #1 entry is named by its file name without `.conf` (LamBoot's
-/// internal id is that with a `bls-` prefix); a Type #2 UKI by its file name
-/// without `.efi` (`uki_stem`). Everything LamBoot found on its own gets the
-/// `auto-` prefix the spec asks for, with `windows` as the spec spells it.
-pub fn bli_id(internal_id: &str, uki_stem: Option<&str>) -> String {
-    if let Some(stem) = uki_stem {
-        return String::from(stem);
+/// The interface's identifier for a LamBoot entry that isn't a file of its
+/// own: what LamBoot found by itself gets the `auto-` prefix the spec asks
+/// for, with `windows` as the spec spells it.
+pub fn auto_id(internal_id: &str) -> String {
+    let id = internal_id.to_lowercase();
+    if id.starts_with("auto-") {
+        id
+    } else {
+        format!("auto-{id}")
     }
-    if let Some(name) = internal_id.strip_prefix("bls-") {
-        return String::from(name);
-    }
-    if internal_id.starts_with("auto-") {
-        return String::from(internal_id);
-    }
-    let mut id = String::from("auto-");
-    id.push_str(internal_id);
-    id
+}
+
+/// The identifier of a `.conf` entry, as systemd-boot builds it: the file name
+/// in lower case, with `.conf` and without the boot counter.
+pub fn conf_id(filename: &str) -> String {
+    let stem = match filename.len().checked_sub(5) {
+        Some(cut) if filename.is_char_boundary(cut) => {
+            if filename[cut..].eq_ignore_ascii_case(".conf") {
+                &filename[..cut]
+            } else {
+                filename
+            }
+        }
+        _ => filename,
+    };
+    format!("{}.conf", split_boot_counter(stem).0.to_lowercase())
 }
 
 /// File name without directory or `.efi` suffix, for a UKI's identifier.
@@ -120,6 +177,22 @@ pub fn uki_stem(path: &str) -> &str {
     name.strip_suffix(".efi")
         .or_else(|| name.strip_suffix(".EFI"))
         .unwrap_or(name)
+}
+
+/// The interface identifier of a UKI entry, as systemd-boot builds it: the
+/// file name in lower case with `.efi`, and `@<profile>` for every profile
+/// after the first.
+///
+/// The boot counter isn't part of it (`foo+3.efi` is `foo.efi`), so the id the
+/// OS reads from `LoaderEntries` and `LoaderEntrySelected` survives each
+/// boot-counting rename.
+pub(crate) fn uki_entry_id(path: &str, profile: Option<&UkiProfileEntry>) -> String {
+    let stem = crate::uki_entries_pure::split_uki_stem(uki_stem(path)).0;
+    let id = match profile {
+        Some(profile) if profile.selector > 0 => format!("{stem}.efi@{}", profile.label),
+        _ => format!("{stem}.efi"),
+    };
+    id.to_lowercase()
 }
 
 /// Whether a boot-counted BLS file name says the entry has no tries left
@@ -142,6 +215,7 @@ pub fn boot_count_exhausted(bls_filename: &str) -> bool {
 /// Which OS request chose the entry, for the trust log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickedBy {
+    SystemFailure,
     OneShot,
     Preferred,
     Default,
@@ -150,6 +224,7 @@ pub enum PickedBy {
 impl PickedBy {
     pub fn variable(self) -> &'static str {
         match self {
+            Self::SystemFailure => "LoaderEntrySysFail",
             Self::OneShot => "LoaderEntryOneShot",
             Self::Preferred => "LoaderEntryPreferred",
             Self::Default => "LoaderEntryDefault",
@@ -157,28 +232,76 @@ impl PickedBy {
     }
 }
 
-/// The entry the OS asked for, in the interface's order: a one-shot request
+/// Entries that a request passes over, flagged by menu position.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SetAside<'a> {
+    /// Out of boot-counting tries: `LoaderEntryPreferred` skips these
+    pub exhausted: &'a [bool],
+    /// Can't start: every request skips these
+    pub refused: &'a [bool],
+}
+
+/// The requests for an entry that apply to this boot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Requests<'a> {
+    /// `LoaderEntrySysFail`, set only when a system failure was found
+    pub system_failure: Option<&'a str>,
+    pub one_shot: Option<&'a str>,
+    pub preferred: Option<&'a str>,
+    pub default: Option<&'a str>,
+}
+
+/// The entry the OS asked for, in the interface's order: the system failure
+/// entry after a failure, as systemd-boot does it, over a one-shot request
 /// over the preferred entry (which skips entries out of boot-count tries) over
 /// the default. Each request may be a glob (`*`, `?`), and the first entry in
-/// menu order that matches wins, as in systemd-boot. A request matches an
-/// entry by its interface identifier (`ids`) or by LamBoot's own id
-/// (`own_ids`, such as `bls-fedora-6.17`), so tools that learned the old
-/// `LoaderEntrySelected` value keep working.
+/// menu order that matches wins, as in systemd-boot, without regard to case.
+///
+/// A request matches an entry by its published identifier (`ids`). Only when
+/// none has the name does it match that identifier without `.conf` or `.efi`,
+/// which LamBoot published before, or LamBoot's own id (`own_ids`, such as
+/// `bls-fedora-6.17`); and only then an alias (`aliases`: a UKI's UUID or file
+/// name).
 pub fn pick_entry(
     ids: &[String],
     own_ids: &[String],
-    exhausted: &[bool],
-    one_shot: Option<&str>,
-    preferred: Option<&str>,
-    default: Option<&str>,
+    aliases: &[Vec<String>],
+    aside: SetAside<'_>,
+    requests: Requests<'_>,
 ) -> Option<(usize, PickedBy)> {
     let first = |pattern: &str, skip_exhausted: bool| {
-        (0..ids.len()).find(|&i| {
-            let named = glob_match(pattern, &ids[i])
-                || own_ids.get(i).is_some_and(|own| glob_match(pattern, own));
-            named && !(skip_exhausted && exhausted.get(i).copied().unwrap_or(false))
-        })
+        let pattern = pattern.to_lowercase();
+        let matches = |name: &str| glob_match(&pattern, &name.to_lowercase());
+        let usable = |i: &usize| {
+            let set = |flags: &[bool]| flags.get(*i).copied().unwrap_or(false);
+            !(set(aside.refused) || skip_exhausted && set(aside.exhausted))
+        };
+        let find =
+            |named: &dyn Fn(usize) -> bool| (0..ids.len()).filter(usable).find(|&i| named(i));
+        find(&|i| matches(&ids[i]))
+            .or_else(|| {
+                find(&|i| {
+                    matches(&without_suffix(&ids[i]))
+                        || own_ids.get(i).is_some_and(|own| matches(own))
+                })
+            })
+            .or_else(|| {
+                find(&|i| {
+                    aliases
+                        .get(i)
+                        .is_some_and(|names| names.iter().any(|a| matches(a)))
+                })
+            })
     };
+    let Requests {
+        system_failure,
+        one_shot,
+        preferred,
+        default,
+    } = requests;
+    if let Some(i) = system_failure.and_then(|p| first(p, false)) {
+        return Some((i, PickedBy::SystemFailure));
+    }
     if let Some(i) = one_shot.and_then(|p| first(p, false)) {
         return Some((i, PickedBy::OneShot));
     }
@@ -188,6 +311,39 @@ pub fn pick_entry(
     default
         .and_then(|p| first(p, false))
         .map(|i| (i, PickedBy::Default))
+}
+
+/// The entry name that stands for "the one booted last".
+pub const SAVED_ENTRY: &str = "@saved";
+
+/// What to do with `LoaderEntryLastBooted` when `booted` is about to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastBooted {
+    Keep,
+    Store,
+    Remove,
+}
+
+/// As systemd-boot does: the variable exists only while the default or the
+/// preferred entry is `@saved`, and a one-shot boot leaves it alone.
+pub fn last_booted(
+    one_shot: Option<&str>,
+    preferred: Option<&str>,
+    default: Option<&str>,
+    saved: Option<&str>,
+    booted: &str,
+) -> LastBooted {
+    let same = |name: Option<&str>| name.is_some_and(|n| n.eq_ignore_ascii_case(booted));
+    let wanted = [preferred, default]
+        .iter()
+        .any(|v| v.is_some_and(|v| v.eq_ignore_ascii_case(SAVED_ENTRY)));
+    match () {
+        () if same(one_shot) => LastBooted::Keep,
+        () if !wanted && saved.is_none() => LastBooted::Keep,
+        () if !wanted => LastBooted::Remove,
+        () if same(saved) => LastBooted::Keep,
+        () => LastBooted::Store,
+    }
 }
 
 /// `*` and `?` glob match over the whole string.

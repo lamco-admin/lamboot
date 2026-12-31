@@ -29,6 +29,11 @@ When you ran `lamboot-install --signed` on a Secure-Boot-enabled system, the scr
 2. Ran `mokutil --import /boot/efi/EFI/LamBoot/db.der`
 3. Prompted you for a one-time enrollment password — **remember this password.** You will type it in MokManager in a few moments.
 4. Staged the pending import in `MokNew` (a UEFI variable that shim reads at next boot)
+5. Set MokManager to wait for a key at that boot (`mokutil --timeout -1`)
+
+It also puts a copy of the certificate at the top of the ESP as
+`lamboot-certificate.der`, which is the file to pick if you ever have to enroll
+it from the disk (§4a).
 
 If any of that didn't happen, see §6 Troubleshooting.
 
@@ -47,6 +52,14 @@ From 0.17.1, an install from Calamares stages the import with the password
 you chose for your account on Calamares' users page. The first boot shows
 MokManager: Enroll the key with that password and continue from §4.
 
+An installation from outside without a password (archinstall, `--root`)
+makes one up at the system's first start. It's shown on the console and to
+everyone logged in, and until the key is enrolled you can read it with
+`sudo cat /var/lib/lamboot/enrollment-password`. Restart, and enroll the
+key with it. If you miss the screen, the next start asks again with the same
+password, three times in all. Once the key is enrolled, LamBoot becomes the
+default by itself.
+
 ---
 
 ## 3. What happens on the next reboot
@@ -59,35 +72,34 @@ sudo reboot
 
 The firmware hands off to shim as usual. Shim reads the pending-import state and, instead of booting the OS, **launches MokManager**.
 
+From 0.18 this one start goes through your distribution's own boot entry, whose
+shim shows the same screen. After the enrollment LamBoot starts your system. Where
+the distribution has no shim entry of its own, or the firmware ignores the request
+for a single start (`BootNext`), LamBoot's own entry shows the screen.
+
 ---
 
 ## 4. MokManager, screen by screen
 
 MokManager is an EFI text-mode application — keyboard-only, blue background, menu-driven. It looks old-fashioned on purpose; that's shim.
 
-### Screen 1 — 10-second timeout
+### Screen 1 — main menu
+
+A blue box titled `Perform MOK management`:
 
 ```
-Press any key to perform MOK management
+Continue boot
+Enroll MOK
+Enroll key from disk
+Enroll hash from disk
 ```
 
-**Press any key within 10 seconds.** If you miss this, the machine continues booting normally and the pending import is cancelled (you'll need to `sudo mokutil --import` again and reboot).
+`Continue boot` is highlighted, so pressing Enter at once drops the request
+(see §4a). **Press Down once to "Enroll MOK" → Enter.**
 
-### Screen 2 — main menu
-
-```
-Shim UEFI key management
-
-  Continue boot
-  Enroll MOK
-  Enroll key from disk
-  Enroll hash from disk
-
-Use the arrow keys to move up and down,
-use Enter to select.
-```
-
-**Use arrow keys → "Enroll MOK" → press Enter.**
+With a `mokutil` too old to set the timeout, a screen titled `Shim UEFI key
+management` comes first: `Press any key to perform MOK management`, `Booting in
+10 seconds`. Press a key before it runs out, or see §4a.
 
 ### Screen 3 — view key list
 
@@ -140,7 +152,52 @@ Reboot
 Continue
 ```
 
-**Select "Reboot" → Enter.** The machine restarts and, on this reboot, shim now trusts LamBoot and hands off to it normally.
+**Select "Reboot" → Enter.** Shim trusts LamBoot from now on, and LamBoot starts your system.
+
+---
+
+## 4a. If the prompt was missed or you chose Continue boot
+
+The request is gone: shim deletes it as soon as MokManager starts, also when
+the countdown runs out or the machine is switched off at that screen.
+
+**From 0.18 your system starts as before**, now and at the next starts, through your
+distribution's loader. LamBoot isn't in use then. To try again, run `sudo lamboot-install --update`, choose a
+password and restart.
+
+The rest of this section is for a machine where LamBoot is the only loader or its
+own entry showed the screen, and for enrolling without a password. Shim
+then doesn't trust LamBoot, and every start of LamBoot's entry goes like this
+until the certificate is enrolled. You don't need live media or a password.
+If another loader starts first by now (see the end of this section), choose
+`LamBoot` in the firmware's boot menu to get here.
+
+1. A blue box, `ERROR`, `Verification failed: (0x1A) Security Violation`, with
+   one button, `OK`. It waits as long as it takes. **Press Enter.**
+2. `Shim UEFI key management`, `Press any key to perform MOK management`,
+   counting down from 10. **Press a key.**
+3. `Perform MOK management`. Choose **Enroll key from disk**.
+4. `Select Key`, a list of disks. **Choose the EFI system partition** (usually
+   the only one; it shows the partition's label if it has one).
+5. The top of the partition. Choose **`lamboot-certificate.der`**. (An install
+   without it has the same certificate as `EFI/` → `LamBoot/` → `db.der`.)
+6. `View key 0` / `Continue`. Choose **Continue**.
+7. `Enroll the key(s)?` starts on `No`. Choose **Yes**.
+8. Choose **Reboot**. LamBoot starts. If another loader had been put first, that
+   one starts once more, and LamBoot from the next start on.
+
+If nobody presses a key at step 2, the same `ERROR` box comes once more. After
+Enter, the firmware goes on to its next boot entry: with another loader
+installed, that one starts. With LamBoot as the only loader the firmware
+reports nothing to boot; switch off and on and begin again at step 1.
+
+Don't choose `Reset MOK` if the menu offers it (it does on the start after the
+machine was switched off at MokManager): it removes every enrolled key.
+
+On a Debian-family or systemd system where LamBoot was made the default beside
+another loader, the BootOrder guard notices on the next successful start that
+the request is gone, puts the loader that did start first, and moves LamBoot
+back to the front once the certificate is enrolled.
 
 ---
 
@@ -181,7 +238,7 @@ sudo mokutil --import /boot/efi/EFI/LamBoot/db.der
 sudo reboot
 ```
 
-**Second-most likely:** you missed the 10-second "press any key" window on the first reboot. Same fix.
+**Second-most likely:** the prompt was missed, or `Continue boot` was chosen. Same fix, or enroll from the disk (§4a).
 
 **Also check** that `mmx64.efi` is in LamBoot's directory on the ESP. Shim
 starts MokManager from its own directory; see the next entry.
@@ -268,11 +325,8 @@ sudo reboot
 # MokManager appears again; select "Delete MOK" and confirm
 ```
 
-Do this before `lamboot-install --remove`, which deletes that file and leaves
-the key enrolled. If LamBoot is already removed, `sudo mokutil --export` writes
-the enrolled keys to files in the current directory. Look for LamBoot's with
-`openssl x509 -inform der -in MOK-0001.der -noout -subject`, and give that file
-to `mokutil --delete`.
+After `lamboot-install --remove` that file is gone. The command it prints at the
+end names a copy it kept in `/var/tmp`.
 
 ### Everything is hopeless — emergency firmware-level recovery
 

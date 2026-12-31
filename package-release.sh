@@ -4,6 +4,8 @@
 # Outputs:
 #   dist/lamboot-<VERSION>-<ARCH>.tar.gz
 #   dist/lamboot-<VERSION>-<ARCH>.tar.gz.sha256
+#   dist/lamboot-<VERSION>-<ARCH>.spdx.json   component list, also in the tarball
+#   dist/lamboot-<VERSION>-<ARCH>.cdx.json    the same as CycloneDX
 #
 # Prerequisites:
 #   - ./build.sh completed (signed + unsigned binaries present in dist/)
@@ -14,10 +16,15 @@
 set -euo pipefail
 
 # The tree this script sits in is the tree that gets packaged. It used to name
-# /home/greg/lamboot-dev throughout, so a run from a worktree or another
+# one checkout's path throughout, so a run from a worktree or another
 # checkout quietly packaged the main checkout's files.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
+
+# One date for everything that records one, so the same dist/ packages to the
+# same tarball (docs/REPRODUCIBLE-BUILDS.md).
+. tools/repro-env.sh
+repro_env .
 
 VERSION=$(awk -F'"' '/^version/ {print $2; exit}' Cargo.toml)
 # x86_64 unless --arch aarch64. Each architecture gets its own tarball: the
@@ -42,6 +49,7 @@ echo "══ Packaging LamBoot v${VERSION} (${ARCH}) ══"
 # Sanity checks
 REQUIRED=(
     "dist/EFI/LamBoot/${LOADER}.efi"
+    dist/rustc-version
     "dist/EFI/LamBoot/${LOADER}-signed.efi"
     dist/EFI/LamBoot/db.der
     dist/EFI/LamBoot/modules/manifest.toml
@@ -51,9 +59,11 @@ REQUIRED=(
     dist/pacman-hooks/95-lamboot.hook
     dist/apt-hooks/99lamboot-bootorder-guard
     dist/systemd/lamboot-bootorder-guard.service
+    dist/systemd/lamboot-update.service
     tools/lamboot-install
     tools/lamboot-bootorder-guard
     tools/lamboot-trust-rotate
+    tools/lamboot-pcrlock
     tools/lamboot-inspect-alternative
     lib/esp-deploy.sh
     CHANGELOG.md
@@ -106,6 +116,7 @@ cp -a "$REPO_ROOT/tools/lamboot-install" ./lamboot-install
 cp -a "$REPO_ROOT/tools/lamboot-kernel-hook" ./lamboot-kernel-hook
 cp -a "$REPO_ROOT/tools/lamboot-bootorder-guard" ./lamboot-bootorder-guard
 cp -a "$REPO_ROOT/tools/lamboot-trust-rotate" ./lamboot-trust-rotate
+cp -a "$REPO_ROOT/tools/lamboot-pcrlock" ./lamboot-pcrlock
 cp -a "$REPO_ROOT/tools/lamboot-inspect-alternative" ./lamboot-inspect-alternative
 cp -a "$REPO_ROOT/tools/lamboot-monitor.py" ./lamboot-monitor.py
 # v0.11.13 — Proxmox-host runtime metrics sampler
@@ -133,6 +144,9 @@ mkdir -p man/man8
 "$REPO_ROOT/tools/help-to-man" "$REPO_ROOT/tools/lamboot-install" \
     lamboot-install 8 "$VERSION" "install, update or remove the LamBoot UEFI bootloader" \
     ./man/man8/lamboot-install.8
+"$REPO_ROOT/tools/help-to-man" "$REPO_ROOT/tools/lamboot-pcrlock" \
+    lamboot-pcrlock 8 "$VERSION" "write the systemd-pcrlock component files for LamBoot" \
+    ./man/man8/lamboot-pcrlock.8
 cp -a "$REPO_ROOT/tools/man/lamboot-sign.1" ./man/man1/lamboot-sign.1
 cp -a "$REPO_ROOT/tools/completions/lamboot-inspect.bash" ./completions/lamboot-inspect.bash
 cp -a "$REPO_ROOT/tools/completions/_lamboot-inspect" ./completions/_lamboot-inspect
@@ -184,7 +198,11 @@ mkdir -p systemd
 cp -a "$REPO_ROOT/dist/systemd"/* systemd/ 2>/dev/null || true
 
 # No builder's home directory in the shipped loader (build.sh remaps them).
-if strings -a "$REPO_ROOT/dist/EFI/LamBoot/${LOADER}-signed.efi" | grep -q -E '/home/|/root/'; then
+# Looks for what a build path looks like, not for any "/root/": The loader
+# holds btrfs snapshot paths such as /.snapshots/root/.
+if strings -a "$REPO_ROOT/dist/EFI/LamBoot/${LOADER}-signed.efi" | grep -q -F \
+        -e "$REPO_ROOT/" -e "${CARGO_HOME:-$HOME/.cargo}/" -e "${RUSTUP_HOME:-$HOME/.rustup}/" ||
+   strings -a "$REPO_ROOT/dist/EFI/LamBoot/${LOADER}-signed.efi" | grep -q -E '/(home/[^/ ]+|root)/\.(cargo|rustup)/'; then
     echo "ABORT: ${LOADER}-signed.efi embeds build-machine paths; build with ./build.sh" >&2
     exit 1
 fi
@@ -206,7 +224,7 @@ done
 # packaging/installers/archinstall/ and packaging/aur/lamboot/
 # 95-lamboot.hook). Before v0.11.15 the tarball did not stage these
 # and the AUR build would have failed on those install -Dm0644 lines.
-mkdir -p packaging/installers/archinstall packaging/installers/calamares packaging/installers/opensuse
+mkdir -p packaging/installers/archinstall packaging/installers/calamares packaging/installers/opensuse packaging/installers/proxmox
 mkdir -p packaging/aur/lamboot
 
 cp -a "$REPO_ROOT/packaging/installers/archinstall/." \
@@ -215,6 +233,9 @@ cp -a "$REPO_ROOT/packaging/installers/calamares/." \
     packaging/installers/calamares/ 2>/dev/null || true
 cp -a "$REPO_ROOT/packaging/installers/opensuse/." \
     packaging/installers/opensuse/ 2>/dev/null || true
+# Not the whole directory: The lab plan stays out of the public tarball.
+cp -a "$REPO_ROOT"/packaging/installers/proxmox/{lamboot-first-boot.sh,answer-example.toml} \
+    packaging/installers/proxmox/ 2>/dev/null || true
 cp -a "$REPO_ROOT/packaging/aur/lamboot-bin/95-lamboot.hook" \
     packaging/aur/lamboot/95-lamboot.hook 2>/dev/null || true
 
@@ -251,17 +272,21 @@ TARBALL_DOCS=(
     OVMF-VARS-PROXMOX.md
     PROXMOX-GUIDE.md
     PROXMOX-GUEST-INTEGRATION-LAYER.md
+    PROXMOX-AUTOMATED-INSTALL.md
     KEY-GENERATION.md
     INSTALL-REFERENCE.md
     CONFIGURATION-GUIDE.md
     TROUBLESHOOTING-GUIDE.md
     USER-GUIDE.md
+    UBUNTU-BOOT-GUIDE.md
     DEVELOPER-GUIDE.md
     DIAGNOSTIC-MODULES.md
     ARCHITECTURE.md
     ARCHITECTURE-LAYERS.md
     LAMBOOT-TOOLS-OVERVIEW.md
     LAMBOOT-INSPECT.md
+    PCRLOCK-GUIDE.md
+    REPRODUCIBLE-BUILDS.md
 )
 declare -A _ALLOWED_DOC=()
 for _d in "${TARBALL_DOCS[@]}"; do _ALLOWED_DOC["$_d"]=1; done
@@ -453,9 +478,16 @@ find . -name '__pycache__' -type d -prune -exec rm -rf {} +
 find . -name '.pytest_cache' -type d -prune -exec rm -rf {} +
 find . -name '*.pyc' -delete
 
+# What the programs are made of, taken from this checkout's Cargo.lock for the
+# binaries in the staging tree. tools/verify-reproducible.sh checks both.
+echo "══ Writing the component list ══"
+SBOM_NAME="lamboot-${VERSION}-${ARCH}"
+"$REPO_ROOT/tools/gen-sbom.py" --tree . --arch "$ARCH" \
+    --spdx "./${SBOM_NAME}.spdx.json" --cyclonedx "./${SBOM_NAME}.cdx.json"
+
 # Checksum manifest for reproducibility
 echo "══ Writing manifest ══"
-find . -type f ! -name MANIFEST.sha256 | sort | xargs sha256sum > MANIFEST.sha256
+find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > MANIFEST.sha256
 echo "✓ MANIFEST.sha256 ($(wc -l < MANIFEST.sha256) files)"
 
 # Tar it
@@ -464,7 +496,12 @@ ABSOLUTE_OUTPUT="$REPO_ROOT/$OUTPUT_DIR"
 mkdir -p "$ABSOLUTE_OUTPUT"
 echo
 echo "══ Creating tarball ══"
-tar czf "${ABSOLUTE_OUTPUT}/${TARBALL_NAME}" "lamboot-${VERSION}/"
+# File order, owners, times and modes come from nothing on this machine, and
+# gzip records no name or time.
+tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner \
+    --mtime="@${SOURCE_DATE_EPOCH}" --mode='u+rwX,go+rX,go-w' \
+    -cf - "lamboot-${VERSION}/" | gzip -n > "${ABSOLUTE_OUTPUT}/${TARBALL_NAME}"
+cp "lamboot-${VERSION}/${SBOM_NAME}.spdx.json" "lamboot-${VERSION}/${SBOM_NAME}.cdx.json" "${ABSOLUTE_OUTPUT}/"
 ls -la "${ABSOLUTE_OUTPUT}/${TARBALL_NAME}"
 
 # SHA256 — emit with bare filename only (not the full build-host path).

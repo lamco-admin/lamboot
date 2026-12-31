@@ -41,8 +41,6 @@ The two paths that work under SB:
 
 Mixing the two — e.g. enrolling to MOK only and expecting LamBoot to boot directly — silently fails by falling back to a different Boot#### entry. Diagnose with `efibootmgr` post-boot: `BootCurrent` will not match LamBoot's Boot####.
 
-This pitfall was observed in testing on Fedora: `virt-fw-vars --add-mok` alone left LamBoot un-bootable directly under SB; adding `--add-db` for the same cert fixed it.
-
 ---
 
 ## 2. When to use this
@@ -65,20 +63,22 @@ Both configs require a signed LamBoot binary; the difference is in how the firmw
 ## 3. Prerequisites
 
 **On the Proxmox host:**
-- Proxmox VE 7.x or 8.x (tested on 8.x)
+- Proxmox VE 8 or 9
 - Root shell access
 - The target VM exists and is shut down
 - Target VM uses `bios: ovmf` and has an `efidisk0` (Secure Boot must be configured in advance if you want SB enforcement)
 
 **Files you need on the Proxmox host:**
-- `OVMF_VARS_lamboot.fd` from your LamBoot release tarball (or `dist/OVMF_VARS_lamboot.fd` from the dev tree)
+- `OVMF_VARS_lamboot.fd` from your LamBoot release tarball (or `dist/OVMF_VARS_lamboot.fd` from your own build)
 
 Copy it onto the Proxmox node:
 ```
-scp dist/OVMF_VARS_lamboot.fd root@pve:/var/lib/vz/snippets/
+scp OVMF_VARS_lamboot.fd root@pve:/var/lib/vz/snippets/
 ```
 
 `/var/lib/vz/snippets/` is a convenient location that exists by default on every Proxmox install; any other directory works.
+
+**The short way:** With the `lamboot-toolkit-pve` package, `sudo lamboot-pve-ovmf-vars apply <VMID> --vars FILE` writes the file into a stopped VM's efidisk and keeps a copy of the old content. §4 and §5 are the same by hand.
 
 ---
 
@@ -256,8 +256,8 @@ Rule of thumb: §5 if you have a fleet template you trust; §5a if the VM has be
 VMID=201
 ZFS_DS="rpool/data/vm-${VMID}-disk-1"             # adjust to your pool/disk
 ZVOL="/dev/zvol/${ZFS_DS}"
-CERT="/path/to/keys/db.der"                       # LamBoot signing cert
-GUID="4c414d42-4f4f-5400-0000-000000000001"       # LamBoot vendor GUID
+CERT="/path/to/lamboot-signing.der"               # from the LamBoot release
+GUID="4c414d42-4f4f-5400-0000-000000000002"       # the owner build-ovmf-vars.sh uses
 
 qm shutdown "$VMID"
 
@@ -300,8 +300,8 @@ The right verification is `--extract-certs` followed by `openssl x509`:
 ```bash
 verify_lamboot_cert_in_db() {
     local vars_file="$1"
-    local expected_sha256="$2"     # e.g. "513a22b6f16a5a13aeebb8da1bfb3e96..."
-    local guid="$3"                # e.g. "4c414d42-4f4f-5400-0000-000000000001"
+    local expected_sha256="$2"     # e.g. "c0efc3ac3d447fda03a4c1cca915a275..."
+    local guid="$3"                # e.g. "4c414d42-4f4f-5400-0000-000000000002"
 
     local tmpdir
     tmpdir=$(mktemp -d /tmp/lamboot-verify-XXXXXX)
@@ -420,14 +420,14 @@ Reboot. The firmware checks LamBoot (or shim, which then checks LamBoot) against
 The release tarball ships `OVMF_VARS_lamboot.fd` pre-built. To rebuild it (key rotation, a newer Microsoft dbx, test builds), use `tools/build-ovmf-vars.sh`. It needs virt-firmware 26.10 or later, `openssl`, `curl`, and an OVMF VARS template with a PK enrolled (Debian's `ovmf` package installs `/usr/share/OVMF/OVMF_VARS_4M.ms.fd`). Debian 13's packaged `python3-virt-firmware` is 24.11, which lacks the Option ROM CA 2023; the script names what's missing and stops.
 
 ```
-python3 -m venv /var/tmp/virt-fw-venv
-/var/tmp/virt-fw-venv/bin/pip install 'virt-firmware>=26.10'
+python3 -m venv ~/virt-fw-venv
+~/virt-fw-venv/bin/pip install 'virt-firmware>=26.10'
 
-cd ~/lamboot-dev
-./tools/build-ovmf-vars.sh --cert keys/db.der --output dist/OVMF_VARS_lamboot.fd
+./tools/build-ovmf-vars.sh --cert keys/db.der --output dist/OVMF_VARS_lamboot.fd \
+    --virt-fw-vars ~/virt-fw-venv/bin/virt-fw-vars
 ```
 
-The script looks for virt-fw-vars in `~/.local/bin`, `/var/tmp/virt-fw-venv/bin` and `/tmp/virt-fw-venv/bin` before PATH; pass `--virt-fw-vars PATH` for anywhere else. `--help` lists every option. What it does:
+Without `--virt-fw-vars`, the script looks in `$VIRT_FW_VARS`, `~/.local/bin` and then `PATH`. It never looks in `/tmp` or `/var/tmp`. `--help` lists every option. What it does:
 
 1. Copies the template and keeps its PK. It refuses a template with no PK, since the result wouldn't enforce Secure Boot.
 2. Adds Microsoft Corporation KEK CA 2011 and KEK 2K CA 2023 to `KEK`, and the five Microsoft CAs plus LamBoot's cert to `db`; virt-firmware skips any already there. The Microsoft certificates come from virt-firmware's bundle, or from `--ms-certs DIR`, and are matched by SHA-256 fingerprints pinned in the script. Those were checked against Microsoft's own copies in [`microsoft/secureboot_objects`](https://github.com/microsoft/secureboot_objects) (`PreSignedObjects/KEK` and `PreSignedObjects/DB`).
@@ -525,25 +525,16 @@ Full libvirt coverage: out of scope for this document.
 
 ## 12. Operator tooling — `lamboot-pve-ovmf-vars`
 
-For Proxmox host operators who prefer a subcommand-style UX over invoking
-`build-ovmf-vars.sh` directly, the companion toolkit ships
-`lamboot-pve-ovmf-vars` in the `lamboot-toolkit-pve` RPM subpackage (see
-[`LAMBOOT-TOOLS-OVERVIEW.md`](LAMBOOT-TOOLS-OVERVIEW.md)).
+The `lamboot-toolkit-pve` package ships the same script as
+`lamboot-pve-ovmf-vars` (see
+[`LAMBOOT-TOOLS-OVERVIEW.md`](LAMBOOT-TOOLS-OVERVIEW.md)). Without a verb it
+builds a file as in §7. With a verb and a VMID it works on a VM's efidisk:
 
-`lamboot-pve-ovmf-vars` is **a mirror** of `tools/build-ovmf-vars.sh` in
-this repo — canonical source stays here; the mirror is regenerated at
-toolkit release-build time. Do not edit the mirror directly; edit
-`tools/build-ovmf-vars.sh` here, then re-run the toolkit's mirror script.
+- `list` shows the keys, `export` saves the content to a file
+- `import`, `apply` and `reset` change the efidisk of a stopped VM and save the
+  old content first
 
-Subcommands (from the mirror):
-
-- `build` — build `OVMF_VARS_lamboot.fd` with LamBoot's db cert pre-enrolled
-- `verify` — inspect an existing VARS file for the expected enrollment
-- `show` — print enrolled keys in human-readable form
-
-The tool exists for discoverability in the broader `lamboot-toolkit-pve`
-suite. Operators already running `tools/build-ovmf-vars.sh` from this
-repo's release tarball need not change anything.
+`lamboot-pve-ovmf-vars help <verb>` shows the options.
 
 Tool-level documentation lives with the [`lamboot-tools`](https://github.com/lamco-admin/lamboot-tools)
 repository (OVMF-VARS helper is a sub-component of the PVE setup tooling).

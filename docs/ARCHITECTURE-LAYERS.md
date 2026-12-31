@@ -1,8 +1,8 @@
 # LamBoot Layer Architecture — Authoritative Model
 
-**Version:** 0.17.0
-**Date:** 2026-06-06
-**Audience:** LamBoot developers, architecture reviewers, SDS authors
+**Version:** 0.18.0
+**Date:** 2026-12-30
+**Audience:** LamBoot developers, architecture reviewers
 **Status:** normative — every module declares its layer, and the contract is
 mechanically enforced by `tools/check-layers.py` (run in the pre-commit hook
 and in CI).
@@ -35,7 +35,7 @@ reverse. A module that violates this fails the CI gate.
 ## 2. The eight layers
 
 The map of every module to its layer lives in `tools/layer-map.toml`. The
-layers, low to high:
+layers, low to high, each with its main modules (§7 lists them all):
 
 ### Layer 0 — Platform Introspection
 Pure-read discovery of the environment. No side effects, no trust decisions.
@@ -117,9 +117,10 @@ aggregation; an I/O shell over `discovery_pure`).
    `trust_log_pure`) may be used from any layer — they are written-to/observed
    from above, never read as control state. They are tagged
    `//! Layer: N (cross-cutting)`.
-4. **Pure pairs** — a pure half and its I/O shell at the same layer
+4. **Pure pairs** — a pure half and its I/O shell, normally at the same layer
    (`pe_loader_pure`↔`pe_loader`, `trust_log_pure`↔`trust_log`,
-   `discovery_pure`↔`discovery`) — may reference each other. The pure half is
+   `discovery_pure`↔`discovery`,
+   and `other_esp_pure` at Layer 4 with `esp_loaders` at Layer 7) — may reference each other. The pure half is
    tagged `//! Layer: N (pure)`. (`bls_parse`↔`bls` is *not* such a pair:
    `bls.rs` is genuinely Layer 4, so `bls → bls_parse` is an ordinary downward
    edge.)
@@ -172,18 +173,18 @@ immediately if a dependency points the wrong way.
 
 ## 7. Current module counts and layer totals
 
-68 modules, ~23,400 lines of Rust (lamboot-core). By layer:
+102 modules, about 24,500 lines of Rust without comments and blank lines (lamboot-core). By layer:
 
 | Layer | Name | Modules |
 |---|---|---|
-| 0 | Platform Introspection | acpi, hypervisor, smbios, fw_cfg, fw_cfg_config, secure, sb_classify_pure, input |
-| 1 | Firmware Boundary | security_override, exit_trap, tpm, tpm_pure, firmware_quirks |
-| 2 | Storage & Filesystems | fs_types, read_limit_pure, block_source, fs_backend, fs_backend_{fat,fat_ro,ext4,btrfs,xfs,exfat,zfs,lamfold,lvm,lvm_btrfs,lvm_fat,lvm_dispatch}, fs, fs_shared, fs_writer, initrd |
-| 3 | Parsers & Shared Types | bls_parse, pe_loader_pure, discovery_pure, loopback_cfg, distro_iso, boot_types, uki, pe_loader |
-| 4 | Policy & State | policy, policy_pure, boot_route_pure, sb_reject_pure, autodiscovery, preflight, health, bli, bli_pure, partitions, partition_classify_pure, drivers, boot_entry, boot_entry_pure, bls |
+| 0 | Platform Introspection | acpi, hypervisor, smbios, smbios_measure_pure, edid_pure, keyboard_layout_pure, sysfail_pure, hypervisor_cpuid, hypervisor_pure, fw_cfg, fw_cfg_config, secure, sb_classify_pure, input, terminal_keys_pure |
+| 1 | Firmware Boundary | security_override, exit_trap, tpm, native_mode, firmware_report, tpm_pure, firmware_quirks, image_path_pure |
+| 2 | Storage & Filesystems | fs_types, ext4_claims_pure, lv_open_reason_pure, read_limit_pure, block_source, fs_backend, fs_backend_fat, fs_backend_fat_ro, fs_backend_ext4, fs_backend_btrfs, btrfs_root_pure, fs_backend_xfs, fs_backend_exfat, fs_backend_zfs, fs_backend_lamfold, fs_backend_lvm, fs_backend_lvm_btrfs, fs_backend_lvm_dispatch, fs_backend_lvm_fat, fs, fs_shared, esp_replace_pure, fs_writer, initrd, random_seed_pure |
+| 3 | Parsers & Shared Types | glyph_pure, line_editor_pure, bls_parse, snapshot_pure, default_pick_pure, pe_loader_pure, discovery_pure, loopback_cfg, distro_iso, boot_types, uki, uki_extras_pure, uki_entries_pure, uki_extras, pe_loader |
+| 4 | Policy & State | policy, menu_session, boot_route_pure, sb_reject_pure, autodiscovery, preflight, snapshot_shelf, health, boot_next, other_esp_pure, boot_next_pure, boot_health_pure, bli, random_seed, bli_pure, policy_pure, boot_entry, boot_entry_pure, partitions, partition_classify_pure, lvm_label_probe_pure, md_raid_pure, zfs_label_probe_pure, drivers, bls |
 | 5 | Trust & Audit | trust_log, trust_log_pure, report, bootlog, telemetry, diag, version |
-| 6 | Presentation | gui, console |
-| 7 | Orchestration | boot, discovery, main |
+| 6 | Presentation | gui, console, factory_reset |
+| 7 | Orchestration | esp_loaders, boot, discovery, main |
 
 LamBoot is a medium-sized codebase by bootloader standards (GRUB ~40kLOC of C,
 systemd-boot ~10kLOC of C, rEFInd ~30kLOC of C++) — smaller than GRUB and rEFInd,

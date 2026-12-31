@@ -225,6 +225,22 @@ impl TrustEvent {
     }
 }
 
+impl TrustEvent {
+    /// A btrfs volume whose superblock `total_bytes` exceeds the bytes its
+    /// source holds (a truncated partition or logical volume). Informational:
+    /// LamBoot keeps mounting and reads what exists, so a later failed read
+    /// (`VOLUME_CORRUPTED`) has an explanation in the log.
+    pub fn volume_shorter_than_filesystem(
+        backend: &str,
+        total_bytes: u64,
+        source_bytes: u64,
+    ) -> Self {
+        Self::new("volume_shorter_than_filesystem").with_note(&format!(
+            "backend={backend} total_bytes={total_bytes} source_bytes={source_bytes}"
+        ))
+    }
+}
+
 /// Accumulator for a boot's worth of trust events. Flushed to the log at
 /// key points (after driver loads, before kernel handoff, etc.) so partial
 /// state is captured even if we crash later.
@@ -312,7 +328,7 @@ impl TrustLog {
     /// referenced in trust_log.rs's flush comment, finally landed in
     /// v0.11.0 because the over-rewrite pattern was triggering a
     /// firmware FAT-driver hang after ~14 flushes on real Proxmox
-    /// hosts (observed on pve2 / ASUS G10AJ).
+    /// hosts (observed on an ASUS G10AJ).
     pub fn serialize_pending(&mut self) -> String {
         if self.events.is_empty() {
             return String::new();

@@ -24,14 +24,17 @@ use alloc::{
 
 use uefi::{
     proto::media::{
-        file::{File as _, FileAttribute, FileInfo, FileMode, RegularFile},
+        file::{Directory, File as _, FileAttribute, FileInfo, FileMode, RegularFile},
         fs::SimpleFileSystem,
     },
     CString16, Handle, Status,
 };
 
-use crate::fs_backend::{
-    BackendTag, DirEntry, FileKind, FsBackend, FsError, FsStream, Metadata, Path, Uuid,
+use crate::{
+    esp_replace_pure::{replace_file, ReplaceOps},
+    fs_backend::{
+        BackendTag, DirEntry, FileKind, FsBackend, FsError, FsStream, Metadata, Path, PathBuf, Uuid,
+    },
 };
 
 /// FAT filesystem backend.
@@ -343,112 +346,143 @@ impl FsStream for FatStream {
     }
 }
 
-// Rename-file convenience retained for `EspWriter` — kept here because the
-// operation is inherently FAT-specific and needs the same CString16 conversion
-// machinery. Callers get to this through `fs_writer::EspWriter`.
-pub(crate) fn fat_rename(
+/// Rename a regular file inside its directory with `SetInfo`, the way
+/// systemd-boot bumps a boot counter. Nothing is copied, so a 90 MB UKI costs
+/// one directory update, and a crash leaves the file under exactly one name.
+/// A file with the read-only attribute is refused: systemd-boot reads that
+/// attribute as an operator's "don't count this entry".
+pub(crate) fn fat_rename_in_place(
     sfs: &mut SimpleFileSystem,
     dir_path: &Path,
     old_name: &str,
     new_name: &str,
 ) -> Result<(), FsError> {
     let old_full = dir_path.join(old_name)?;
-    let new_full = dir_path.join(new_name)?;
-
-    // Read content of old file (its own open_volume scope).
-    let content = {
-        let mut root = sfs.open_volume()?;
-        let mut old_file = open_file_read(&mut root, old_full.as_path())?;
-        let mut info_buf = vec![0u8; 512];
-        let size = crate::fs_backend::checked_full_read_len(
-            old_file
-                .get_info::<FileInfo>(&mut info_buf)
-                .map_err(|err| FsError::from(err.to_err_without_payload()))?
-                .file_size(),
-        )?;
-        let mut content = vec![0u8; size];
-        let got = old_file.read(&mut content)?;
-        content.truncate(got);
-        content
-    };
-
-    // Write to new path (create or overwrite).
-    fat_write(sfs, new_full.as_path(), &content)?;
-
-    // Delete old (open_volume again — sfs is the same persistent handle).
-    let mut root = sfs.open_volume()?;
     let old_cstr = to_uefi_path(old_full.as_path())?;
-    let handle_old = root.open(&old_cstr, FileMode::ReadWrite, FileAttribute::empty())?;
-    if let Some(regular) = handle_old.into_regular_file() {
-        regular.delete().map_err(|_| FsError::Io {
-            source: uefi::Error::from(Status::DEVICE_ERROR),
-        })?;
+
+    let mut root = sfs.open_volume()?;
+    let handle = root.open(&old_cstr, FileMode::ReadWrite, FileAttribute::empty())?;
+    let mut file = handle.into_regular_file().ok_or(FsError::IsDirectory)?;
+    set_file_name(&mut file, new_name)
+}
+
+fn set_file_name(file: &mut RegularFile, new_name: &str) -> Result<(), FsError> {
+    let new_cstr = CString16::try_from(new_name)
+        .map_err(|_| FsError::InvalidPath("non-BMP codepoint in the new name"))?;
+    let mut old_buf = vec![0u8; 1024];
+    let old_info = file
+        .get_info::<FileInfo>(&mut old_buf)
+        .map_err(|err| FsError::from(err.to_err_without_payload()))?;
+    if old_info.attribute().contains(FileAttribute::READ_ONLY) {
+        return Err(FsError::PermissionDenied);
     }
+
+    let mut new_buf = vec![0u8; 1024];
+    let new_info = FileInfo::new(
+        &mut new_buf,
+        old_info.file_size(),
+        old_info.physical_size(),
+        *old_info.create_time(),
+        *old_info.last_access_time(),
+        *old_info.modification_time(),
+        old_info.attribute(),
+        &new_cstr,
+    )
+    .map_err(|_| FsError::InvalidPath("new name too long"))?;
+    file.set_info(new_info)?;
+    file.flush()?;
     Ok(())
 }
 
+/// Give `path` the content `data` without a moment where a power cut loses both
+/// the old and the new version: See `esp_replace_pure`.
 pub(crate) fn fat_write(
     sfs: &mut SimpleFileSystem,
     path: &Path,
     data: &[u8],
 ) -> Result<(), FsError> {
-    let mut root = sfs.open_volume()?;
-    let cstr = to_uefi_path(path)?;
+    let mut steps = FatReplaceSteps {
+        root: sfs.open_volume()?,
+    };
+    replace_file(&mut steps, path.as_str(), data)
+}
 
-    // Delete first so shrinking writes leave no tail bytes. UEFI's
-    // CreateReadWrite does not truncate existing files.
-    if let Ok(existing) = root.open(&cstr, FileMode::ReadWrite, FileAttribute::empty()) {
-        if let Some(reg) = existing.into_regular_file() {
-            let _ = reg.delete();
-        }
+/// The UEFI file protocol's side of `replace_file`.
+struct FatReplaceSteps {
+    root: Directory,
+}
+
+impl FatReplaceSteps {
+    fn open(&mut self, path: &str, mode: FileMode) -> Result<RegularFile, FsError> {
+        let path = PathBuf::from_str(path)?;
+        let cstr = to_uefi_path(path.as_path())?;
+        let handle = self.root.open(&cstr, mode, FileAttribute::empty())?;
+        handle.into_regular_file().ok_or(FsError::IsDirectory)
+    }
+}
+
+impl ReplaceOps for FatReplaceSteps {
+    type Error = FsError;
+
+    fn exists(&mut self, path: &str) -> bool {
+        self.open(path, FileMode::Read).is_ok()
     }
 
-    let handle = root.open(&cstr, FileMode::CreateReadWrite, FileAttribute::empty())?;
-    let mut regular = handle.into_regular_file().ok_or(FsError::IsDirectory)?;
-    regular
-        .write(data)
-        .map_err(|err| FsError::from(err.to_err_without_payload()))?;
+    fn write_new(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
+        let mut file = self.open(path, FileMode::CreateReadWrite)?;
+        file.write(data)
+            .map_err(|err| FsError::from(err.to_err_without_payload()))?;
+        // A full volume can first show here.
+        file.flush()?;
+        Ok(())
+    }
+
+    fn delete(&mut self, path: &str) -> Result<(), FsError> {
+        // A delete the firmware refuses comes back as a warning status.
+        self.open(path, FileMode::ReadWrite)?
+            .delete()
+            .map_err(|err| FsError::Io { source: err })
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError> {
+        let (_, name) = to
+            .rsplit_once('/')
+            .ok_or(FsError::InvalidPath("a path without a directory"))?;
+        let mut file = self.open(from, FileMode::ReadWrite)?;
+        set_file_name(&mut file, name)
+    }
+}
+
+/// End a line that a cut left open at the end of a log, so the next append
+/// doesn't run into it. A missing or empty file needs nothing.
+pub(crate) fn fat_end_torn_line(sfs: &mut SimpleFileSystem, path: &Path) -> Result<(), FsError> {
+    let mut root = sfs.open_volume()?;
+    let cstr = to_uefi_path(path)?;
+    let Ok(handle) = root.open(&cstr, FileMode::ReadWrite, FileAttribute::empty()) else {
+        return Ok(());
+    };
+    let mut file = handle.into_regular_file().ok_or(FsError::IsDirectory)?;
+    file.set_position(u64::MAX)?;
+    let size = file.get_position()?;
+    if size == 0 {
+        return Ok(());
+    }
+    file.set_position(size - 1)?;
+    let mut last = [0u8; 1];
+    if file.read(&mut last)? == 1 && last[0] != b'\n' {
+        file.set_position(u64::MAX)?;
+        file.write(b"\n")
+            .map_err(|err| FsError::from(err.to_err_without_payload()))?;
+    }
     Ok(())
 }
-
-pub(crate) fn fat_append(
-    sfs: &mut SimpleFileSystem,
-    path: &Path,
-    data: &[u8],
-) -> Result<(), FsError> {
-    // Read existing content if any, append, write back. Required for the
-    // UEFI-portable append semantics; set_position(file_size) + write is
-    // subtly buggy on some OVMF builds (observed with boot-trust.log).
-    let mut existing = match read_through_sfs(sfs, path) {
-        Ok(bytes) => bytes,
-        Err(FsError::NotFound) => Vec::new(),
-        Err(e) => return Err(e),
-    };
-    existing.extend_from_slice(data);
-    fat_write(sfs, path, &existing)
-}
-
-/// True positional append via FileProtocol::SetPosition(u64::MAX) + Write.
-/// Writes only `data` at the current EOF — no read-modify-write of the
-/// whole file. Required to keep cumulative ESP-write count bounded on
-/// firmware whose FAT driver hangs after many full-file rewrites
-/// (observed on ASUS G10AJ at pve2: every fat_write is a full overwrite,
-/// and the 14th cumulative overwrite per boot hangs the firmware FAT
-/// driver, freezing LamBoot mid-handoff).
+/// Write `data` at the end of the file and nothing else, creating the file if
+/// it's missing. `SetPosition(u64::MAX)` is the specification's "seek to end";
+/// reading the size from `FileInfo` first went wrong on some OVMF builds.
 ///
-/// `u64::MAX` (`0xFFFFFFFFFFFFFFFF`) is the UEFI spec sentinel for
-/// EFI_FILE_PROTOCOL.SetPosition meaning "seek to end of file." Distinct
-/// from the historical `set_position(file_size) + write` pattern the
-/// old `fat_append` comment warns about — that form read the file size
-/// from FileInfo first, which has its own bugs on some OVMF builds. The
-/// sentinel form is implementation-direct in firmware and avoids the
-/// FileInfo round-trip.
-///
-/// Safety / portability note: if a particular firmware misbehaves on
-/// the sentinel form, callers can fall back to `fat_append` (the
-/// read-modify-write form) — but that defeats the point of bounded
-/// ESP-write count, so detect-and-fallback is preferable to
-/// unconditional fallback.
+/// Rewriting a whole log for each line also hung one firmware's FAT driver (an
+/// ASUS G10AJ, at the 14th rewrite of a boot), besides risking the whole log at
+/// every power cut.
 pub(crate) fn fat_true_append(
     sfs: &mut SimpleFileSystem,
     path: &Path,
@@ -492,23 +526,4 @@ pub(crate) fn fat_delete(sfs: &mut SimpleFileSystem, path: &Path) -> Result<(), 
         }),
         None => Err(FsError::IsDirectory),
     }
-}
-
-/// Variant of `read_through` that uses a caller-supplied
-/// `SimpleFileSystem` rather than opening one. Used by `fat_append`
-/// (which now receives an SFS from `EspWriter`) to share the volume's
-/// cached SFS open and avoid bumping the firmware open count.
-fn read_through_sfs(sfs: &mut SimpleFileSystem, path: &Path) -> Result<Vec<u8>, FsError> {
-    let mut root = sfs.open_volume()?;
-    let mut file = open_file_read(&mut root, path)?;
-    let mut info_buf = vec![0u8; 512];
-    let size = crate::fs_backend::checked_full_read_len(
-        file.get_info::<FileInfo>(&mut info_buf)
-            .map_err(|err| FsError::from(err.to_err_without_payload()))?
-            .file_size(),
-    )?;
-    let mut out = vec![0u8; size];
-    let got = file.read(&mut out)?;
-    out.truncate(got);
-    Ok(out)
 }

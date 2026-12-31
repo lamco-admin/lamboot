@@ -16,13 +16,15 @@ if [ -f packaging/sbat.csv ]; then
     echo "  Staged: dist/sbat.csv (from packaging/sbat.csv)"
 fi
 
-# Keep the build machine's paths out of the binaries. Panic messages carry
-# source locations, and without this the shipped loader held 146 strings
-# under the builder's home directory (cargo registry, rustup toolchain, this
-# checkout). The remapped names say which crate and file, and nothing about
-# who built it. Appended to any RUSTFLAGS already set.
-RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo/registry --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}/toolchains=/rustup --remap-path-prefix=$(pwd)=/lamboot"
-export RUSTFLAGS
+# Keep the build machine's paths and clock out of the binaries, so that two
+# builds of one commit are the same bytes (tools/repro-env.sh).
+. tools/repro-env.sh
+repro_env .
+
+# Which compiler builds, for the release's component list: package-release.sh
+# may run with another one, and only this script knows.
+mkdir -p dist
+rustc -vV > dist/rustc-version
 
 # Build x86_64. --locked: the committed Cargo.lock is authoritative for the
 # signed artifact, so a stale lock fails the build rather than silently
@@ -136,6 +138,10 @@ fi
 if [ -f tools/lamboot-inspect-alternative ]; then
     cp tools/lamboot-inspect-alternative dist/lamboot-inspect-alternative
     chmod +x dist/lamboot-inspect-alternative
+fi
+if [ -f tools/lamboot-pcrlock ]; then
+    cp tools/lamboot-pcrlock dist/lamboot-pcrlock
+    chmod +x dist/lamboot-pcrlock
 fi
 if [ -f tools/lamboot-trust-rotate ]; then
     cp tools/lamboot-trust-rotate dist/lamboot-trust-rotate

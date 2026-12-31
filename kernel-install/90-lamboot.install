@@ -22,6 +22,9 @@ set -e
 COMMAND="${1:?}"
 KERNEL_VERSION="${2:?}"
 KERNEL_IMAGE="${4:-}"
+# The tests point these elsewhere.
+ETC="${LAMBOOT_ETC:-/etc}"
+PLUGINS="${LAMBOOT_KERNEL_PLUGINS:-/usr/lib/kernel/install.d}"
 
 # Resolve the writer; tolerate it being on PATH or at the toolkit's default
 # location. Absent → no-op (LamBoot may not be installed on this host).
@@ -29,8 +32,48 @@ HOOK="$(command -v lamboot-kernel-hook 2>/dev/null || true)"
 [ -n "$HOOK" ] || HOOK=/usr/local/bin/lamboot-kernel-hook
 [ -x "$HOOK" ] || exit 0
 
+# lamboot-install puts this file here a second time, as zz-lamboot.install. That
+# one runs last, when the entry has its final text: The system's own steps write
+# it after this one and change it (90-loaderentry, 92-tuned). A pcrlock policy
+# describes that text.
+case "${0##*/}" in
+    zz-*)
+        [ "$COMMAND" != add ] || "$HOOK" settled "$KERNEL_VERSION"
+        exit 0
+        ;;
+esac
+
+# On Fedora and its relatives 20-grub.install names each new kernel as GRUB's
+# default, but it stops where the layout is bls, which lamboot-install set. GRUB
+# is what starts when LamBoot can't or is gone, so do that step in its place, by
+# the same rules. 95-set-boot-entry.install checks the entry and takes it over;
+# releases without that plugin have the default set directly.
+name_grub_default() {
+    [ "${KERNEL_INSTALL_LAYOUT:-}" = bls ] && [ "${KERNEL_INSTALL_BOOT_ROOT:-}" = /boot ] || return 0
+    [ -n "${KERNEL_INSTALL_ENTRY_TOKEN:-}" ] || return 0
+    grep -qsxF '# layout=bls set by lamboot-install' "${ETC}/kernel/install.conf" || return 0
+    grep -qsE '^GRUB_ENABLE_BLSCFG="?true"?[[:space:]]*$' "${ETC}/default/grub" || return 0
+    command -v grub2-editenv >/dev/null 2>&1 && command -v grub2-get-kernel-settings >/dev/null 2>&1 || return 0
+
+    GRUB_UPDATE_DEFAULT_KERNEL="" GRUB_NON_STANDARD_KERNEL="" GRUB_DEFAULT_KERNEL_TYPE="" GRUB_DEFAULT_TO_DEBUG=""
+    eval "$(grub2-get-kernel-settings)" || return 0
+    [ "$GRUB_UPDATE_DEFAULT_KERNEL" = true ] || return 0
+    if [ "$GRUB_NON_STANDARD_KERNEL" = true ]; then
+        case "$KERNEL_VERSION" in *"$GRUB_DEFAULT_KERNEL_TYPE"*) ;; *) return 0 ;; esac
+    else
+        case "$KERNEL_VERSION" in *64k*|*auto*|*rt*|*uki*) return 0 ;; esac
+    fi
+    case "$KERNEL_VERSION" in *debug*) [ "$GRUB_DEFAULT_TO_DEBUG" = true ] || return 0 ;; esac
+
+    key=saved_entry
+    [ ! -f "${PLUGINS}/95-set-boot-entry.install" ] || key=tmp_saved_entry
+    grub2-editenv - set "${key}=${KERNEL_INSTALL_ENTRY_TOKEN}-${KERNEL_VERSION}" \
+        || echo "90-lamboot.install: GRUB's default wasn't changed to ${KERNEL_VERSION}" >&2
+}
+
 case "$COMMAND" in
     add)
+        name_grub_default
         if [ -n "$KERNEL_IMAGE" ]; then
             "$HOOK" add "$KERNEL_VERSION" "$KERNEL_IMAGE"
         else

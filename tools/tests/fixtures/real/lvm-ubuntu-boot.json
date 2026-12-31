@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "lamboot_version": "0.17.1",
+  "lamboot_arch": "x86_64",
+  "timestamp": "2026-12-25T00:40:10",
+  "entry_id": "bls-ubuntu-7.0.0-56-generic",
+  "entry_name": "Ubuntu 26.04.1 LTS (7.0.0-56-generic)",
+  "entry_type": "linux_legacy",
+  "path": "\\boot\\vmlinuz-7.0.0-56-generic",
+  "verified_via": "degraded_trust_sb_off",
+  "loader": "native_pe_loader",
+  "system_manufacturer": "QEMU",
+  "system_product": "Standard PC (Q35 + ICH9, 2009)",
+  "fleet_id": "",
+  "vmid": "",
+  "role": "",
+  "host_node": "",
+  "os_name": "",
+  "hypervisor": "KVM",
+  "iommu": "",
+  "iommu_units": 0,
+  "boot_timing": {"health":65,"drivers":2,"discovery":24,"total":5470}
+}

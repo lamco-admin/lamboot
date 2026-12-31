@@ -33,6 +33,7 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::fmt;
 
+use crate::btrfs_root_pure::Subvolume;
 pub(crate) use crate::fs_types::{
     BackendTag, DirEntry, FileKind, Metadata, Path, PathBuf, PathError, Uuid,
 };
@@ -115,6 +116,19 @@ impl FsError {
         }
     }
 
+    /// The `reason=` code for an LV that failed to open. An `Unsupported`
+    /// error gets the code for its message (see `lv_open_reason_pure`); every
+    /// other class repeats its `as_log_token`, so the key is always present
+    /// and a reader never has to special-case a missing one.
+    pub(crate) fn as_lv_open_reason(&self) -> &'static str {
+        match self {
+            FsError::Unsupported(message) => {
+                crate::lv_open_reason_pure::unsupported_reason(message)
+            }
+            other => other.as_log_token(),
+        }
+    }
+
     /// True iff this error should be treated as "file absent" rather than
     /// an I/O failure — used by callers that probe for optional files.
     pub(crate) fn is_not_found(&self) -> bool {
@@ -186,6 +200,7 @@ impl From<PathError> for FsError {
             PathError::Empty => FsError::InvalidPath("empty"),
             PathError::NotAbsolute => FsError::InvalidPath("not absolute"),
             PathError::AboveRoot => FsError::InvalidPath("above root"),
+            PathError::Nul => FsError::InvalidPath("nul byte"),
         }
     }
 }
@@ -223,6 +238,18 @@ pub(crate) trait FsBackend {
     // -- capabilities --
     fn supports_streaming(&self) -> bool {
         false
+    }
+
+    /// The btrfs subvolume this backend reads, `None` on other filesystems.
+    fn subvolume_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// Another backend over the same volume, rooted at `subvolume` as a mount
+    /// of it would be. `None` when there is no such subvolume.
+    #[expect(unused_variables, reason = "default impl; only btrfs has subvolumes")]
+    fn open_subvolume(&mut self, subvolume: &Subvolume) -> Option<Box<dyn FsBackend>> {
+        None
     }
     #[expect(
         unused_variables,

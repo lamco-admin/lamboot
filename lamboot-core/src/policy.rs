@@ -9,11 +9,13 @@ use alloc::vec::Vec;
 use uefi::Result;
 
 pub(crate) use crate::policy_pure::{
-    path_matches_pattern, DriversLegacyMode, LoaderNativePeMode, Policy, PolicyClampReport,
+    path_matches_pattern, DriversLegacyMode, EditRefusal, EditTarget, EditorRule,
+    LoaderNativePeMode, Policy, PolicyClampReport,
 };
 use crate::{
+    default_pick_pure::{self, pick_default},
     fs::Volume,
-    policy_pure::{apply_policy_floor, parse_policy_toml},
+    policy_pure::{apply_policy_floor, loader_conf_default, parse_policy_toml},
 };
 
 /// Load policy from ESP and apply the compiled-in security floor.
@@ -26,87 +28,93 @@ pub(crate) fn load_policy(esp: &mut Volume) -> Result<(Policy, Vec<PolicyClampRe
     Ok((policy, clamps))
 }
 
-/// v0.10 — Bug 22 Option E: select the default entry index honoring
-/// policy precedence. Lookup order:
-///
-///   1. `policy.default_pattern` (glob over entry `id` across all entries):
-///      if at least one boot-eligible entry matches, return the index of
-///      the highest-`version_compare` match. Mirrors sd-boot's
-///      `default <machine-id>*.conf` escape hatch (keszybz,
-///      systemd#23669) for distros that emit `sort-key` inconsistently.
-///
-///   2. `policy.default_entry` (exact id match, current behavior):
-///      returns the index of the first entry whose `id` matches. The
-///      `boot_eligible` slice restricts the candidate set to entries
-///      that are bootable (filters out tools/recovery if caller
-///      pre-filtered).
-///
-///   3. Fall-through: caller picks the first boot-eligible entry by
-///      sort order (the pre-v0.10 default).
-///
-/// The `boot_eligible` parameter is a slice of indices into `entries`
-/// that the caller has already filtered as bootable. Returns `None`
-/// when neither rule matches; callers must fall through to their own
-/// "first entry" default.
-///
-/// Layer note: lives here (Policy & State, Layer 4) rather than in
-/// `discovery` because it is policy application, not discovery. It names
-/// only the pure `bls_parse::version_compare` (Layer 3) and the
-/// `BootEntry` type (Layer 3 types) — no upward dependency.
+/// The `default` line of the ESP's `loader.conf`, which systemd-boot, Omarchy
+/// and other tools keep. A missing file is the normal case.
+pub(crate) fn read_loader_conf_default(content: &[u8]) -> Option<alloc::string::String> {
+    loader_conf_default(core::str::from_utf8(content).ok()?)
+}
+
+fn names_loader_conf_default(id: &str, policy: &Policy) -> bool {
+    policy
+        .loader_conf_default
+        .as_deref()
+        .is_some_and(|pattern| path_matches_pattern(id, pattern))
+}
+
+/// The default entry among `boot_eligible`, indices into `entries` in menu
+/// order. The rules are `default_pick_pure::pick_default`'s: `default_pattern`,
+/// then `default_entry`, then `loader.conf`, then the newest kernel of the default installation.
+/// `None` only when `boot_eligible` is empty.
 pub(crate) fn select_default_entry(
     entries: &[crate::boot_types::BootEntry],
     boot_eligible: &[usize],
     policy: &Policy,
 ) -> Option<usize> {
-    use core::cmp::Ordering;
+    let listed = boot_eligible.iter().map(|&i| &entries[i]);
+    let candidates: Vec<_> = listed.map(|e| e.candidate(!e.preflight_failed())).collect();
+    let matches = |id: &str| {
+        policy
+            .default_pattern
+            .as_deref()
+            .is_some_and(|pattern| path_matches_pattern(id, pattern))
+    };
+    let matches_loader_conf = |id: &str| names_loader_conf_default(id, policy);
+    pick_default(
+        &candidates,
+        Some(&matches),
+        policy.default_entry.as_deref(),
+        Some(&matches_loader_conf),
+    )
+    .map(|i| boot_eligible[i])
+}
 
-    use crate::bls_parse::version_compare;
+/// Whether nothing may start by itself because all there is was found on other
+/// disks (`other_esp_pure::nothing_starts_itself`).
+pub(crate) fn holds_for_other_disks(
+    entries: &[crate::boot_types::BootEntry],
+    policy: &Policy,
+) -> bool {
+    let elsewhere: Vec<bool> = entries
+        .iter()
+        .filter(|e| e.icon != crate::boot_types::Icon::Tools)
+        .map(crate::boot_types::BootEntry::found_on_other_disk)
+        .collect();
+    let candidates: Vec<_> = entries
+        .iter()
+        .map(|e| e.candidate(!e.preflight_failed()))
+        .collect();
+    let matches = |id: &str| {
+        policy
+            .default_pattern
+            .as_deref()
+            .is_some_and(|pattern| path_matches_pattern(id, pattern))
+    };
+    let named = default_pick_pure::names_an_entry(
+        &candidates,
+        Some(&matches),
+        policy.default_entry.as_deref(),
+        Some(&|id: &str| names_loader_conf_default(id, policy)),
+    );
+    crate::other_esp_pure::nothing_starts_itself(&elsewhere, named)
+}
 
-    // Rule 1: default_pattern glob over entry.id (highest version wins).
-    if let Some(pattern) = policy.default_pattern.as_deref() {
-        let mut best: Option<(usize, &str)> = None;
-        for &idx in boot_eligible {
-            let entry = &entries[idx];
-            if path_matches_pattern(&entry.id, pattern) {
-                // Use entry.id as the version-comparable string when
-                // no explicit version field is available on BootEntry.
-                // version_compare handles arbitrary strings; in the
-                // BLS-entry case the id is `bls-<filename-stem>` which
-                // sorts roughly version-like (`bls-debian-7.0.7` >
-                // `bls-debian-6.19.11`). Refinement to read the
-                // underlying BLS version is deferred — id-based works
-                // for the documented use cases.
-                let pick = match best {
-                    None => true,
-                    Some((_, current_best_id)) => {
-                        version_compare(&entry.id, current_best_id) == Ordering::Greater
-                    }
-                };
-                if pick {
-                    best = Some((idx, &entry.id));
-                }
-            }
-        }
-        if let Some((idx, _)) = best {
-            return Some(idx);
-        }
-    }
-
-    // Rule 2: default_entry exact id match (current behavior).
-    if let Some(default_id) = policy.default_entry.as_deref() {
-        for &idx in boot_eligible {
-            if entries[idx].id == default_id {
-                return Some(idx);
-            }
-        }
-        // A default written before 0.17 names the id as it was then, cut at
-        // a `+` in the version. The exact id wins when both exist.
-        for &idx in boot_eligible {
-            if crate::bls_parse::id_before_0_17(&entries[idx].id) == Some(default_id) {
-                return Some(idx);
-            }
-        }
-    }
-
-    None
+/// Whether nothing may start by itself because of a refused entry
+/// (`default_pick_pure::holds_for_refused`).
+pub(crate) fn holds_for_refused(entries: &[crate::boot_types::BootEntry], policy: &Policy) -> bool {
+    let candidates: Vec<_> = entries
+        .iter()
+        .map(|e| e.candidate(!e.preflight_failed()))
+        .collect();
+    let matches = |id: &str| {
+        policy
+            .default_pattern
+            .as_deref()
+            .is_some_and(|pattern| path_matches_pattern(id, pattern))
+    };
+    default_pick_pure::holds_for_refused(
+        &candidates,
+        Some(&matches),
+        policy.default_entry.as_deref(),
+        Some(&|id: &str| names_loader_conf_default(id, policy)),
+    )
 }

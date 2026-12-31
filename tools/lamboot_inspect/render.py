@@ -22,6 +22,7 @@ from . import trust_log as tl
 from . import boot_log as bl
 from . import audit
 from . import report as report_mod
+from . import vocabulary as vocab
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +75,18 @@ _CLASS_COLOR = {
 }
 
 
+def event_tag(name: str) -> str:
+    """What a reader should know about an event name beyond the name itself."""
+    status = vocab.status_of(name)
+    if status == "unknown":
+        return "unknown event (newer LamBoot?)"
+    if status == "reserved":
+        return "reserved by spec"
+    if status == "alias":
+        return f"old name of {vocab.canonical(name)}"
+    return ""
+
+
 def render_trust_log_text(
     result: tl.ParseResult,
     stream: TextIO,
@@ -103,7 +116,7 @@ def render_trust_log_text(
     stream.write("\n")
 
     for event in result.events:
-        if filter_event and event.event != filter_event:
+        if filter_event and event.canonical != vocab.canonical(filter_event):
             continue
         cls = event.classification()
         if show_errors_only and cls not in ("fail", "warn"):
@@ -112,6 +125,9 @@ def render_trust_log_text(
         seq = f"#{event.seq:<4}" if event.seq else "       "
         line = f"{symbol} {seq} {event.event}"
         stream.write(line)
+        tag = event_tag(event.event)
+        if tag:
+            stream.write(styler.wrap(f" [{tag}]", Color.DIM))
         if event.path:
             stream.write(f"  path={event.path}")
         if event.verified_via:
@@ -312,6 +328,20 @@ def render_boot_log_json(parsed: bl.ParsedBootLog, stream: TextIO) -> None:
 # ---------------------------------------------------------------------------
 # Summary: boot.json + audit.log + last trust events
 # ---------------------------------------------------------------------------
+
+
+def render_artefact_problems(findings: list, stream: TextIO) -> None:
+    """The findings about the files themselves: unreadable, unparsable, recovered."""
+    if not findings:
+        return
+    styler = _Styler(_supports_color(stream))
+    stream.write("\n" + styler.wrap("Artefact problems:\n", Color.BOLD))
+    for f in findings:
+        colour = Color.RED if f.severity in ("error", "critical") else Color.YELLOW
+        if f.severity == "info":
+            colour = Color.DIM
+        stream.write(styler.wrap(f"  [{f.severity}] {f.title}\n", colour))
+        stream.write(f"    {f.message}\n")
 
 
 def render_summary_text(

@@ -7,7 +7,10 @@
 //! device-path length doesn't match the bytes that follow, or whose device
 //! path doesn't end in an end node.
 
-use lamboot_fs_tests::tpm_pure::{file_device_path, image_load_event, pe_image_base};
+use lamboot_fs_tests::tpm_pure::{
+    file_device_path, image_load_event, load_options_bytes, pe_image_base, tagged_event,
+    LOADER_CONF_EVENT_TAG_ID,
+};
 
 fn u64_at(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
@@ -106,4 +109,20 @@ fn image_base_is_read_only_from_a_well_formed_pe32_plus() {
     far[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(pe_image_base(&far), None, "e_lfanew past the end");
     assert_eq!(pe_image_base(&[]), None);
+}
+
+#[test]
+fn command_line_is_measured_with_its_nul() {
+    // systemd-boot measures strsize16(options), the terminator included
+    assert_eq!(load_options_bytes("ab"), [b'a', 0, b'b', 0, 0, 0]);
+    assert_eq!(load_options_bytes(""), [0, 0]);
+}
+
+#[test]
+fn loader_conf_event_is_a_tagged_event() {
+    let event = tagged_event(LOADER_CONF_EVENT_TAG_ID, "loader.conf");
+    assert_eq!(event[..4], [0x2a, 0x58, 0xbc, 0xf5]);
+    assert_eq!(event[4..8], 24u32.to_le_bytes());
+    assert_eq!(event.len(), 8 + 24);
+    assert_eq!(event[8..10], [b'l', 0]);
 }

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import pathlib
 import re
 import sys
 from typing import Callable, Optional
@@ -25,8 +26,11 @@ from typing import Callable, Optional
 from . import envelope as env_mod
 from . import registry as registry_mod
 from . import trust_log as tl
+from . import vocabulary as vocab
 
 CATEGORY = "boot"
+
+BOOT_ID_PATH = pathlib.Path("/proc/sys/kernel/random/boot_id")
 
 # Severity rank for the --severity floor and exit-code reduction.
 _RANK = {env_mod.SEV_INFO: 0, env_mod.SEV_WARNING: 1, env_mod.SEV_ERROR: 2, env_mod.SEV_CRITICAL: 3}
@@ -172,13 +176,22 @@ def rule_no_entries(ctx: Ctx) -> "list[env_mod.Finding]":
 
 
 def rule_firmware_fallback(ctx: Ctx) -> "list[env_mod.Finding]":
-    if ctx.events("firmware_loadimage") and not ctx.result.find_loaded_native():
-        return [_f("boot.firmware_fallback", env_mod.SEV_WARNING, "warn",
-                   "Booted via firmware LoadImage, not the native PE loader",
-                   "The native filesystem backend was unavailable for this layout.",
-                   remediation=_rec("Confirm the native FS backend covers this /boot filesystem; "
-                                    "otherwise a UEFI driver was used."))]
-    return []
+    if not ctx.events("image_loaded_firmware") or ctx.result.find_loaded_native():
+        return []
+    # The firmware's route is the intended one where the firmware or shim has
+    # to verify the image as it loads it (the check is logged as deferred:
+    # Secure Boot without shim, or a UKI under shim 16), and where the owner
+    # set native_pe = "never".
+    verified = ctx.events("image_verified")
+    if verified and verified[-1].status == "DEFERRED":
+        return []
+    if any("policy=never" in (e.note or "") for e in ctx.events("legacy_loadimage_used")):
+        return []
+    return [_f("boot.firmware_fallback", env_mod.SEV_WARNING, "warn",
+               "Booted via firmware LoadImage, not the native PE loader",
+               "LamBoot's own loader couldn't load the image, so the firmware loaded it.",
+               remediation=_rec("Look for kernel_native_load_fallback in the trust log, and report "
+                                "it: this isn't expected."))]
 
 
 def rule_measured_skipped(ctx: Ctx) -> "list[env_mod.Finding]":
@@ -208,26 +221,36 @@ def rule_kernel_mismatch(ctx: Ctx) -> "list[env_mod.Finding]":
     return []
 
 
-# Events that are *intrinsically* a boot failure by their name — distinct from a
-# degraded-but-successful path (image_verified status=SKIPPED on a SB-off boot is
-# NOT a failure; rule_trust_token already characterizes the trust posture).
-_EXPLICIT_FAILURE_EVENTS = (
-    "image_load_failed",
-    "kernel_load_failed",
-    "policy_invalid",
-    "driver_rejected",
-)
-
-
 def rule_explicit_failures(ctx: Ctx) -> "list[env_mod.Finding]":
+    """Events whose name says a step failed (degraded-but-successful paths aren't
+    these: image_verified status=SKIPPED on a Secure-Boot-off boot is judged by
+    rule_trust_token, not here)."""
     out = []
-    for name in _EXPLICIT_FAILURE_EVENTS:
-        for e in ctx.events(name):
+    for e in ctx.result.events:
+        verdict = vocab.judge(e.event, e.note)
+        if verdict == "fail":
             out.append(_f("boot.event_failed", env_mod.SEV_ERROR, "fail",
                           f"Failure event: {e.event}",
                           e.note or e.status or "",
                           context={"seq": e.seq, "event": e.event}))
+        elif verdict == "warn":
+            out.append(_f("boot.event_degraded", env_mod.SEV_WARNING, "warn",
+                          f"Degraded: {e.event}",
+                          e.note or e.status or "",
+                          context={"seq": e.seq, "event": e.event}))
     return out
+
+
+def rule_unknown_events(ctx: Ctx) -> "list[env_mod.Finding]":
+    names = sorted({e.event for e in ctx.result.events if e.event and not vocab.is_known(e.event)})
+    if not names:
+        return []
+    return [_f("trust.unknown_event", env_mod.SEV_INFO, "info",
+               "Trust log holds an unknown event (newer LamBoot?)",
+               f"{len(names)} event name(s) this lamboot-inspect doesn't know: {', '.join(names)}. "
+               "They are shown as logged and not judged.",
+               context={"events": names},
+               remediation=_rec("Update lamboot-inspect to the version that ships with this LamBoot."))]
 
 
 RULES: "list[Callable[[Ctx], list[env_mod.Finding]]]" = [
@@ -239,6 +262,7 @@ RULES: "list[Callable[[Ctx], list[env_mod.Finding]]]" = [
     rule_measured_skipped,
     rule_kernel_mismatch,
     rule_explicit_failures,
+    rule_unknown_events,
 ]
 
 
@@ -272,28 +296,66 @@ def exit_code_for(findings: "list[env_mod.Finding]", *, strict: bool, integrity_
 # ---------------------------------------------------------------------------
 
 
-def run(args: argparse.Namespace, resolve_default, emit, io_error) -> int:
-    from .cli import EXIT_OK
+def _verdict(findings: "list[env_mod.Finding]") -> str:
+    if any(f.severity in (env_mod.SEV_ERROR, env_mod.SEV_CRITICAL) for f in findings):
+        return "fail"
+    if any(f.severity == env_mod.SEV_WARNING for f in findings):
+        return "warn"
+    return "ok"
 
-    path = resolve_default("trust_log", args.path)
-    if path is None or not path.exists():
-        return io_error(args, f"trust log not found (tried {path or 'ESP auto-detect'})")
+
+def _linux_boot_id() -> str:
     try:
-        # The diagnosis is of the last boot; the log holds every boot.
-        result = tl.parse(path).last_boot()
-    except (OSError, ValueError) as e:
-        return io_error(args, f"cannot read trust log {path}: {e}")
+        return BOOT_ID_PATH.read_text().strip().replace("-", "")[:12] or "-"
+    except OSError:
+        return "-"
 
-    boot_json = None
-    bjpath = resolve_default("boot_json", getattr(args, "boot_path", None))
-    if bjpath and bjpath.exists():
-        try:
-            boot_json = json.loads(bjpath.read_text())
-        except (OSError, ValueError):
-            boot_json = None
 
-    ctx = Ctx(result=result, stats=tl.summarize(result), boot_json=boot_json)
-    findings = evaluate(ctx)
+def summary_line(result: tl.ParseResult, findings: "list[env_mod.Finding]") -> str:
+    """The one line a log shipper keys on. The shape is part of the contract:
+
+        lamboot-inspect: verdict=<ok|warn|fail> events=<n> verified_via=<token|-> \
+kernel_sha256=<12 hex|-> boot=<12 hex|->
+
+    ``boot`` is the Linux boot id, so the line joins the journal's own boot
+    boundaries; the other fields come from the last boot in the trust log.
+    """
+    verified = result.find_verified_load()
+    loaded = result.find_loaded_native()
+    digest = (loaded.sha256 if loaded and loaded.sha256 else verified.sha256 if verified else "")
+    return (
+        f"lamboot-inspect: verdict={_verdict(findings)} events={len(result.events)} "
+        f"verified_via={(verified.verified_via if verified and verified.verified_via else '-')} "
+        f"kernel_sha256={digest[:12] or '-'} boot={_linux_boot_id()}"
+    )
+
+
+def run(args: argparse.Namespace, emit, io_error) -> int:
+    from . import artefacts
+    from .cli import _nothing_to_judge, _requires_root
+
+    explicit_missing = False
+    g = artefacts.gather(trust=args.path, report=args.boot_path, want=("trust_log", "boot_json"),
+                         context_only=("boot_json",))
+    trust_state = g.state.get("trust_log")
+    if trust_state == "missing" and args.path:
+        explicit_missing = True
+    if explicit_missing:
+        return io_error(args, f"trust log not found (tried {args.path})")
+    data = {"artefact_state": dict(g.state)}
+    if trust_state == "unreadable":
+        return _requires_root(args, g.findings, data)
+    if trust_state == "missing":
+        return _nothing_to_judge(args, "LamBoot trust log", data)
+    if g.trust is None:
+        # The log is there and nothing in it parsed: that's the finding.
+        return emit(args, 2, g.findings, data) if (args.json or args.format == "json") \
+            else _print_problems(g.findings)
+
+    result = g.trust
+    ctx = Ctx(result=result, stats=tl.summarize(result),
+              boot_json=g.report.raw if g.report else None)
+    findings = evaluate(ctx) + g.findings
 
     integrity_violation = bool(result.schema_violations)
     if integrity_violation:
@@ -304,17 +366,35 @@ def run(args: argparse.Namespace, resolve_default, emit, io_error) -> int:
                            remediation=_rec("Compare against retained history.",
                                             "lamboot-inspect history")))
 
+    floor_name = args.severity
+    if getattr(args, "quiet", False) and floor_name == "info":
+        floor_name = "warn"
     floor = _RANK[{"info": env_mod.SEV_INFO, "warn": env_mod.SEV_WARNING,
-                   "error": env_mod.SEV_ERROR}[args.severity]]
+                   "error": env_mod.SEV_ERROR}[floor_name]]
     shown = [f for f in findings if _RANK[f.severity] >= floor]
     code = exit_code_for(shown, strict=args.strict, integrity_violation=integrity_violation)
 
+    line = summary_line(result, findings)
     if args.json or args.format == "json":
-        data = {"event_count": ctx.stats.total_events, "rules_evaluated": len(RULES)}
+        data.update({"event_count": ctx.stats.total_events, "rules_evaluated": len(RULES),
+                     "trust_log": str(g.paths.get("trust_log")), "summary_line": line,
+                     "verdict": _verdict(findings)})
         return emit(args, code, shown, data)
+
+    if getattr(args, "quiet", False):
+        sys.stdout.write(line + "\n")
+        for f in shown:
+            sys.stdout.write(f"{f.severity}: {f.id}: {f.title}\n")
+        return code
 
     _render_text(shown, args.explain, code)
     return code
+
+
+def _print_problems(findings: "list[env_mod.Finding]") -> int:
+    for f in findings:
+        sys.stderr.write(f"lamboot-inspect: {f.message}\n")
+    return 2
 
 
 def _render_text(findings: "list[env_mod.Finding]", explain: bool, code: int) -> None:
@@ -350,22 +430,29 @@ registry_mod.register(
         name="diagnose",
         category="Diagnostics",
         summary="Analyse the last boot and report problems + recommendations",
-        syntax="lamboot-inspect diagnose [--path FILE] [--severity info|warn|error] [--explain] [--strict] [--json]",
+        syntax="lamboot-inspect diagnose [--path FILE] [--boot-path FILE] [--esp PATH] [--severity info|warn|error] [--format text|json] [--explain] [--strict] [--quiet] [--json]",
         args=(
             "--path FILE:Trust log path (default: auto-detect on the ESP)",
+            "--boot-path FILE:The boot report (boot.json) to read beside the trust log",
+            "--format FORMAT:text (the default) or json; --json is the shared envelope",
             "--severity LEVEL:Minimum severity to report (default: info)",
             "--explain:Include the event evidence each finding derives from",
             "--strict:Treat trust-log integrity violations as UNSAFE (exit 4)",
+            "--quiet:Print the one-line verdict, then the findings at warning and above, one per line",
         ),
         examples=(
             "lamboot-inspect diagnose",
             "lamboot-inspect diagnose --severity warn --json",
             "sudo lamboot-inspect diagnose --explain",
         ),
-        notes="Read-only. Maps trust-log events to findings + recommendations. Exit: 0 clean, "
-        "2 warnings, 1 problems, 4 an integrity violation under --strict.",
+        notes="Read-only. Maps trust-log events to findings + recommendations. Exit: 0 clean or "
+        "warnings only, 2 problems found (or an artefact that couldn't be parsed), 3 no trust log "
+        "to judge (a host that never booted LamBoot), 4 an integrity violation under --strict, "
+        "7 the ESP can't be read (requires root). --quiet prints "
+        "'lamboot-inspect: verdict=<ok|warn|fail> events=<n> verified_via=<token> "
+        "kernel_sha256=<12 hex> boot=<12 hex>' first; lamboot-inspect.service runs it.",
         see_also=("trust-log", "summary", "history"),
-        doc_url="https://github.com/lamco-admin/lamboot-tools",
-        maturity="draft",
+        doc_url=registry_mod.DOC_URL,
+        maturity="beta",
     )
 )

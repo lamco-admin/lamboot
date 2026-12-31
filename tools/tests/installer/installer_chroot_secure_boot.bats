@@ -103,6 +103,16 @@ build_pe() {
     [ "$SHIM_SOURCE" = "${ESP}/EFI/debian/shimx64.efi" ]
 }
 
+@test "flex: RHEL's shim is found in EFI/redhat, where its MokManager is, not in EFI/BOOT" {
+    shim_file_mock
+    mkdir -p "${ESP}/EFI/redhat" "${ESP}/EFI/BOOT"
+    for f in "${ESP}/EFI/redhat/shimx64.efi" "${ESP}/EFI/BOOT/BOOTX64.EFI"; do
+        build_pe "$f"; printf 'shim,4,UEFI shim,shim,16.1,url\n' >> "$f"
+    done
+    find_distro_shim
+    [ "$SHIM_SOURCE" = "${ESP}/EFI/redhat/shimx64.efi" ]
+}
+
 @test "sec: a file in the package directory that isn't a shim isn't taken" {
     shim_file_mock
     OPT_ROOT="${BATS_TEST_TMPDIR}/target"
@@ -116,6 +126,8 @@ build_pe() {
 # --- the enrollment request with the installer's password -------------
 
 mokutil_mock() {
+    # The machines here start LamBoot through shim.
+    no_shim_in_use() { return 1; }
     MOKUTIL_LOG="${BATS_TEST_TMPDIR}/mokutil.log"
     : > "$MOKUTIL_LOG"
     export MOKUTIL_LOG

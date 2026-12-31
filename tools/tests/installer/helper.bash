@@ -169,10 +169,167 @@ restrict_tools_excluding() {
     for t in bash sh env od tr grep sed head tail cat printf cut sort uniq \
              sha256sum stat df findmnt lsblk mountpoint file strings iconv \
              chmod mkdir rm ln seq date dirname basename readlink \
-             cp mv openssl; do
+             cp mv openssl mktemp touch awk; do
         case "$excl" in *" $t "*) continue ;; esac
         p=$(command -v "$t" 2>/dev/null) && ln -sf "$p" "$d/$t"
     done
     if [ -n "${MOCK_BIN:-}" ]; then PATH="${MOCK_BIN}:${d}"; else PATH="$d"; fi
     export PATH
+}
+
+# mock_findmnt_mountinfo — install a `findmnt` that answers from a mountinfo
+# table in environment variable MOCK_MOUNTINFO, in the real /proc/self/mountinfo
+# layout, the way util-linux does: a path argument matches every mount at
+# exactly that path, so a stacked mount prints its lines in table order, while
+# --target picks the last mount at the longest matching path. SOURCE carries
+# the "[/subvolume]" suffix on a btrfs mount whose root isn't "/", and OPTIONS
+# joins the mount's options with its filesystem's. With MOCK_MOUNTINFO_FILE set
+# the table is read from that file on every call, so a test can change it
+# mid-run, as triggering an automount does. UUID comes from
+# MOCK_FS_UUID, which stands in for blkid. A mock of the real tool's shape
+# catches code that parses what findmnt prints instead of what the kernel
+# reports.
+mock_findmnt_mountinfo() {
+    cat > "${MOCK_BIN}/findmnt" <<'EOF2'
+#!/usr/bin/env bash
+cols="" path="" by_target=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o|-no) cols="$2"; shift 2 ;;
+        --target) by_target=1; path="$2"; shift 2 ;;
+        -*) shift ;;
+        *) path="$1"; shift ;;
+    esac
+done
+[ -n "$path" ] || exit 1
+{ if [ -n "${MOCK_MOUNTINFO_FILE:-}" ]; then cat "$MOCK_MOUNTINFO_FILE"; else printf '%s\n' "$MOCK_MOUNTINFO"; fi; } | awk -v path="$path" -v by_target="$by_target" \
+    -v cols="$cols" -v uuid="${MOCK_FS_UUID:-}" '
+function under(mp, p) { return mp == "/" || p == mp || index(p, mp "/") == 1 }
+{
+    for (i = 1; i <= NF && $i != "-"; i++) ;
+    if (i > NF) next
+    n++
+    root[n] = $4; mp[n] = $5; vopts[n] = $6
+    fstype[n] = $(i + 1); src[n] = $(i + 2); sopts[n] = $(i + 3)
+}
+END {
+    pick = 0; best = -1
+    for (k = 1; k <= n; k++) {
+        if (by_target) {
+            if (under(mp[k], path) && length(mp[k]) >= best) { pick = k; best = length(mp[k]) }
+        }
+    }
+    for (k = 1; k <= n; k++) {
+        if (by_target ? k != pick : mp[k] != path) continue
+        m = split(cols, c, ",")
+        line = ""
+        for (j = 1; j <= m; j++) {
+            if (c[j] == "SOURCE") { v = src[k]; if (fstype[k] == "btrfs" && root[k] != "/") v = v "[" root[k] "]" }
+            else if (c[j] == "UUID") v = uuid
+            else if (c[j] == "FSTYPE") v = fstype[k]
+            else if (c[j] == "FSROOT") v = root[k]
+            else if (c[j] == "TARGET") v = mp[k]
+            else if (c[j] == "OPTIONS") v = vopts[k] "," sopts[k]
+            else v = ""
+            line = line (j > 1 ? " " : "") v
+        }
+        print line
+        found = 1
+    }
+    exit found ? 0 : 1
+}'
+EOF2
+    chmod +x "${MOCK_BIN}/findmnt"
+    cat > "${MOCK_BIN}/mountpoint" <<'EOF2'
+#!/usr/bin/env bash
+path="${!#}"
+{ if [ -n "${MOCK_MOUNTINFO_FILE:-}" ]; then cat "$MOCK_MOUNTINFO_FILE"; else printf '%s\n' "$MOCK_MOUNTINFO"; fi; } \
+    | awk -v p="$path" '$5 == p { found = 1 } END { exit found ? 0 : 1 }'
+EOF2
+    chmod +x "${MOCK_BIN}/mountpoint"
+}
+
+# btrfs_root_shape NAME — set MOCK_MOUNTINFO (the root's line), the `btrfs`
+# mock's answers and BTRFS_EXPECT (the rootflags= the root needs, empty for
+# none) for one real-world btrfs root layout. The root's line is what the
+# kernel writes: field 4 is the directory the mount shows, the filesystem
+# options carry subvolid= and subvol= for the subvolume.
+btrfs_root_shape() {
+    local fsopts="rw,compress=zstd:3,ssd,discard=async,space_cache=v2"
+    MOCK_BTRFS_SHOW="" MOCK_BTRFS_DEFAULT="ID 5 (FS_TREE)" BTRFS_EXPECT=""
+    case "$1" in
+        at-subvolume)
+            MOCK_MOUNTINFO="37 1 0:33 /@ / rw,relatime shared:1 - btrfs /dev/vda3 ${fsopts},subvolid=256,subvol=/@"
+            BTRFS_EXPECT="rootflags=subvol=@" ;;
+        fedora-root)
+            MOCK_MOUNTINFO="37 1 0:33 /root / rw,relatime shared:1 - btrfs /dev/vda3 ${fsopts},subvolid=257,subvol=/root"
+            BTRFS_EXPECT="rootflags=subvol=root" ;;
+        opensuse-snapshot)
+            MOCK_MOUNTINFO="37 1 0:33 /@/.snapshots/1/snapshot / rw,relatime shared:1 - btrfs /dev/vda3 ${fsopts},subvolid=268,subvol=/@/.snapshots/1/snapshot"
+            BTRFS_EXPECT="rootflags=subvol=@/.snapshots/1/snapshot" ;;
+        top-level)
+            MOCK_MOUNTINFO="37 1 0:33 / / rw,relatime shared:1 - btrfs /dev/vda3 ${fsopts},subvolid=5,subvol=/" ;;
+        top-level-not-default)
+            MOCK_MOUNTINFO="37 1 0:33 / / rw,relatime shared:1 - btrfs /dev/vda3 ${fsopts},subvolid=5,subvol=/"
+            MOCK_BTRFS_DEFAULT="ID 256 gen 40 top level 5 path @"
+            BTRFS_EXPECT="rootflags=subvolid=5" ;;
+        bind-of-subvolume)
+            # The top level mounted elsewhere, its @ directory bound as the root.
+            MOCK_MOUNTINFO="37 1 0:33 /@ / rw,relatime shared:1 - btrfs /dev/vda3 ${fsopts},subvolid=5,subvol=/"
+            MOCK_BTRFS_SHOW="@"
+            BTRFS_EXPECT="rootflags=subvol=@" ;;
+        bind-of-directory)
+            MOCK_MOUNTINFO="37 1 0:33 /@/var/lib/machines/root / rw,relatime shared:1 - btrfs /dev/vda3 ${fsopts},subvolid=256,subvol=/@"
+            MOCK_BTRFS_SHOW="" ;;
+        spaced-path)
+            MOCK_MOUNTINFO="37 1 0:33 /my\\040root / rw,relatime shared:1 - btrfs /dev/vda3 ${fsopts},subvolid=259,subvol=/my\\040root" ;;
+        luks)
+            MOCK_MOUNTINFO="37 1 0:33 /@ / rw,relatime shared:1 - btrfs /dev/mapper/cryptroot ${fsopts},subvolid=256,subvol=/@"
+            BTRFS_EXPECT="rootflags=subvol=@" ;;
+        *) echo "unknown shape $1" >&2; return 1 ;;
+    esac
+    # BTRFS_MP moves the root's mount point, as under --root.
+    MOCK_MOUNTINFO="${MOCK_MOUNTINFO/ \/ rw,relatime/ ${BTRFS_MP:-/} rw,relatime}"
+    export MOCK_MOUNTINFO MOCK_BTRFS_SHOW MOCK_BTRFS_DEFAULT
+    cat > "${MOCK_BIN}/btrfs" <<'EOF2'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "subvolume show") [ -n "$MOCK_BTRFS_SHOW" ] || exit 1; echo "$MOCK_BTRFS_SHOW" ;;
+    "subvolume get-default") echo "$MOCK_BTRFS_DEFAULT" ;;
+    *) exit 1 ;;
+esac
+EOF2
+    chmod +x "${MOCK_BIN}/btrfs"
+}
+
+# mock_stat_proc_root SAME — shadow stat the way the real one behaves for
+# /proc/1/root: that path is a symlink, so without -L stat describes the procfs
+# link (a device and inode of its own), and with -L it describes the directory
+# PID 1's root is. SAME=yes puts PID 1's root at the same directory as this
+# process's /, as on a host; SAME=no puts it elsewhere, as in a chroot.
+mock_stat_proc_root() {
+    MOCK_ROOT_SAME="$1"
+    export MOCK_ROOT_SAME
+    cat > "${MOCK_BIN}/stat" <<'EOF2'
+#!/usr/bin/env bash
+follow=0 path=""
+for a in "$@"; do
+    case "$a" in
+        -L) follow=1 ;;
+        -*) ;;
+        *) path="$a" ;;
+    esac
+done
+case "$path" in
+    /) echo "64768:256" ;;
+    /proc/1/root)
+        if (( follow )); then
+            [ "$MOCK_ROOT_SAME" = yes ] && echo "64768:256" || echo "64768:9000"
+        else
+            echo "23:8314"
+        fi ;;
+    *) exit 1 ;;
+esac
+EOF2
+    chmod +x "${MOCK_BIN}/stat"
 }

@@ -1,0 +1,18 @@
+{
+  "lamboot_version": "0.10.0",
+  "lamboot_arch": "x86_64",
+  "timestamp": "2026-05-25T06:19:28",
+  "entry_id": "bls-opensuse-6.12.0-160000.41-default",
+  "entry_name": "openSUSE Leap 16.0",
+  "entry_type": "linux_legacy",
+  "path": "\boot\vmlinuz-6.12.0-160000.41-default",
+  "system_manufacturer": "QEMU",
+  "system_product": "Standard PC (Q35 + ICH9, 2009)",
+  "fleet_id": "",
+  "vmid": "",
+  "os_name": "",
+  "hypervisor": "KVM",
+  "iommu": "",
+  "iommu_units": 0,
+  "boot_timing_ms": {"health":65,"drivers":2,"discovery":24,"total":5470}
+}

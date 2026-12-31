@@ -3,7 +3,7 @@
 //! Native Rust PE loader — SDS-3.
 //!
 //! Loads a PE/COFF binary from a byte slice into memory, applies
-//! base relocations, installs a `LoadedImageProtocol` handle, and
+//! base relocations, points LamBoot's own `LoadedImageProtocol` at it, and
 //! returns a ready-to-invoke `LoadedImage`. **Does not call
 //! `BS->LoadImage()` / `BS->StartImage()` — that is the whole point.**
 //!
@@ -29,16 +29,16 @@ use uefi::{
     Handle,
 };
 use uefi_raw::{
-    protocol::loaded_image::LoadedImageProtocol,
-    table::{boot::MemoryType as RawMemoryType, system::SystemTable},
+    protocol::{device_path::DevicePathProtocol, loaded_image::LoadedImageProtocol},
+    table::system::SystemTable,
 };
 
 use crate::{
     exit_trap::EntryFn,
     pe_loader_pure::{
-        apply_relocations_to_slice, hex_encode_32, parse_headers_with_diag, place_aligned,
-        placement_alignment, placement_slack_pages, plan_wx, sha256_of, validate_headers,
-        PeLoadError, PeSummary, WxPlan,
+        apply_relocations_to_slice, hex_encode_32, lay_out_image, parse_headers_with_diag,
+        place_aligned, placement_alignment, placement_slack_pages, plan_wx, sha256_of,
+        validate_headers, PeLoadError, PeSummary, WxPlan,
     },
 };
 
@@ -55,9 +55,11 @@ pub(crate) struct LoadedImage {
     /// Computed entry point = image_base + entry_rva, cast to the EFI
     /// entry-point calling convention.
     entry_point: EntryFn,
-    /// UEFI handle returned by `install_protocol_interface`. Non-zero
-    /// on success; used at `start_image` time as the child's image
-    /// handle argument.
+    /// LamBoot's own image handle, the one the child runs under. The
+    /// firmware's `LoadImage` only accepts a parent handle it created itself,
+    /// and systemd-stub passes its image handle as that parent when it loads
+    /// the kernel, so a handle of our own making fails there with
+    /// INVALID_PARAMETER. shim runs its children the same way.
     handle: Handle,
     /// Pages we allocated. Drop frees them.
     pages_allocated: usize,
@@ -66,14 +68,14 @@ pub(crate) struct LoadedImage {
     sha256: [u8; 32],
     /// Backend tag the bytes came from, for trust-log annotation.
     source_backend: &'static str,
-    /// The LoadedImageProtocol struct installed on `handle`. It must
-    /// outlive every firmware consumer of the protocol (kernels cache it
-    /// through ExitBootServices); Drop frees it only once it's uninstalled.
-    protocol_data: Option<Box<LoadedImageProtocol>>,
-    /// Heap-leaked load-options buffer (UTF-16). Kept alive in the
-    /// struct so firmware's reads of `LoadedImageProtocol.load_options`
-    /// don't dangle.
+    /// LamBoot's LoadedImage protocol as the child sees it, and the fields
+    /// to put back when the child comes back.
+    borrowed: BorrowedLoadedImage,
+    /// The load-options buffer (UTF-16) the borrowed protocol points at while
+    /// the child runs.
     load_options_guard: Option<Box<[u16]>>,
+    /// The file path the protocol points at, when `set_origin` gave one.
+    file_path_guard: Option<Box<[u8]>>,
     /// What the W^X pass did, as a trust-log token.
     wx: &'static str,
 }
@@ -105,45 +107,39 @@ impl LoadedImage {
     }
 }
 
+impl LoadedImage {
+    /// Tell the image which volume and file it came from, which is where
+    /// systemd-stub looks for the files beside a UKI. `file_path` is the
+    /// file-path device path on `device`, and stays alive with the image.
+    pub(crate) fn set_origin(&mut self, device: Handle, file_path: Option<Box<[u8]>>) {
+        self.file_path_guard = file_path;
+        let path = self
+            .file_path_guard
+            .as_deref()
+            .map_or(ptr::null(), <[u8]>::as_ptr);
+        // SAFETY: `info` is LamBoot's own LoadedImage interface (see
+        // BorrowedLoadedImage::restore), and the path it points at lives in
+        // `file_path_guard` until that restores the field.
+        unsafe {
+            let info = self.borrowed.info.as_ptr();
+            (*info).device_handle = device.as_ptr();
+            (*info).file_path = path.cast();
+        }
+    }
+}
+
 impl Drop for LoadedImage {
     fn drop(&mut self) {
         // Reached when the image came back from its entry point, by returning
         // or through the Exit trap, or never started (the SHA-256 check
-        // refused it). A kernel that boots never comes back. The firmware
-        // drops an image the same way: Uninstall its LoadedImage protocol,
-        // then free what the protocol points at.
-        let Some(protocol) = self.protocol_data.take() else {
-            return;
-        };
-        let interface = ptr::from_ref::<LoadedImageProtocol>(&protocol).cast::<c_void>();
-        // SAFETY: `handle` and `interface` are exactly what
-        // install_loaded_image_protocol installed, and the image isn't running.
-        let uninstalled = unsafe {
-            uefi::boot::uninstall_protocol_interface(
-                self.handle,
-                &LoadedImageProtocol::GUID,
-                interface,
-            )
-        };
-        if let Err(e) = uninstalled {
-            // The firmware still lists the image, so everything the protocol
-            // points at has to stay where it is.
-            log::warn!(
-                "native image: LoadedImage not uninstalled ({:?}); keeping its memory",
-                e.status()
-            );
-            Box::leak(protocol);
-            if let Some(options) = self.load_options_guard.take() {
-                Box::leak(options);
-            }
-            return;
-        }
-        drop(protocol);
+        // refused it). A kernel that boots never comes back.
+        self.borrowed.restore();
         self.load_options_guard = None;
+        self.file_path_guard = None;
         if let Some(base) = ptr::NonNull::new(self.image_base) {
             // SAFETY: image_base / pages_allocated are the exact values
-            // allocate_pages returned during load_pe, and with the protocol
-            // gone nothing refers to the range.
+            // allocate_pages returned during load_pe, and with LamBoot's
+            // LoadedImage restored nothing of ours refers to the range.
             unsafe {
                 let _ = uefi::boot::free_pages(base, self.pages_allocated);
             }
@@ -213,23 +209,23 @@ pub(crate) fn load_pe(
     }
     diag!("PE8 after_write_bytes_zero\n");
 
-    // 5. Copy each section.
-    // SAFETY: summary.sections came from validate_headers which
-    // bounds-checked every (raw_offset, copy_len) against bytes.len()
-    // and every (virt_addr, virt_size) against size_of_image. The
-    // destination range is inside our allocation.
-    diag!("PE9 before_copy_sections\n");
-    for plan in &summary.sections {
-        if plan.copy_len == 0 {
-            continue;
-        }
+    diag!("PE9 before_lay_out_image\n");
+    // SAFETY: allocate_image_pages returned at least size_of_image bytes at
+    // image_base, which nothing else references yet.
+    let image_slice =
+        unsafe { core::slice::from_raw_parts_mut(image_base, summary.size_of_image as usize) };
+    if let Err(e) = lay_out_image(image_slice, bytes, &summary) {
+        // SAFETY: image_base and pages_allocated are what allocate_image_pages
+        // returned above, and nothing else refers to the range: the load failed,
+        // so the image never ran.
         unsafe {
-            let src = bytes.as_ptr().add(plan.raw_offset as usize);
-            let dst = image_base.add(plan.virt_addr as usize);
-            ptr::copy_nonoverlapping(src, dst, plan.copy_len as usize);
+            if let Some(nn) = core::ptr::NonNull::new(image_base) {
+                let _ = uefi::boot::free_pages(nn, pages_allocated);
+            }
         }
+        return Err(e);
     }
-    diag!("PE10 after_copy_sections\n");
+    diag!("PE10 after_lay_out_image\n");
 
     // 6. Apply relocations, unless we got the preferred base.
     diag!("PE11 before_relocation_decision\n");
@@ -307,15 +303,15 @@ pub(crate) fn load_pe(
         }
     }
 
-    diag!("PE14r before_install_loaded_image_protocol_reloc_path\n");
-    let (handle, protocol_data, load_options_guard) =
-        match install_loaded_image_protocol(image_base, summary.size_of_image, load_options) {
+    diag!("PE14r before_borrow_loaded_image_reloc_path\n");
+    let (handle, borrowed, load_options_guard) =
+        match borrow_loaded_image(image_base, summary.size_of_image, load_options) {
             Ok(triple) => {
-                diag!("PE15r after_install_loaded_image_protocol_ok\n");
+                diag!("PE15r after_borrow_loaded_image_ok\n");
                 triple
             }
             Err(e) => {
-                diag!("PE15r_err install_loaded_image_protocol_failed\n");
+                diag!("PE15r_err borrow_loaded_image_failed\n");
                 // SAFETY: image_base and pages_allocated are what allocate_image_pages
                 // returned above, and nothing else refers to the range: the load failed,
                 // so the image never ran.
@@ -351,8 +347,9 @@ pub(crate) fn load_pe(
         pages_allocated,
         sha256,
         source_backend,
-        protocol_data: Some(protocol_data),
+        borrowed,
         load_options_guard,
+        file_path_guard: None,
         wx,
     })
 }
@@ -418,15 +415,15 @@ fn finish_load_without_relocs(
         };
     }
     diag!("PE13 finish_load_without_relocs_enter\n");
-    diag!("PE14 before_install_loaded_image_protocol\n");
-    let (handle, protocol_data, load_options_guard) =
-        match install_loaded_image_protocol(image_base, summary.size_of_image, load_options) {
+    diag!("PE14 before_borrow_loaded_image\n");
+    let (handle, borrowed, load_options_guard) =
+        match borrow_loaded_image(image_base, summary.size_of_image, load_options) {
             Ok(t) => {
-                diag!("PE15 after_install_loaded_image_protocol_ok\n");
+                diag!("PE15 after_borrow_loaded_image_ok\n");
                 t
             }
             Err(e) => {
-                diag!("PE15_err install_loaded_image_protocol_failed\n");
+                diag!("PE15_err borrow_loaded_image_failed\n");
                 if let Some(nn) = core::ptr::NonNull::new(image_base) {
                     // SAFETY: image_base and pages_allocated are what allocate_image_pages
                     // returned above, and nothing else refers to the range: the load failed,
@@ -462,8 +459,9 @@ fn finish_load_without_relocs(
         pages_allocated,
         sha256,
         source_backend,
-        protocol_data: Some(protocol_data),
+        borrowed,
         load_options_guard,
+        file_path_guard: None,
         wx,
     })
 }
@@ -611,24 +609,46 @@ fn allocate_image_pages(summary: &PeSummary) -> Result<(*mut u8, usize, u64), Pe
     Ok((base, pages, place.base))
 }
 
-/// The handle plus the leaked allocations an installed `LoadedImageProtocol`
-/// must outlive `start_image` on: the boxed protocol data and the optional
-/// load-options buffer. Returned together so the caller owns their lifetime.
-type InstalledImage = (Handle, Box<LoadedImageProtocol>, Option<Box<[u16]>>);
+/// What `LoadedImage.drop` puts back into LamBoot's own LoadedImage protocol.
+struct BorrowedLoadedImage {
+    info: ptr::NonNull<LoadedImageProtocol>,
+    image_base: *const c_void,
+    image_size: u64,
+    load_options: *const c_void,
+    load_options_size: u32,
+    device_handle: uefi_raw::Handle,
+    file_path: *const DevicePathProtocol,
+}
 
-/// Install a raw `LoadedImageProtocol` on a new handle. Returns the
-/// handle, the leaked Box holding the protocol data, and the leaked
-/// load-options buffer (if any).
-///
-/// Safety rationale documented inline.
-fn install_loaded_image_protocol(
+impl BorrowedLoadedImage {
+    fn restore(&self) {
+        // SAFETY: `info` is the interface the firmware keeps for LamBoot's
+        // handle, valid while LamBoot runs, and the child that read the
+        // borrowed values isn't running.
+        unsafe {
+            let info = self.info.as_ptr();
+            (*info).image_base = self.image_base;
+            (*info).image_size = self.image_size;
+            (*info).load_options = self.load_options;
+            (*info).load_options_size = self.load_options_size;
+            (*info).device_handle = self.device_handle;
+            (*info).file_path = self.file_path;
+        }
+    }
+}
+
+/// The handle the child runs under, what to restore afterwards, and the
+/// load-options buffer the protocol points at meanwhile.
+type BorrowedImage = (Handle, BorrowedLoadedImage, Option<Box<[u16]>>);
+
+/// Point LamBoot's own `LoadedImageProtocol` at the child: its image range
+/// and load options. The parent stays LamBoot's, and so do the device and
+/// file path unless `LoadedImage::set_origin` names the child's own.
+fn borrow_loaded_image(
     image_base: *mut u8,
     image_size: u64,
     load_options: Option<Box<[u16]>>,
-) -> Result<InstalledImage, PeLoadError> {
-    // Compute load-options pointer + size. We hold the Box to prevent
-    // it from being dropped before the child reads it; LoadedImage
-    // keeps it alive in `load_options_guard`.
+) -> Result<BorrowedImage, PeLoadError> {
     let (lo_ptr, lo_size_bytes) = match &load_options {
         Some(buf) => {
             let size = buf.len() * core::mem::size_of::<u16>();
@@ -637,46 +657,40 @@ fn install_loaded_image_protocol(
                 reason = "UEFI LoadedImageProtocol.load_options_size is u32 by spec; callers never pass options larger than 4 GiB"
             )]
             let size32 = size as u32;
-            (buf.as_ptr().cast::<core::ffi::c_void>(), size32)
+            (buf.as_ptr().cast::<c_void>(), size32)
         }
-        None => (core::ptr::null(), 0),
+        None => (ptr::null(), 0),
     };
 
-    // Parent handle + system table come from the firmware.
-    let parent_handle = uefi::boot::image_handle();
-    let sys_table = system_table_raw_ptr();
+    let handle = uefi::boot::image_handle();
+    let mut own =
+        uefi::boot::open_protocol_exclusive::<uefi::proto::loaded_image::LoadedImage>(handle)
+            .map_err(|_e| PeLoadError::ParseFailed("own LoadedImage not available"))?;
+    let info = ptr::NonNull::from(&mut *own).cast::<LoadedImageProtocol>();
+    drop(own);
 
-    // Build the raw protocol struct on the heap. Boxed so the pointer
-    // we hand to firmware is stable for the protocol's lifetime.
-    let proto = Box::new(LoadedImageProtocol {
-        revision: 0x1000, // EFI_LOADED_IMAGE_PROTOCOL_REVISION
-        parent_handle: raw_handle_of(parent_handle),
-        system_table: sys_table.cast_const(),
-        device_handle: core::ptr::null_mut(),
-        file_path: core::ptr::null(),
-        reserved: core::ptr::null(),
-        load_options_size: lo_size_bytes,
-        load_options: lo_ptr,
-        image_base: image_base.cast(),
-        image_size,
-        image_code_type: RawMemoryType::LOADER_CODE,
-        image_data_type: RawMemoryType::LOADER_DATA,
-        unload: None,
-    });
+    // SAFETY: `info` is LamBoot's own LoadedImage interface (see
+    // BorrowedLoadedImage::restore); nothing else touches it while LamBoot's
+    // single thread is here.
+    let borrowed = unsafe {
+        let p = info.as_ptr();
+        let saved = BorrowedLoadedImage {
+            info,
+            image_base: (*p).image_base,
+            image_size: (*p).image_size,
+            load_options: (*p).load_options,
+            load_options_size: (*p).load_options_size,
+            device_handle: (*p).device_handle,
+            file_path: (*p).file_path,
+        };
+        (*p).image_base = image_base.cast();
+        (*p).image_size = image_size;
+        (*p).load_options = lo_ptr;
+        (*p).load_options_size = lo_size_bytes;
+        saved
+    };
 
-    // SAFETY: GUID is the canonical EFI_LOADED_IMAGE_PROTOCOL GUID.
-    // The interface pointer points to a heap-owned struct that lives
-    // for as long as the returned LoadedImage (we stash the Box in
-    // LoadedImage.protocol_data). The firmware may read but must not
-    // free this memory.
-    let proto_ptr =
-        core::ptr::from_ref::<LoadedImageProtocol>(proto.as_ref()).cast::<core::ffi::c_void>();
-    let handle = unsafe {
-        uefi::boot::install_protocol_interface(None, &LoadedImageProtocol::GUID, proto_ptr)
-    }
-    .map_err(|_e| PeLoadError::ParseFailed("install_protocol_interface failed"))?;
-
-    Ok((handle, proto, load_options))
+    Ok((handle, borrowed, load_options))
 }
 
 /// Get the raw pointer to the UEFI SystemTable. uefi-rs stores this
@@ -686,11 +700,4 @@ fn system_table_raw_ptr() -> *mut SystemTable {
     uefi::table::system_table_raw()
         .map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr)
         .cast()
-}
-
-/// Convert `uefi::Handle` to the raw `uefi_raw::Handle` that the
-/// `LoadedImageProtocol` struct takes. Both types are thin NonNull
-/// wrappers around the same pointer.
-fn raw_handle_of(h: Handle) -> uefi_raw::Handle {
-    h.as_ptr().cast()
 }

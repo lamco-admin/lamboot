@@ -22,8 +22,8 @@
 //! cases are out of scope here by architecture.
 
 use lamboot_fs_tests::bls_parse::{
-    bls_sort_compare, count_digits_in_filename, has_extension_ignore_case, id_before_0_17,
-    is_native_architecture, split_boot_counter, version_compare, BlsEntry, BootCountState,
+    bls_sort_compare, has_extension_ignore_case, id_before_0_17, is_native_architecture,
+    split_boot_counter, version_compare, BlsEntry, BootCountState,
 };
 
 // ---------------------------------------------------------------------------
@@ -264,19 +264,6 @@ fn parse_boot_counter_tries_left_zero_is_bad() {
     let entry = BlsEntry::parse("system+0-3.conf", content).unwrap();
     assert_eq!(entry.tries_left, Some(0));
     assert_eq!(entry.boot_count_state(), BootCountState::Bad);
-}
-
-// ---------------------------------------------------------------------------
-// 10. count_digits_in_filename preserves zero-padding width
-// ---------------------------------------------------------------------------
-
-#[test]
-fn count_digits_preserves_padding() {
-    assert_eq!(count_digits_in_filename("entry+03-02.conf", '+'), 2);
-    assert_eq!(count_digits_in_filename("entry+03-02.conf", '-'), 2);
-    assert_eq!(count_digits_in_filename("entry+3.conf", '+'), 1);
-    assert_eq!(count_digits_in_filename("entry+3.conf", '-'), 0);
-    assert_eq!(count_digits_in_filename("no-marker.conf", '+'), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -589,4 +576,38 @@ fn the_old_cut_id_is_recoverable_for_matching_older_configuration() {
         Some("bls-debian-7.3.6")
     );
     assert_eq!(id_before_0_17("bls-arch-7.3.6-arch1-2"), None);
+}
+
+#[test]
+fn uki_profile_and_extra_are_read() {
+    let e = BlsEntry::parse(
+        "a.conf",
+        "title T\nuki /t/a.efi\nprofile 1\nextra /t/c.addon.efi\nextra /t/d.cred\n",
+    )
+    .unwrap();
+    assert_eq!(e.uki.as_deref(), Some("\\t\\a.efi"));
+    assert_eq!(e.profile, Some(1));
+    assert_eq!(e.extra.len(), 2);
+}
+
+#[test]
+fn uki_does_not_go_with_linux_or_efi() {
+    assert!(BlsEntry::parse("a.conf", "uki /a.efi\nlinux /v\n").is_none());
+    assert!(BlsEntry::parse("a.conf", "uki /a.efi\nefi /b.efi\n").is_none());
+}
+
+#[test]
+fn uki_url_is_ignored_and_told_apart_from_a_broken_file() {
+    let remote = "title T\nuki-url http://example.test/a.efi\n";
+    assert!(BlsEntry::parse("a.conf", remote).is_none());
+    assert!(BlsEntry::is_remote_only(remote));
+    assert!(!BlsEntry::is_remote_only("title T\n"));
+    let both = "linux /v\nuki-url http://example.test/a.efi\n";
+    assert!(BlsEntry::parse("a.conf", both).is_some());
+}
+
+#[test]
+fn a_profile_that_isnt_a_number_is_ignored() {
+    let e = BlsEntry::parse("a.conf", "uki /a.efi\nprofile rescue\n").unwrap();
+    assert_eq!(e.profile, None);
 }

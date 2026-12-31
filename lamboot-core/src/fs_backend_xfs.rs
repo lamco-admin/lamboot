@@ -102,36 +102,124 @@ impl<S: BlockSource + 'static> XfsBackend<S> {
         Ok(Self { fs, fs_uuid })
     }
 
-    /// Resolve `path` to an inode, transparently following a symlink at the
-    /// final component up to `MAX_SYMLINK_DEPTH` hops.
+    /// Resolve `path` to an inode, following every symlink in it: directories in
+    /// the middle of the path and, when `follow_leaf` is set, the final
+    /// component too, up to `MAX_SYMLINK_DEPTH` links in all.
     ///
-    /// lamxfs (like lambutter) does NOT follow symlinks during resolution —
-    /// `resolve` returns the symlink's own inode and `read_file` errors with
-    /// `NotARegularFile`. The FsBackend contract is POSIX-like (transparent
-    /// following), so this adapter bridges the two. Only leaf-component symlinks
-    /// are followed; the distro `/boot` layouts we target put symlinks only at
-    /// the kernel-name leaf, so leaf-only is sufficient (same scope as btrfs).
-    fn resolve_following(&mut self, path: &Path) -> Result<lamxfs::Inode, FsError> {
-        let mut current: PathBuf = Path::try_from_str(path.as_str())?;
-        for _ in 0..=MAX_SYMLINK_DEPTH {
-            let xp = xfs_path(current.as_path());
-            let inode = self.fs.resolve(xp).map_err(translate_xfs_error)?;
+    /// lamxfs doesn't follow symlinks during resolution, so this adapter bridges
+    /// to the POSIX-like `FsBackend` contract. ostree boot partitions need the
+    /// middle of the path: `/loader` is a link to the generation directory
+    /// `/loader.1`, and the BLS entries sit under it.
+    ///
+    /// The common path has no link in it, and one lamxfs `resolve` finds that
+    /// out: it refuses to walk through anything that isn't a directory, which
+    /// is how a link in the middle shows up. Only then does the component walk
+    /// below run, since it costs one resolve per component.
+    fn resolve_following(&mut self, path: &Path, follow_leaf: bool) -> Result<Resolved, FsError> {
+        match self.fs.resolve(xfs_path(path)) {
+            Ok(inode) if !follow_leaf => {
+                return Ok(Resolved {
+                    path: Path::try_from_str(path.as_str())?,
+                    inode,
+                });
+            }
+            Ok(inode) => {
+                let md = self.fs.metadata(&inode).map_err(translate_xfs_error)?;
+                if !md.is_symlink() {
+                    return Ok(Resolved {
+                        path: Path::try_from_str(path.as_str())?,
+                        inode,
+                    });
+                }
+            }
+            Err(XfsErr::NotFound {
+                component: "not_a_directory",
+            }) => {}
+            Err(other) => return Err(translate_xfs_error(other)),
+        }
+        self.walk_components(path, follow_leaf)
+    }
+
+    /// Resolve one component at a time, replacing a symlink with its target in
+    /// the work list. `walked` only ever holds real directory names, so `..`
+    /// pops the directory a link led into, not the one the link sits in.
+    ///
+    /// An absolute target restarts from the filesystem root: the mount point of
+    /// the volume isn't known here (ostree's `/boot` is its own partition, so a
+    /// link written as `/boot/loader.1` can't be honored either way). A target
+    /// that climbs above the root is refused, not clamped, so a crafted link
+    /// can't quietly land on a different file.
+    fn walk_components(&mut self, path: &Path, follow_leaf: bool) -> Result<Resolved, FsError> {
+        let mut pending: Vec<String> = path
+            .as_str()
+            .rsplit('/')
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+            .collect();
+        let mut walked: Vec<String> = Vec::new();
+        let mut links_followed: u8 = 0;
+        while let Some(name) = pending.pop() {
+            match name.as_str() {
+                "." => continue,
+                ".." => {
+                    if walked.is_empty() {
+                        return Err(FsError::InvalidPath("above root"));
+                    }
+                    let here = join_components(&walked)?;
+                    let inode = self
+                        .fs
+                        .resolve(xfs_path(here.as_path()))
+                        .map_err(translate_xfs_error)?;
+                    let md = self.fs.metadata(&inode).map_err(translate_xfs_error)?;
+                    if !md.is_dir() {
+                        return Err(FsError::NotDirectory);
+                    }
+                    walked.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            let is_leaf = pending.is_empty();
+            walked.push(name);
+            if is_leaf && !follow_leaf {
+                break;
+            }
+            let here = join_components(&walked)?;
+            let inode = self
+                .fs
+                .resolve(xfs_path(here.as_path()))
+                .map_err(translate_xfs_error)?;
             let md = self.fs.metadata(&inode).map_err(translate_xfs_error)?;
             if !md.is_symlink() {
-                return Ok(inode);
+                continue;
             }
-            // read_link returns owned bytes, ending the `xp` borrow of `current`
-            // before the reassignment below.
-            let target_bytes = self.fs.read_link(xp).map_err(translate_xfs_error)?;
-            let target_str = core::str::from_utf8(&target_bytes)
+            links_followed += 1;
+            if links_followed > MAX_SYMLINK_DEPTH {
+                return Err(FsError::Unsupported("symlink_chain_too_deep"));
+            }
+            let target_bytes = self
+                .fs
+                .read_link(xfs_path(here.as_path()))
+                .map_err(translate_xfs_error)?;
+            let target = core::str::from_utf8(&target_bytes)
                 .map_err(|_| FsError::InvalidPath("non-utf8 symlink target"))?;
-            current = if target_str.starts_with('/') {
-                Path::try_from_str(target_str)?
-            } else {
-                current.parent().join(target_str)?
-            };
+            walked.pop();
+            if target.starts_with('/') {
+                walked.clear();
+            }
+            pending.extend(
+                target
+                    .rsplit('/')
+                    .filter(|c| !c.is_empty())
+                    .map(String::from),
+            );
         }
-        Err(FsError::Unsupported("symlink_chain_too_deep"))
+        let path = join_components(&walked)?;
+        let inode = self
+            .fs
+            .resolve(xfs_path(path.as_path()))
+            .map_err(translate_xfs_error)?;
+        Ok(Resolved { path, inode })
     }
 }
 
@@ -150,7 +238,7 @@ impl<S: BlockSource + 'static> FsBackend for XfsBackend<S> {
     }
 
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, FsError> {
-        let inode = self.resolve_following(path)?;
+        let inode = self.resolve_following(path, true)?.inode;
         let md = self.fs.metadata(&inode).map_err(translate_xfs_error)?;
         // Clamp the up-front allocation to the read-contract cap: md.size() is
         // read straight from the on-disk inode and is attacker-controlled, so a
@@ -167,7 +255,7 @@ impl<S: BlockSource + 'static> FsBackend for XfsBackend<S> {
     }
 
     fn read_at(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
-        let inode = self.resolve_following(path)?;
+        let inode = self.resolve_following(path, true)?.inode;
         let mut buf = alloc::vec![0u8; len];
         let n = self
             .fs
@@ -179,40 +267,46 @@ impl<S: BlockSource + 'static> FsBackend for XfsBackend<S> {
 
     fn exists(&mut self, path: &Path) -> Result<bool, FsError> {
         // Does NOT follow a leaf symlink — `exists` is "is there an entry here"
-        // (`lstat` semantics), consistent with the btrfs backend.
-        match self.fs.resolve(xfs_path(path)) {
+        // (`lstat` semantics), consistent with the btrfs backend. A symlinked
+        // directory earlier in the path is followed, or no ostree entry would
+        // be found.
+        match self.resolve_following(path, false) {
             Ok(_) => Ok(true),
-            Err(XfsErr::NotFound { .. }) => Ok(false),
-            Err(other) => Err(translate_xfs_error(other)),
+            Err(FsError::NotFound) => Ok(false),
+            Err(other) => Err(other),
         }
     }
 
     fn metadata(&mut self, path: &Path) -> Result<Metadata, FsError> {
         // Follows symlinks (POSIX `stat`, not `lstat`).
-        let inode = self.resolve_following(path)?;
+        let inode = self.resolve_following(path, true)?.inode;
         let md = self.fs.metadata(&inode).map_err(translate_xfs_error)?;
         Ok(translate_metadata(&md))
     }
 
     fn read_dir(&mut self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
-        let inode = self.resolve_following(path)?;
-        let dir_md = self.fs.metadata(&inode).map_err(translate_xfs_error)?;
+        let dir = self.resolve_following(path, true)?;
+        let dir_md = self.fs.metadata(&dir.inode).map_err(translate_xfs_error)?;
         if !dir_md.is_dir() {
             return Err(FsError::NotDirectory);
         }
-        // lamxfs read_dir() takes a path and re-resolves it WITHOUT following a
-        // leaf symlink. For the common case (the directory itself is not a
-        // symlink) this resolves to the same inode `resolve_following` returned.
-        // A symlink-to-directory at the leaf would error here — acceptable for
-        // v0.1, identical to the btrfs backend's documented limitation.
+        // lamxfs lists by path and follows no link, so it gets the path with
+        // every link already replaced by what it points at.
         let entries = self
             .fs
-            .read_dir(xfs_path(path))
+            .read_dir(xfs_path(dir.path.as_path()))
             .map_err(translate_xfs_error)?;
         let mut out = Vec::with_capacity(entries.len());
+        let mut skipped = 0usize;
         for entry in entries {
-            let name = core::str::from_utf8(&entry.name)
-                .map_err(|_| FsError::InvalidPath("non-utf8 xfs filename"))?;
+            // XFS allows any byte but NUL and `/` in a name. One that isn't UTF-8
+            // can't be a `DirEntry` name or a `Path`, and altering it would make
+            // two names look alike, so the entry is left out and counted. One
+            // such name must not fail the whole directory.
+            let Ok(name) = core::str::from_utf8(&entry.name) else {
+                skipped += 1;
+                continue;
+            };
             if name == "." || name == ".." {
                 continue;
             }
@@ -235,6 +329,14 @@ impl<S: BlockSource + 'static> FsBackend for XfsBackend<S> {
                 size,
             });
         }
+        if skipped > 0 {
+            log::warn!(
+                "xfs_name_not_utf8: skipped {skipped} entr{} of {} in {}",
+                if skipped == 1 { "y" } else { "ies" },
+                dir.path.as_str(),
+                self.fs.label().unwrap_or("?"),
+            );
+        }
         Ok(out)
     }
 }
@@ -242,6 +344,24 @@ impl<S: BlockSource + 'static> FsBackend for XfsBackend<S> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// A path with no symlink left in it, and the inode it names.
+struct Resolved {
+    path: PathBuf,
+    inode: lamxfs::Inode,
+}
+
+fn join_components(components: &[String]) -> Result<PathBuf, FsError> {
+    let mut joined = String::new();
+    for component in components {
+        joined.push('/');
+        joined.push_str(component);
+    }
+    if joined.is_empty() {
+        joined.push('/');
+    }
+    Path::try_from_str(&joined).map_err(FsError::from)
+}
 
 /// Translate a LamBoot `&Path` to a `lamxfs::Path`. Both use UTF-8 +
 /// forward-slash conventions; lamxfs's resolver ignores empty and `.`
@@ -263,6 +383,15 @@ pub(crate) fn translate_xfs_error(err: XfsErr) -> FsError {
         XfsErr::NotARegularFile => FsError::IsDirectory,
         XfsErr::NotASymlink => FsError::Unsupported("not_a_symlink"),
         XfsErr::FileTooLarge { size, max } => FsError::FileTooLarge { size, max },
+        // An interrupted `xfs_repair` sets NEEDSREPAIR, and Linux refuses to
+        // mount the volume until it's finished. Mounting once, the advice for a
+        // dirty log, would not help, so the message says what would.
+        XfsErr::UnsupportedFeature("feat_needsrepair") => FsError::Corrupt(
+            "xfs_needsrepair: flagged as needing xfs_repair (boot a rescue system and run it)",
+        ),
+        // `feat_ascii_ci`, `feat_rtgroups`, `feat_zoned`, `feat_unknown_incompat`
+        // and any token a later lamxfs adds are layouts the reader doesn't
+        // implement, kept under the token lamxfs gave them.
         XfsErr::UnsupportedFeature(feature) => FsError::UnsupportedFeature {
             feature,
             backend: XFS_BACKEND_TAG,
@@ -283,11 +412,12 @@ pub(crate) fn translate_xfs_error(err: XfsErr) -> FsError {
                 feature: "xfs_realtime_device",
                 backend: XFS_BACKEND_TAG,
             },
-            // Either the NEEDSREPAIR incompat bit, or a log lamxfs can't replay
-            // in memory. Since 0.1.2 a v5 log after a power cut is replayed and
-            // the volume opens. What's left is a v4 log, an unfinished bmap or
-            // exchange-range change, an unknown log item or feature, or a
-            // corrupt log. Mounting it once under Linux fixes it.
+            // A log lamxfs can't replay in memory. Since 0.1.2 a v5 log after a
+            // power cut is replayed and the volume opens. What's left is a v4
+            // log, an unfinished bmap or exchange-range change, an unknown log
+            // item or feature, or a corrupt log. Mounting it once under Linux
+            // fixes it. (NEEDSREPAIR used to arrive here; it has its own
+            // refusal below. The message keeps its words, since logs carry it.)
             SuperblockReason::DirtyLog => {
                 FsError::Corrupt("xfs log needs replay or repair (mount once under Linux)")
             }

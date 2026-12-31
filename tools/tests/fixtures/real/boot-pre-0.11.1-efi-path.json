@@ -1,0 +1,18 @@
+{
+  "lamboot_version": "0.10.0",
+  "lamboot_arch": "x86_64",
+  "timestamp": "2026-05-25T06:19:28",
+  "entry_id": "fedora-grub",
+  "entry_name": "Fedora Linux",
+  "entry_type": "chainload",
+  "path": "\EFI\fedora\grubx64.efi",
+  "system_manufacturer": "QEMU",
+  "system_product": "Standard PC (Q35 + ICH9, 2009)",
+  "fleet_id": "",
+  "vmid": "",
+  "os_name": "",
+  "hypervisor": "KVM",
+  "iommu": "",
+  "iommu_units": 0,
+  "boot_timing_ms": {"health":65,"drivers":2,"discovery":24,"total":5470}
+}

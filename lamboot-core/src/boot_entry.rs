@@ -103,14 +103,16 @@ pub(crate) fn running_image_file_path() -> Option<String> {
 }
 
 /// True when LamBoot was launched from the firmware removable-media fallback
-/// path `\EFI\BOOT\BOOTX64.EFI`. Offering that path back as a chainload entry
-/// would be a self-loop, so discovery must suppress the "EFI Fallback"
-/// synthetic in that case. Matches case-insensitively and tolerates either
+/// path `\EFI\BOOT\BOOTX64.EFI` (`BOOTAA64.EFI` on aarch64). Offering that
+/// path back as a chainload entry would be a self-loop, so discovery must
+/// suppress the "EFI Fallback" synthetic in that case. Matches case-insensitively and tolerates either
 /// separator (some firmware reports `/`-style FilePath nodes).
 pub(crate) fn booted_via_removable_fallback() -> bool {
     running_image_file_path().is_some_and(|p| {
-        let up = p.to_ascii_uppercase();
-        up.ends_with("\\EFI\\BOOT\\BOOTX64.EFI") || up.ends_with("/EFI/BOOT/BOOTX64.EFI")
+        crate::discovery_pure::path_ends_with_file(
+            &p,
+            crate::discovery_pure::NATIVE_LOADER_FILES.removable_fallback,
+        )
     })
 }
 

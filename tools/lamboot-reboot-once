@@ -63,7 +63,7 @@ if (( have_efibootmgr )); then
     # Find the first Boot#### entry whose label matches LABEL_RE.
     # efibootmgr line format: Boot0000* LamBoot   HD(...)
     bootnum=$(efibootmgr 2>/dev/null \
-        | awk -v re="$LABEL_RE" 'BEGIN{IGNORECASE=1} /^Boot[0-9A-Fa-f]{4}\*/ {
+        | awk -v re="$LABEL_RE" '/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*/ {
             id = substr($1, 5, 4);
             $1 = ""; sub(/^ */, "");
             if (tolower($0) ~ tolower(re)) { print id; exit }

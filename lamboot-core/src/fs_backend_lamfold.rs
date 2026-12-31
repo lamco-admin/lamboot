@@ -12,7 +12,7 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::marker::PhantomData;
 
-use lamfold::{BlockCache, FoldError, FoldFrontend, SubstrateCtx, Verifier};
+use lamfold::{FoldError, FoldFrontend, SubstrateCtx, Verifier};
 
 use crate::{
     fs_backend::{FsBackend, FsError},
@@ -20,8 +20,7 @@ use crate::{
 };
 
 /// A mounted lamfold frontend adapted to [`FsBackend`]. Owns the frontend (which
-/// owns its bridged `BlockSource`), an immutable decompressed-block cache, and
-/// the shepherd — `NoVerifier` for unverified media, a `MerkleVerifier` when the
+/// owns its bridged `BlockSource`) and the shepherd — `NoVerifier` for unverified media, a `MerkleVerifier` when the
 /// dispatcher supplies a trust root.
 ///
 /// `S` is the frontend's source type. It appears only inside `F: FoldFrontend<S>`,
@@ -29,7 +28,6 @@ use crate::{
 /// be unconstrained (E0207).
 pub(crate) struct LamfoldBackend<S, F> {
     fs: F,
-    cache: BlockCache,
     verifier: Box<dyn Verifier>,
     tag: BackendTag,
     _src: PhantomData<S>,
@@ -40,15 +38,9 @@ where
     S: lamfold::BlockSource + 'static,
     F: FoldFrontend<S>,
 {
-    pub(crate) fn new(
-        fs: F,
-        cache: BlockCache,
-        verifier: Box<dyn Verifier>,
-        tag: BackendTag,
-    ) -> Self {
+    pub(crate) fn new(fs: F, verifier: Box<dyn Verifier>, tag: BackendTag) -> Self {
         Self {
             fs,
-            cache,
             verifier,
             tag,
             _src: PhantomData,
@@ -77,7 +69,6 @@ where
 
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, FsError> {
         let mut cx = SubstrateCtx {
-            cache: &mut self.cache,
             verifier: &*self.verifier,
         };
         lamfold::read_path(&mut self.fs, &mut cx, path.as_str()).map_err(map_fold_err)
@@ -85,7 +76,6 @@ where
 
     fn read_at(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
         let mut cx = SubstrateCtx {
-            cache: &mut self.cache,
             verifier: &*self.verifier,
         };
         let node = lamfold::resolve(&mut self.fs, &mut cx, path.as_str()).map_err(map_fold_err)?;
@@ -116,7 +106,6 @@ where
     fn metadata(&mut self, path: &Path) -> Result<Metadata, FsError> {
         let tag = self.tag;
         let mut cx = SubstrateCtx {
-            cache: &mut self.cache,
             verifier: &*self.verifier,
         };
         let md =
@@ -132,7 +121,6 @@ where
 
     fn read_dir(&mut self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
         let mut cx = SubstrateCtx {
-            cache: &mut self.cache,
             verifier: &*self.verifier,
         };
         let entries =
@@ -158,7 +146,9 @@ fn map_kind(k: lamfold::FileKind) -> FileKind {
         lamfold::FileKind::Regular => FileKind::Regular,
         lamfold::FileKind::Directory => FileKind::Directory,
         lamfold::FileKind::Symlink => FileKind::Symlink,
-        lamfold::FileKind::Other => FileKind::Other,
+        // `lamfold::FileKind` is non_exhaustive; a kind this loader doesn't
+        // know is neither bootable content nor a directory to descend into.
+        _ => FileKind::Other,
     }
 }
 
@@ -185,5 +175,8 @@ pub(crate) fn map_fold_err(e: FoldError) -> FsError {
         FoldError::Io(_) => FsError::Io {
             source: uefi::Error::from(uefi::Status::DEVICE_ERROR),
         },
+        // `FoldError` is non_exhaustive. The read is refused either way, and
+        // "unsupported" doesn't claim the media is damaged.
+        _ => FsError::Unsupported("unrecognized lamfold error"),
     }
 }

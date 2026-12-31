@@ -1,0 +1,6 @@
+# type	path	size	sha256 (files) or target (symlinks)
+d	/loader	0	-
+d	/loader/entries	0	-
+f	/loader/entries/a.conf	37	4f40cf645863a2040472fc16dce241e97c30617da4f396bd116ee9f14898c6c1
+f	/vmlinuz	33554432	3fc81e417358b5deeb2c33d65f7e9f61a4db8f59d834316693788d15198a7aa5
+l	/vmlinuz-link	0	vmlinuz

@@ -22,7 +22,7 @@
 use alloc::{string::String, vec::Vec};
 use core::cmp::Ordering;
 
-use crate::fs_types::BackendTag;
+use crate::{btrfs_root_pure::Subvolume, fs_types::BackendTag};
 
 /// A parsed BLS Type 1 entry.
 ///
@@ -46,6 +46,12 @@ pub struct BlsEntry {
     pub linux: Option<String>,
     pub initrd: Vec<String>,
     pub efi: Option<String>,
+    /// `uki`: a Unified Kernel Image, read and started as one
+    pub uki: Option<String>,
+    /// `profile`: the profile of that UKI to start
+    pub profile: Option<u32>,
+    /// `extra`: add-ons and other resources for a `uki` entry's stub
+    pub extra: Vec<String>,
     pub options: Vec<String>,
     pub architecture: Option<String>,
     // Boot counting
@@ -57,6 +63,9 @@ pub struct BlsEntry {
     pub source_volume_index: usize,
     /// SDS-5: backend tag of the source volume.
     pub source_backend_tag: BackendTag,
+    /// The btrfs subvolume of that volume the entry was found in, when it
+    /// isn't the default one.
+    pub found_in: Option<Subvolume>,
 }
 
 impl PartialEq for BlsEntry {
@@ -77,6 +86,9 @@ impl PartialEq for BlsEntry {
             && self.linux == other.linux
             && self.initrd == other.initrd
             && self.efi == other.efi
+            && self.uki == other.uki
+            && self.profile == other.profile
+            && self.extra == other.extra
             && self.options == other.options
             && self.architecture == other.architecture
             && self.tries_left == other.tries_left
@@ -99,7 +111,8 @@ pub enum BootCountState {
 impl BlsEntry {
     /// Parse a BLS entry from a `.conf` filename + contents.
     ///
-    /// Returns `None` if neither `linux` nor `efi` is set (spec-required).
+    /// Returns `None` if none of `linux`, `efi` and `uki` is set, or `uki`
+    /// is set along with one of the others.
     /// Unknown fields are silently ignored per spec.
     pub fn parse(filename: &str, content: &str) -> Option<Self> {
         let mut entry = BlsEntry {
@@ -112,6 +125,9 @@ impl BlsEntry {
             linux: None,
             initrd: Vec::new(),
             efi: None,
+            uki: None,
+            profile: None,
+            extra: Vec::new(),
             options: Vec::new(),
             architecture: None,
             tries_left: None,
@@ -120,6 +136,7 @@ impl BlsEntry {
             // them with the real volume index + backend tag.
             source_volume_index: 0,
             source_backend_tag: "",
+            found_in: None,
         };
 
         // Parse boot-counting suffix from filename:
@@ -153,6 +170,9 @@ impl BlsEntry {
                 "sort-key" => entry.sort_key = Some(String::from(value)),
                 "linux" => entry.linux = Some(normalize_path(value)),
                 "efi" => entry.efi = Some(normalize_path(value)),
+                "uki" => entry.uki = Some(normalize_path(value)),
+                "profile" => entry.profile = value.parse().ok().or(entry.profile),
+                "extra" => entry.extra.push(normalize_path(value)),
                 "initrd" => {
                     // `initrd` may list multiple space-separated values on one line.
                     for part in value.split_whitespace() {
@@ -165,12 +185,31 @@ impl BlsEntry {
             }
         }
 
-        // Validation: at least `linux` or `efi` must be present.
-        if entry.linux.is_none() && entry.efi.is_none() {
+        // One of `linux`, `efi` and `uki` must say what to start, and `uki`
+        // doesn't go with another: systemd-boot drops such an entry too.
+        // `uki-url` needs a network stack, so it's ignored like an unknown key.
+        let others = entry.linux.is_some() || entry.efi.is_some();
+        if entry.uki.is_some() == others {
             return None;
         }
 
         Some(entry)
+    }
+
+    /// Whether `extra` names an add-on, which can change the command line. An
+    /// entry can't start as it's meant unless the add-on reaches a UKI's stub.
+    pub fn needs_addon(&self) -> bool {
+        self.extra
+            .iter()
+            .any(|path| path.to_ascii_lowercase().ends_with(".addon.efi"))
+    }
+
+    /// Whether a snippet that didn't parse names only a UKI to download,
+    /// which LamBoot can't do and which isn't a mistake in the file.
+    pub fn is_remote_only(content: &str) -> bool {
+        content
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("uki-url"))
     }
 
     /// Get the boot-count state.
@@ -467,8 +506,6 @@ fn is_version_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'~' || b == b'^' || b == b'-' || b == b'.'
 }
 
-/// Count digits after a marker character in the filename (preserves
-/// zero-padding width when generating the next boot-counter name).
 /// Split an entry's name (without `.conf`) into its base and its boot counter.
 ///
 /// The counter is `+LEFT` or `+LEFT-DONE` at the end of the name, both parts
@@ -505,15 +542,57 @@ pub fn id_before_0_17(id: &str) -> Option<&str> {
     id.rfind('+').map(|plus| &id[..plus])
 }
 
-pub fn count_digits_in_filename(filename: &str, marker: char) -> usize {
-    let name = filename.trim_end_matches(".conf");
-    if let Some(pos) = name.rfind(marker) {
-        let after = &name[pos + 1..];
-        // Count digits until a non-digit (e.g., the '-' separator).
-        after.chars().take_while(char::is_ascii_digit).count()
-    } else {
-        0
+/// The name an entry file takes when it's booted once more, or `None` when
+/// there's no try to spend (no counter, a counter at zero, or a name that
+/// isn't a `.conf` or `.efi` file).
+///
+/// UAPI.1 boot counting: `+LEFT[-DONE]` becomes `+(LEFT-1)-(DONE+1)`, so `+3`
+/// is followed by `+2-1`, `+1-2` and `+0-3`. systemd-bless-boot and
+/// systemd-boot-check-no-failures read that form, and a bare `+2` after one
+/// boot would tell them the entry was never tried. Widths stay as written,
+/// and a missing tries-done part is as wide as tries-left so it can hold the
+/// most the entry will ever count. A counter that would pass the largest
+/// number its width holds stops there.
+pub fn next_boot_counter_name(filename: &str) -> Option<String> {
+    let (stem, suffix) = [".conf", ".efi"].into_iter().find_map(|ext| {
+        let cut = filename.len().checked_sub(ext.len())?;
+        let tail = filename.get(cut..)?;
+        tail.eq_ignore_ascii_case(ext)
+            .then(|| (&filename[..cut], tail))
+    })?;
+    let (base, Some((left, done))) = split_boot_counter(stem) else {
+        return None;
+    };
+    if left == 0 {
+        return None;
     }
+    let counter = &stem[base.len() + 1..];
+    let (left_text, done_text) = counter.split_once('-').unwrap_or((counter, ""));
+    let left_width = left_text.len();
+    let done_width = if done_text.is_empty() {
+        left_width
+    } else {
+        done_text.len()
+    };
+    let done_max = 10u64.saturating_pow(done_width.min(19) as u32) - 1;
+    let new_done = (u64::from(done) + 1).min(done_max);
+    Some(alloc::format!(
+        "{base}+{:0>left_width$}-{new_done:0>done_width$}{suffix}",
+        left - 1
+    ))
+}
+
+/// Spend one try: ask `rename` to move the entry file to its next counter
+/// name. A volume that refuses the rename (read-only, full, write-protected)
+/// costs the entry nothing and never stops the boot, so the failure is
+/// `None` and the caller carries on.
+pub fn bump_boot_counter<E>(
+    filename: &str,
+    rename: impl FnOnce(&str, &str) -> Result<(), E>,
+) -> Option<String> {
+    let new_name = next_boot_counter_name(filename)?;
+    rename(filename, &new_name).ok()?;
+    Some(new_name)
 }
 
 /// Check if a BLS `architecture` field matches the current build target.

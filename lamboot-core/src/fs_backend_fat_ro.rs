@@ -37,6 +37,13 @@
 //! `fs_writer::EspWriter::new` rejects it — the native FAT path has no
 //! constructible write surface, making the no-modify guarantee a type property.
 //!
+//! # Read cost
+//!
+//! fatfs reads a file one cluster at a time and reads each next cluster's link
+//! out of the FAT with a separate 4-byte read, so a 12 MiB file on a volume with
+//! 512-byte clusters made about 74,000 BlockIO calls (about 40 seconds under
+//! OVMF). `WindowedFatAdapter` answers those from two 64 KiB windows instead.
+//!
 //! # BlockIO open mode — shared, never exclusive
 //!
 //! A FAT partition's BlockIO is held `BY_DRIVER` by the firmware FAT driver.
@@ -48,6 +55,7 @@
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
+use embedded_io::{Read as EioRead, Seek as EioSeek, SeekFrom as EioSeekFrom};
 use fatfs::{
     Error as FatError, FileAttributes as FatFileAttributes, FileSystem, FsOptions, IoBase,
     IoError as FatIoError, Read as FatRead, Seek as FatSeek, SeekFrom as FatSeekFrom,
@@ -60,11 +68,12 @@ use uefi::{
 };
 
 use crate::{
-    block_source::compute_aligned_read,
+    block_source::{compute_aligned_read, BlockSource},
     fs_backend::{
         checked_full_read_len, BackendTag, DirEntry, FileKind, FsBackend, FsError, Metadata, Path,
         Uuid,
     },
+    read_limit_pure::check_read_matches_size,
 };
 
 /// Backend tag surfaced via `FsBackend::tag()` and trust-log events. The
@@ -133,6 +142,22 @@ where
             label,
             tag,
         })
+    }
+
+    /// The error for a failed open of `path` as a file, or as a directory when
+    /// `want_dir`. fatfs answers InvalidInput when the path names the other
+    /// kind, which says nothing a caller can use, so ask whether it does.
+    fn open_error(&self, path: &Path, e: FatError<FatRoIoError>, want_dir: bool) -> FsError {
+        if matches!(e, FatError::InvalidInput) {
+            let root = self.fs.root_dir();
+            if want_dir && root.open_file(path.as_str()).is_ok() {
+                return FsError::NotDirectory;
+            }
+            if !want_dir && root.open_dir(path.as_str()).is_ok() {
+                return FsError::IsDirectory;
+            }
+        }
+        translate_fatfs_error(e)
     }
 
     /// Look up a single entry by absolute path, returning its kind/size/RO
@@ -207,9 +232,10 @@ where
 
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, FsError> {
         let root = self.fs.root_dir();
-        let mut file = root
-            .open_file(path.as_str())
-            .map_err(translate_fatfs_error)?;
+        let mut file = match root.open_file(path.as_str()) {
+            Ok(file) => file,
+            Err(e) => return Err(self.open_error(path, e, false)),
+        };
 
         // Seek to EOF to learn the size (fatfs reports it from the dir entry),
         // then rewind. Clamp the allocation to the read-contract cap so a
@@ -219,19 +245,15 @@ where
             .map_err(translate_fatfs_error)?;
         file.seek(FatSeekFrom::Start(0))
             .map_err(translate_fatfs_error)?;
-        let cap = checked_full_read_len(size)?;
-
-        let mut out = vec![0u8; cap];
-        let got = fill_from_file(&mut file, &mut out)?;
-        out.truncate(got);
-        Ok(out)
+        read_whole(&mut file, size)
     }
 
     fn read_at(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
         let root = self.fs.root_dir();
-        let mut file = root
-            .open_file(path.as_str())
-            .map_err(translate_fatfs_error)?;
+        let mut file = match root.open_file(path.as_str()) {
+            Ok(file) => file,
+            Err(e) => return Err(self.open_error(path, e, false)),
+        };
         file.seek(FatSeekFrom::Start(offset))
             .map_err(translate_fatfs_error)?;
 
@@ -267,8 +289,10 @@ where
         let dir = if path.as_str() == "/" {
             root
         } else {
-            root.open_dir(path.as_str())
-                .map_err(translate_fatfs_error)?
+            match root.open_dir(path.as_str()) {
+                Ok(dir) => dir,
+                Err(e) => return Err(self.open_error(path, e, true)),
+            }
         };
 
         let mut out = Vec::new();
@@ -290,6 +314,23 @@ where
         }
         Ok(out)
     }
+}
+
+/// Read a whole file of `size` bytes, which is what its directory entry says,
+/// and refuse a read that comes back with any other count. lamfat 0.5.0 already
+/// errors where a chain can't hold the size; this is the second check, so a
+/// reader that stops early for any reason can't hand the boot path a shorter
+/// kernel or initrd as if it were whole.
+pub(crate) fn read_whole<R>(file: &mut R, size: u64) -> Result<Vec<u8>, FsError>
+where
+    R: FatRead + IoBase<Error = FatError<FatRoIoError>>,
+{
+    let cap = checked_full_read_len(size)?;
+    let mut out = vec![0u8; cap];
+    let got = fill_from_file(file, &mut out)?;
+    check_read_matches_size(size, got)
+        .map_err(|_| FsError::Corrupt("fatfs: read returned fewer bytes than the entry's size"))?;
+    Ok(out)
 }
 
 /// Fill `dst` from a fatfs reader, looping over the short reads fatfs returns
@@ -317,18 +358,171 @@ where
 // BlockIO → fatfs IO adapter
 // ---------------------------------------------------------------------------
 
-/// Streaming `fatfs::Read + Seek` over a UEFI BlockIO partition. Maintains a
-/// virtual byte cursor; each read computes the covering LBA range and reads it
-/// block-aligned via `compute_aligned_read` (shared with the ext4 backend),
-/// copying out the requested slice. `Write` is a stub that errors — fatfs
-/// never invokes it on the read-only workload (see module docs).
-pub(crate) struct BlockIoFatAdapter {
+/// Bytes one cached window covers. fatfs reads a file one cluster at a time and
+/// looks each next cluster up in the FAT with a 4-byte read, so on a volume with
+/// 512-byte clusters a 12 MiB file is about 74,000 tiny reads. Each is one
+/// BlockIO call, and the firmware's disk stack takes about half a millisecond a
+/// call. 64 KiB turns that into a few hundred calls and stays small enough for
+/// the boot heap.
+const READ_WINDOW_BYTES: usize = 64 * 1024;
+
+/// A file's data and the FAT it is walking sit far apart and are read in turn,
+/// so one window would be evicted on every step. Two keep each walk sequential.
+const READ_WINDOWS: usize = 2;
+
+/// The firmware call underneath `WindowedFatAdapter`: fill `dst`, a whole number
+/// of blocks, from block `lba`. A trait rather than a closure so the adapter has
+/// a nameable type, and so the host tests can count the calls.
+pub(crate) trait BlockReads {
+    fn read_blocks(&mut self, lba: u64, dst: &mut [u8]) -> Result<(), FatRoIoError>;
+}
+
+/// `BlockReads` over a partition's BlockIO.
+pub(crate) struct UefiBlockReads {
     block_io: ScopedProtocol<BlockIO>,
     media_id: u32,
+}
+
+impl BlockReads for UefiBlockReads {
+    fn read_blocks(&mut self, lba: u64, dst: &mut [u8]) -> Result<(), FatRoIoError> {
+        self.block_io
+            .read_blocks(self.media_id, lba, dst)
+            .map_err(|_| FatRoIoError::Block("read_blocks failed"))
+    }
+}
+
+/// `BlockReads` over any byte source: A logical volume, or a partition that a
+/// reader other than fatfs is using. 512 is the smallest block a disk has, so
+/// every source is a whole number of them or ends in a short one that no
+/// window covers.
+pub(crate) struct SourceBlocks<S>(pub(crate) S);
+
+pub(crate) const SOURCE_BLOCK: u64 = 512;
+
+impl<S: BlockSource> BlockReads for SourceBlocks<S> {
+    fn read_blocks(&mut self, lba: u64, dst: &mut [u8]) -> Result<(), FatRoIoError> {
+        self.0
+            .seek(EioSeekFrom::Start(lba * SOURCE_BLOCK))
+            .map_err(|_| FatRoIoError::Block("seek failed"))?;
+        self.0
+            .read_exact(dst)
+            .map_err(|_| FatRoIoError::Block("read failed"))
+    }
+}
+
+/// One block-aligned span of the volume held in memory. Empty until first used.
+struct ReadWindow {
+    first_lba: u64,
+    data: Vec<u8>,
+    last_used: u64,
+}
+
+/// Streaming `fatfs::Read + Seek` over a block device. Maintains a virtual byte
+/// cursor and serves reads from two block-aligned windows of `READ_WINDOW_BYTES`
+/// each, loaded on a miss and evicted least recently used. The volume is only
+/// read, so a window can never go stale. A read of a window's size or more, or
+/// a window the firmware refuses, takes the exact block-aligned read instead
+/// (`compute_aligned_read`, shared with the ext4 backend), so it fails or
+/// succeeds as it always did. `Write` is a stub that errors: fatfs never
+/// invokes it on the read-only workload (see module docs).
+pub(crate) struct WindowedFatAdapter<R: BlockReads> {
+    reads: R,
     block_size: u64,
     position: u64,
     /// Total media byte count, for `SeekFrom::End` and read clamping.
     media_len: u64,
+    windows: [ReadWindow; READ_WINDOWS],
+    clock: u64,
+}
+
+pub(crate) type BlockIoFatAdapter = WindowedFatAdapter<UefiBlockReads>;
+
+impl<R: BlockReads> WindowedFatAdapter<R> {
+    pub(crate) fn new(reads: R, block_size: u64, media_len: u64) -> Self {
+        let idle = || ReadWindow {
+            first_lba: 0,
+            data: Vec::new(),
+            last_used: 0,
+        };
+        Self {
+            reads,
+            block_size,
+            position: 0,
+            media_len,
+            windows: [idle(), idle()],
+            clock: 0,
+        }
+    }
+
+    fn window_blocks(&self) -> u64 {
+        READ_WINDOW_BYTES as u64 / self.block_size
+    }
+
+    /// Read exactly the blocks covering `dst` from byte `start`, bypassing the
+    /// windows.
+    fn read_exact_range(&mut self, start: u64, dst: &mut [u8]) -> Result<(), FatRoIoError> {
+        let (first_lba, aligned_len, intra) =
+            compute_aligned_read(start, dst.len(), self.block_size)
+                .ok_or(FatRoIoError::Block("alignment-compute overflow"))?;
+
+        let mut buf = vec![0u8; aligned_len];
+        self.reads.read_blocks(first_lba, &mut buf)?;
+
+        dst.copy_from_slice(&buf[intra..intra + dst.len()]);
+        Ok(())
+    }
+
+    fn window_holding(&self, lba: u64) -> Option<usize> {
+        self.windows.iter().position(|w| {
+            let blocks = w.data.len() as u64 / self.block_size;
+            lba >= w.first_lba && lba - w.first_lba < blocks
+        })
+    }
+
+    /// Load the window around `lba` into the least recently used slot. `None`
+    /// when the firmware refuses the whole window, which can be a bad block the
+    /// caller never asked for.
+    fn load_window(&mut self, lba: u64) -> Option<usize> {
+        let slot = usize::from(self.windows[0].last_used > self.windows[1].last_used);
+        let window_blocks = self.window_blocks();
+        let first_lba = lba - lba % window_blocks;
+        let total_blocks = self.media_len.div_ceil(self.block_size);
+        let blocks = window_blocks.min(total_blocks.saturating_sub(first_lba));
+        let bytes = usize::try_from(blocks.checked_mul(self.block_size)?).ok()?;
+        if bytes == 0 {
+            return None;
+        }
+
+        let window = &mut self.windows[slot];
+        window.data.clear();
+        window.data.resize(bytes, 0);
+        if self.reads.read_blocks(first_lba, &mut window.data).is_err() {
+            window.data.clear();
+            return None;
+        }
+        window.first_lba = first_lba;
+        Some(slot)
+    }
+
+    /// Copy from the window holding `start` into the front of `dst`, returning
+    /// how many bytes that gave. A window the firmware refuses is answered with
+    /// the exact read of all of `dst`.
+    fn copy_from_window(&mut self, start: u64, dst: &mut [u8]) -> Result<usize, FatRoIoError> {
+        let lba = start / self.block_size;
+        let held = self.window_holding(lba).or_else(|| self.load_window(lba));
+        let Some(slot) = held else {
+            self.read_exact_range(start, dst)?;
+            return Ok(dst.len());
+        };
+
+        self.clock += 1;
+        let window = &mut self.windows[slot];
+        window.last_used = self.clock;
+        let from = (start - window.first_lba * self.block_size) as usize;
+        let n = dst.len().min(window.data.len() - from);
+        dst[..n].copy_from_slice(&window.data[from..from + n]);
+        Ok(n)
+    }
 }
 
 impl BlockIoFatAdapter {
@@ -363,13 +557,11 @@ impl BlockIoFatAdapter {
             .saturating_add(1)
             .saturating_mul(block_size);
 
-        Ok(Self {
-            block_io,
-            media_id,
+        Ok(Self::new(
+            UefiBlockReads { block_io, media_id },
             block_size,
-            position: 0,
             media_len,
-        })
+        ))
     }
 }
 
@@ -416,11 +608,11 @@ impl FatIoError for FatRoIoError {
     }
 }
 
-impl IoBase for BlockIoFatAdapter {
+impl<R: BlockReads> IoBase for WindowedFatAdapter<R> {
     type Error = FatRoIoError;
 }
 
-impl FatRead for BlockIoFatAdapter {
+impl<R: BlockReads> FatRead for WindowedFatAdapter<R> {
     fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error> {
         if dst.is_empty() {
             return Ok(0);
@@ -434,22 +626,21 @@ impl FatRead for BlockIoFatAdapter {
         let want = (dst.len() as u64).min(remaining) as usize;
         let dst = &mut dst[..want];
 
-        let (first_lba, aligned_len, intra) =
-            compute_aligned_read(self.position, dst.len(), self.block_size)
-                .ok_or(FatRoIoError::Block("alignment-compute overflow"))?;
-
-        let mut buf = vec![0u8; aligned_len];
-        self.block_io
-            .read_blocks(self.media_id, first_lba, &mut buf)
-            .map_err(|_| FatRoIoError::Block("read_blocks failed"))?;
-
-        dst.copy_from_slice(&buf[intra..intra + dst.len()]);
+        if self.window_blocks() == 0 || dst.len() >= READ_WINDOW_BYTES {
+            self.read_exact_range(self.position, dst)?;
+        } else {
+            let mut done = 0;
+            while done < dst.len() {
+                let start = self.position.saturating_add(done as u64);
+                done += self.copy_from_window(start, &mut dst[done..])?;
+            }
+        }
         self.position = self.position.saturating_add(dst.len() as u64);
         Ok(dst.len())
     }
 }
 
-impl FatWrite for BlockIoFatAdapter {
+impl<R: BlockReads> FatWrite for WindowedFatAdapter<R> {
     fn write(&mut self, _buf: &[u8]) -> Result<usize, Self::Error> {
         // Read-only by construction. fatfs never reaches this on the read
         // workload; erroring (rather than panicking) keeps an unexpected
@@ -462,7 +653,7 @@ impl FatWrite for BlockIoFatAdapter {
     }
 }
 
-impl FatSeek for BlockIoFatAdapter {
+impl<R: BlockReads> FatSeek for WindowedFatAdapter<R> {
     fn seek(&mut self, pos: FatSeekFrom) -> Result<u64, Self::Error> {
         let new = match pos {
             FatSeekFrom::Start(x) => x,
@@ -487,6 +678,75 @@ impl FatSeek for BlockIoFatAdapter {
         // returns Ok(0).
         self.position = new;
         Ok(new)
+    }
+}
+
+/// The same windows as a byte source, for a reader that isn't fatfs
+/// (lamexfat): Every driver that reads a cluster at a time pays one firmware
+/// call for each. A type of its own, so the adapter doesn't answer to both
+/// traits' `read` and `seek`.
+#[cfg_attr(
+    not(feature = "exfat"),
+    expect(
+        dead_code,
+        reason = "lamexfat is its only reader, and this build is without it"
+    )
+)]
+pub(crate) struct WindowedSource<S: BlockSource>(WindowedFatAdapter<SourceBlocks<S>>);
+
+#[cfg_attr(
+    not(feature = "exfat"),
+    expect(
+        dead_code,
+        reason = "lamexfat is its only reader, and this build is without it"
+    )
+)]
+impl<S: BlockSource> WindowedSource<S> {
+    pub(crate) fn new(source: S) -> Self {
+        Self(WindowedFatAdapter::over(source))
+    }
+}
+
+impl embedded_io::Error for FatRoIoError {
+    fn kind(&self) -> embedded_io::ErrorKind {
+        embedded_io::ErrorKind::Other
+    }
+}
+
+impl<S: BlockSource> embedded_io::ErrorType for WindowedSource<S> {
+    type Error = FatRoIoError;
+}
+
+impl<S: BlockSource> EioRead for WindowedSource<S> {
+    fn read(&mut self, dst: &mut [u8]) -> Result<usize, FatRoIoError> {
+        FatRead::read(&mut self.0, dst)
+    }
+}
+
+impl<S: BlockSource> EioSeek for WindowedSource<S> {
+    fn seek(&mut self, pos: EioSeekFrom) -> Result<u64, FatRoIoError> {
+        FatSeek::seek(
+            &mut self.0,
+            match pos {
+                EioSeekFrom::Start(x) => FatSeekFrom::Start(x),
+                EioSeekFrom::End(x) => FatSeekFrom::End(x),
+                EioSeekFrom::Current(x) => FatSeekFrom::Current(x),
+            },
+        )
+    }
+}
+
+impl<S: BlockSource> BlockSource for WindowedSource<S> {
+    fn byte_len(&self) -> u64 {
+        self.0.media_len
+    }
+}
+
+impl<S: BlockSource> WindowedFatAdapter<SourceBlocks<S>> {
+    /// Windows over a byte source.
+    pub(crate) fn over(source: S) -> Self {
+        let len = source.byte_len();
+        Self::new(SourceBlocks(source), SOURCE_BLOCK, len)
     }
 }
 

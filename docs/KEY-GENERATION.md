@@ -65,7 +65,7 @@ The db `CN` includes the year so that key rotation is self-documenting: the 2029
 ### 3.1 Set up a working directory
 
 ```
-cd ~/lamboot-dev
+cd ~/lamboot
 mkdir -p keys-gen
 cd keys-gen
 ```
@@ -88,7 +88,7 @@ x509_extensions    = v3_ca
 [ req_dn ]
 C            = US
 ST           = IL
-O            = Lamco Development
+O            = Lamco Development LLC
 OU           = LamBoot
 CN           = PLACEHOLDER
 emailAddress = office@lamco.io
@@ -156,7 +156,7 @@ x509_extensions    = v3_leaf
 [ req_dn ]
 C            = US
 ST           = IL
-O            = Lamco Development
+O            = Lamco Development LLC
 OU           = LamBoot
 CN           = LamBoot Release Signing Key 2026
 emailAddress = office@lamco.io
@@ -192,7 +192,7 @@ Expected:
 - PK, KEK: `Public-Key: (4096 bit)`, `Signature Algorithm: sha256WithRSAEncryption`
 - db: `Public-Key: (2048 bit)`, `Signature Algorithm: sha256WithRSAEncryption`
 
-All three should have `Subject:` containing `C=US, ST=IL, O=Lamco Development, OU=LamBoot`.
+All three should have `Subject:` containing `C=US, ST=IL, O=Lamco Development LLC, OU=LamBoot`. (The PK and KEK in use were made before the rename and say `O=Lamco Development`.)
 
 ### 3.7 Test-sign a binary with the db key
 
@@ -246,20 +246,11 @@ If `sbsign` or `sbverify` are missing: `sudo apt install sbsigntool` (Debian/Ubu
 
 ---
 
-## 5. Retiring the LamBoot Dev keys
+## 5. Development keys
 
-The existing `keys/*.{crt,der,key}` material has `CN=LamBoot Dev PK/KEK/db` — labeled dev by design. Those keys:
+The keys labeled `LamBoot Dev PK/KEK/db` were retired in April 2026 and are in `keys-archive/dev-keys-2026-04-retired/`. They signed drivers and modules during development, were never distributed, and must not appear in any release. `keys/` holds the production keys of §3.
 
-- Were used to sign drivers and modules shipped in `dist/EFI/LamBoot/drivers/` and `dist/EFI/LamBoot/modules/` during development.
-- Were never distributed to external users.
-- Must not appear in any production release.
-
-Retirement procedure:
-
-1. Copy current `keys/` to `keys-archive/dev-keys-2026-04-retired/` (still gitignored) with a `RETIRED.md` note stating date and reason.
-2. Replace `keys/` contents with production PK/KEK/db generated per §3.
-3. Re-sign every artifact in `dist/` using production db.key (`./build.sh` after updating `build.sh` per Task #4).
-4. Delete `keys-archive/` after successful production build + testing (retain for 90 days as rollback insurance, then shred).
+**Don't delete `keys-archive/` as a whole:** `tools/sign-lamboot.sh` needs `keys-archive/pre-llc-rename/db.crt` for every release (§2).
 
 ---
 
@@ -309,7 +300,7 @@ For future CI signing (out of scope for now, but planned):
 For a release engineer setting up a new signing host:
 
 ```
-cd ~/lamboot-dev
+cd ~/lamboot
 mkdir -p keys-gen && cd keys-gen
 # (paste the OpenSSL config from §3.2 into lamboot-key.cnf)
 
@@ -356,20 +347,21 @@ rm -rf keys-gen   # db.key has already been moved to signing host location
 
 This document is the **authoritative procedure** for creating and managing
 LamBoot's Secure Boot signing keys. The operator-facing implementation
-lives in the companion toolkit as `lamboot-signing-keys`, shipped via the
-`lamboot-tools` RPM (see [`LAMBOOT-TOOLS-OVERVIEW.md`](LAMBOOT-TOOLS-OVERVIEW.md)).
+lives in the companion toolkit as `lamboot-signing-keys`, shipped in the
+`lamboot-tools` package (see [`LAMBOOT-TOOLS-OVERVIEW.md`](LAMBOOT-TOOLS-OVERVIEW.md)).
 
 The tool wraps the OpenSSL / efitools / sbsigntool commands this document
 specifies; when a step here calls for `openssl req ...`, the tool invokes
 it with the right flags and records the result in a `rotation.json`
 manifest under a timestamped directory. Subcommands:
 
-- `generate` — initial PK / KEK / db keypair creation per §3–§5 here
+- `generate-hierarchy` — initial PK / KEK / db creation per §3 here; `generate` makes a single key
 - `rotate db|kek|pk` — cross-signed rotation (db ← KEK, KEK ← PK, PK
   self-signed with warning)
 - `enroll` — enrollment into firmware NVRAM per `docs/SECURE-BOOT-DEPLOYMENT.md`
 - `sign-binary` — SBAT-injected signing per `docs/SECURE-BOOT-AND-SIGNING-STRATEGY.md`
-- `revoke`, `list`, `show`, `verify`, `import`, `export` — lifecycle support
+- `mok-enroll`, `mok-list`, `mok-delete`, `mok-enrollment-wizard`, `ovmf-vars` — enrollment on a machine or in a VM's variable store
+- `inspect`, `status`, `export`, `backup`, `restore-backup`, `sbat-bump` — lifecycle support
 
 This doc remains authoritative for **what** and **why**; the tool is one
 safe way to execute **how**. Other execution paths (hand-run OpenSSL,

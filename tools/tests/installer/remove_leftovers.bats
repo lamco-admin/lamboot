@@ -239,6 +239,7 @@ mock_mokutil() {
 #!/usr/bin/env bash
 case "$1" in
     --list-new) [ -n "${MOCK_MOK_NEW-}" ] && printf '%b\n' "$MOCK_MOK_NEW" ;;
+    --list-enrolled) [ -n "${MOCK_MOK_ENROLLED-}" ] && printf '%b\n' "$MOCK_MOK_ENROLLED" ;;
     --revoke-import) : > "$MOCK_MOK_REVOKED" ;;
 esac
 exit 0
@@ -284,6 +285,71 @@ EOF
     export MOCK_MOK_NEW='[key 1]\n        Subject: CN=LamBoot Release Signing'
     lbq revoke_pending_mok_import
     [ ! -e "$MOCK_MOK_REVOKED" ]
+}
+
+# ===========================================================================
+# LamBoot's certificate once its files are gone
+# ===========================================================================
+
+# A certificate of a distribution or an owner, which only its fingerprint names.
+stage_other_cert() {
+    mkdir -p "${ESP}/${EFI_DIR}"
+    printf 'not the release certificate' > "${ESP}/${EFI_DIR}/db.der"
+    CERT_SUM=$(sha1sum < "${ESP}/${EFI_DIR}/db.der" | cut -c1-40 | sed 's/../&:/g; s/:$//')
+    export TMPDIR="${BATS_TEST_TMPDIR}"
+}
+
+kept_cert() { find "${BATS_TEST_TMPDIR}" -path '*lamboot-cert.*' -name db.der; }
+
+@test "flex: --remove says that LamBoot's key stays enrolled, and its command has the file" {
+    mock_mokutil
+    stage_other_cert
+    export MOCK_MOK_ENROLLED="[key 1]\nSHA1 Fingerprint: ${CERT_SUM}\n        Subject: CN=Some distribution"
+    keep_cert_for_removal
+    rm "${ESP}/${EFI_DIR}/db.der"
+    lb say_key_stays_enrolled
+    [[ "$output" == *"mokutil --delete $(kept_cert)"* ]]
+    [ "$(cat "$(kept_cert)")" = "not the release certificate" ]
+}
+
+@test "flex: nothing is said and no copy stays where the key isn't enrolled" {
+    mock_mokutil
+    stage_other_cert
+    export MOCK_MOK_ENROLLED='[key 1]\n        Subject: CN=DKMS module signing'
+    keep_cert_for_removal
+    [ -n "$(kept_cert)" ]
+    lb say_key_stays_enrolled
+    [ -z "$output" ]
+    [ -z "$(find "${BATS_TEST_TMPDIR}" -name 'lamboot-cert.*')" ]
+}
+
+@test "flex: an enrolled release key is mentioned without a certificate on the ESP" {
+    mock_mokutil
+    export MOCK_MOK_ENROLLED='[key 1]\n        Subject: CN=LamBoot Release Signing'
+    keep_cert_for_removal
+    lb say_key_stays_enrolled
+    [[ "$output" == *"mokutil --export"* ]]
+}
+
+@test "flex: a pending import of a distribution's key is withdrawn after its file is gone" {
+    mock_mokutil
+    stage_other_cert
+    export MOCK_MOK_NEW="[key 1]\nSHA1 Fingerprint: ${CERT_SUM}\n        Subject: CN=Some distribution"
+    keep_cert_for_removal
+    rm "${ESP}/${EFI_DIR}/db.der"
+    lbq revoke_pending_mok_import
+    [ -e "$MOCK_MOK_REVOKED" ]
+}
+
+@test "sec: a dry run and a chroot keep no copy of the certificate" {
+    mock_mokutil
+    stage_other_cert
+    OPT_DRY_RUN=1
+    keep_cert_for_removal
+    OPT_DRY_RUN=0
+    IS_CHROOT=1
+    keep_cert_for_removal
+    [ -z "$(kept_cert)" ]
 }
 
 # ===========================================================================
@@ -372,4 +438,144 @@ efivars_setup() {
     OPT_ROOT="${BATS_TEST_TMPDIR}/root"
     lbq remove_lamboot_efi_variables
     [ "$(ls "$LAMBOOT_EFIVARS_DIR" | grep -c "4c414d42")" -eq 3 ]
+}
+
+@test "flex: a volatile variable the firmware won't delete is no warning, a stored one is" {
+    efivars_setup
+    printf '\006\000\000\000x' > "${LAMBOOT_EFIVARS_DIR}/LamBootTelemetry-${G}"
+    printf '\007\000\000\000x' > "${LAMBOOT_EFIVARS_DIR}/LamBootState-${G}"
+    local out
+    out="$(rm() { return 1; }; remove_lamboot_efi_variables 2>&1)"
+    [[ "$out" == *"Couldn't delete EFI variable LamBootState-"* ]]
+    [[ "$out" != *"Couldn't delete EFI variable LamBootTelemetry-"* ]]
+}
+
+# ===========================================================================
+# The loader that starts the machine after --remove
+# ===========================================================================
+
+# grub_first [TRUST]: Boot0000 is a GRUB on this ESP; db's verdict is TRUST.
+grub_first() {
+    SECURE_BOOT=1
+    mkdir -p "${ESP}/EFI/GRUB"
+    printf 'shim_lock\ngrub_efi_init\n' > "${ESP}/EFI/GRUB/grubx64.efi"
+    ebm 'BootOrder: 0000\nBoot0000* GRUB\tHD(1,GPT,26ee4f6c-be7b-4356-8a62-a1e2c9e3eebd,0x800,0x100000)/\\EFI\\GRUB\\grubx64.efi'
+    mounted_source() { echo /dev/sda1; }
+    lsblk() { echo 26ee4f6c-be7b-4356-8a62-a1e2c9e3eebd; }
+    TRUST=${1:-0}
+    shim_db_trust() { return "$TRUST"; }
+}
+
+@test "flex: with Secure Boot on, a GRUB without shim that starts next is named" {
+    grub_first
+    out=$(warn_if_restored_loader_is_refused 0000 2>&1)
+    [[ "$out" == *"GRUB without shim"* && "$out" == *"Turn Secure Boot off"* ]]
+    # grub-install on Arch can leave an entry that is only the path.
+    ebm 'BootOrder: 0000\nBoot0000* file grubx64.efi\t\\EFI\\GRUB\\grubx64.efi'
+    out=$(warn_if_restored_loader_is_refused 0000 2>&1)
+    [[ "$out" == *"GRUB without shim"* ]]
+}
+
+@test "flex: a loader the firmware doesn't trust is named" {
+    grub_first 1
+    out=$(warn_if_restored_loader_is_refused 0000 2>&1)
+    [[ "$out" == *"\EFI\GRUB\grubx64.efi"* && "$out" == *"doesn't trust"* ]]
+}
+
+@test "sec: no word with Secure Boot off, for a shim, or for a loader on another disk" {
+    grub_first
+    SECURE_BOOT=0
+    [ -z "$(warn_if_restored_loader_is_refused 0000 2>&1)" ]
+    SECURE_BOOT=1
+    printf 'shim,4,UEFI shim\nMokManager\n' > "${ESP}/EFI/GRUB/grubx64.efi"
+    [ -z "$(warn_if_restored_loader_is_refused 0000 2>&1)" ]
+    grub_first
+    lsblk() { echo 00000000-be7b-4356-8a62-a1e2c9e3eebd; }
+    [ -z "$(warn_if_restored_loader_is_refused 0000 2>&1)" ]
+}
+
+@test "flex: an entry's loader is read in both of efibootmgr's spellings" {
+    ebm 'Boot0001* a\tHD(1,GPT,x)/File(\\EFI\\A\\a.efi)\nBoot0002* b\tHD(1,GPT,x)/\\EFI\\B\\b.EFI57494e\nBoot0003* c\tPciRoot(0x0)/Pci(0x1,0x0)'
+    [ "$(efi_entry_loader 0001)" = '\EFI\A\a.efi' ]
+    [ "$(efi_entry_loader 0002)" = '\EFI\B\b.EFI' ]
+    [ -z "$(efi_entry_loader 0003)" ]
+}
+
+# ===========================================================================
+# The random seed
+# ===========================================================================
+
+@test "flex: --remove takes the random seed when nothing else on the ESP uses it" {
+    printf seed > "${ESP}/loader/random-seed"
+    lbq remove_random_seed
+    [ ! -e "${ESP}/loader/random-seed" ]
+}
+
+@test "sec: the random seed stays for systemd-boot and for a UKI" {
+    printf seed > "${ESP}/loader/random-seed"
+    mkdir -p "${ESP}/EFI/systemd"
+    lbq remove_random_seed
+    [ -e "${ESP}/loader/random-seed" ]
+    rmdir "${ESP}/EFI/systemd"
+    mkdir -p "${ESP}/EFI/Linux"
+    : > "${ESP}/EFI/Linux/a.efi"
+    lbq remove_random_seed
+    [ -e "${ESP}/loader/random-seed" ]
+}
+
+# ===========================================================================
+# Whether anything can still start Linux
+# ===========================================================================
+
+loader_file() {
+    mkdir -p "${ESP}/$(dirname "$1")"
+    printf '%s\n' "$2" > "${ESP}/$1"
+}
+
+@test "flex: a boot loader left on the ESP can start the system" {
+    loader_file EFI/debian/grubx64.efi 'GRUB version 2.12'
+    lb another_linux_loader_remains
+    [ "$status" -eq 0 ]
+}
+
+@test "flex: a loader LamBoot doesn't know counts, so nobody is warned for nothing" {
+    loader_file EFI/BOOT/BOOTX64.EFI 'Limine 9'
+    lb another_linux_loader_remains
+    [ "$status" -eq 0 ]
+}
+
+@test "sec: Windows, shim alone, MokManager, a UKI and LamBoot's own copies don't start this system" {
+    loader_file EFI/Microsoft/Boot/bootmgfw.efi 'Windows Boot Manager'
+    loader_file EFI/arch/shimx64.efi 'MokManager'
+    loader_file EFI/arch/mmx64.efi 'something'
+    loader_file EFI/Linux/arch-linux.efi 'systemd-stub'
+    loader_file EFI/LamBoot/lambootx64.efi 'LamBoot'
+    loader_file EFI/BOOT/BOOTX64.EFI 'LamBoot'
+    lb another_linux_loader_remains
+    [ "$status" -ne 0 ]
+}
+
+@test "sec: an empty ESP and no firmware entry for a loader is no way to start" {
+    IS_CHROOT=0
+    ebm 'BootOrder: 0000,0001\nBoot0000* UiApp\tFvVol(7cb8bdc9)/FvFile(462caa21)\nBoot0001* UEFI QEMU HARDDISK\tPciRoot(0x0)/SCSI(0,0)'
+    lb another_linux_loader_remains
+    [ "$status" -ne 0 ]
+}
+
+@test "flex: a firmware entry for a UKI or a kernel on this ESP starts the system" {
+    IS_CHROOT=0
+    loader_file EFI/Linux/arch-linux.efi 'systemd-stub'
+    ebm 'BootOrder: 0003\nBoot0003* Arch\tFile(\\\\EFI\\\\Linux\\\\arch-linux.efi)'
+    lb another_linux_loader_remains
+    [ "$status" -eq 0 ]
+    ebm 'BootOrder: 0004\nBoot0004* Arch\tHD(1,GPT,000bc7be-4368-4290-8854-b363da30e2d6,0x800,0x200000)/\\\\vmlinuz-linux'
+    lb another_linux_loader_remains
+    [ "$status" -eq 0 ]
+}
+
+@test "sec: a firmware entry whose loader is gone doesn't count" {
+    IS_CHROOT=0
+    ebm 'BootOrder: 0003\nBoot0003* Arch\tFile(\\\\EFI\\\\GRUB\\\\grubx64.efi)'
+    lb another_linux_loader_remains
+    [ "$status" -ne 0 ]
 }

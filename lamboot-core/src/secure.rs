@@ -68,6 +68,15 @@ pub(crate) fn shim_lock_present() -> bool {
     uefi::boot::get_handle_for_protocol::<ShimLock>().is_ok()
 }
 
+/// `SHIM_IMAGE_LOADER`, which shim 16 and later install when they take over
+/// `LoadImage`.
+const SHIM_IMAGE_LOADER: uefi::Guid = uefi::guid!("1f492041-fadb-4e59-9e57-7cafe73a55ab");
+
+/// Whether `LoadImage` is shim's own.
+pub(crate) fn shim_loads_images() -> bool {
+    uefi::boot::locate_handle_buffer(uefi::boot::SearchType::ByProtocol(&SHIM_IMAGE_LOADER)).is_ok()
+}
+
 /// Read the SecureBoot variable into a yes/no.
 ///
 /// Fails closed (assume ON) on a genuinely indeterminate read, so a flaky or

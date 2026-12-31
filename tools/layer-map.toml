@@ -38,21 +38,35 @@
 acpi          = 0
 hypervisor    = 0
 smbios        = 0
+smbios_measure_pure = 0   # (pure) — the SMBIOS structures measured into PCR 1 (host-tested)
+edid_pure     = 0          # (pure) — EDID preferred resolution and graphics mode choice (host-tested)
+keyboard_layout_pure = 0   # (pure) — language tag of a HII keyboard layout (host-tested)
+sysfail_pure  = 0          # (pure) — failed firmware update in the ESRT (host-tested)
+hypervisor_cpuid = 0
+hypervisor_pure = 0
 fw_cfg        = 0
 fw_cfg_config = 0
 secure        = 0          # SB-state query (pure firmware-var read; no side effects)
 sb_classify_pure = 0       # (pure) — SecureBoot-read classification + retry (host-tested)
 input         = 0          # raw key/pointer event source
+terminal_keys_pure = 0     # (pure) — a serial terminal's escape sequences as single keys (host-tested, fuzzed)
+glyph_pure = 3             # (pure) — Unicode to the menu font's code page 437 order (host-tested)
+line_editor_pure = 3       # (pure) — one-line command line editor behind the menus' `e` key (host-tested, fuzzed)
 
 # --- Layer 1: Firmware Boundary ---
 security_override = 1
 exit_trap         = 1          # BS->Exit unwind for natively loaded images (setjmp/longjmp in asm)
 tpm               = 1
+native_mode   = 1
+firmware_report = 1
 tpm_pure      = 1          # (pure) — UEFI_IMAGE_LOAD_EVENT / device-path records for TPM events (host-tested)
 firmware_quirks   = 1
+image_path_pure   = 1          # (pure) — device paths for the images LamBoot starts (host-tested)
 
 # --- Layer 2: Storage & Filesystems (read backends + write path) ---
 fs_types                = 2
+ext4_claims_pure        = 2          # (pure) — ext4 superblock claim gate ahead of Ext4::load (host-tested, fuzzed)
+lv_open_reason_pure    = 2          # (pure) — trust-log reason= code for an LV that failed to open (host-tested)
 read_limit_pure         = 2          # (pure) — full-file read-size cap + bounds check (host-tested)
 block_source            = 2          # BlockSource/SourceReader seam (Seam A/B, SPEC-FS-BACKEND-TRAIT §5.2)
 fs_backend              = 2
@@ -60,6 +74,7 @@ fs_backend_fat          = 2
 fs_backend_fat_ro       = 2          # native read-only FAT reader (fatfs over BlockIO)
 fs_backend_ext4         = 2
 fs_backend_btrfs        = 2
+btrfs_root_pure         = 2          # (pure) — which subvolume an entry names (host-tested)
 fs_backend_xfs          = 2          # native read-only XFS reader (lamxfs over BlockIO; RHEL-family /boot)
 fs_backend_exfat        = 2          # native read-only exFAT reader (lamexfat over BlockIO; removable media)
 fs_backend_zfs          = 2          # native read-only ZFS reader (lamzfs over BlockIO; root-on-ZFS bpool)
@@ -70,33 +85,51 @@ fs_backend_lvm_dispatch = 2
 fs_backend_lvm_fat      = 2          # FAT-on-LVM (fatfs over OwnedLvReader)
 fs                      = 2
 fs_shared               = 2          # shared backend ownership (Rc<RefCell>) for FileBlockSource (boot-from-ISO)
+esp_replace_pure        = 2
 fs_writer               = 2          # the write path — Layer 2 (write)
 initrd                  = 2          # LoadFile2 initrd provider; reads via fs
 
 # --- Layer 3: Parsers & Shared Types ---
 bls_parse      = 3          # (pure) — the real BLS parser
+snapshot_pure  = 3          # (pure) — what a btrfs snapshot says about itself (host-tested)
+default_pick_pure = 3       # (pure) — which entry starts when nothing else decides (host-tested)
 pe_loader_pure = 3          # (pure)
 discovery_pure = 3          # (pure)
 loopback_cfg   = 3          # (pure) — grub loopback.cfg menuentry extractor (boot-from-ISO Path A1)
 distro_iso     = 3          # (pure) — distro-family fingerprint + kernel/initrd/cmdline table (boot-from-ISO Path A2)
 boot_types     = 3          # shared boot-entry + preflight data types
 uki            = 3          # UKI section parser
+uki_extras_pure = 3         # (pure) — what a UKI's stub is handed besides the image (host-tested)
+random_seed_pure = 2      # (pure) — systemd-boot's random seed derivation (host-tested)
+uki_entries_pure = 3        # (pure) — a UKI's menu entries: profiles, ids, aliases, name-based UUIDs (host-tested)
+uki_extras     = 3          # hands a UKI's stub its `extra` files; lists what lies beside it
 pe_loader      = 3          # native PE loader (io shell over pe_loader_pure)
 
 # --- Layer 4: Policy & State ---
 policy           = 4
+menu_session  = 4          # what a menu may do besides picking: edit a line, store the default
 boot_route_pure  = 4          # (pure) — native-vs-firmware load-route decision (host-tested)
 sb_reject_pure   = 4          # (pure) — deterministic SB db-reject classification (host-tested)
 autodiscovery = 4
 preflight     = 4
+snapshot_shelf = 4         # the snapshots of the installed system, read for the submenu
 health        = 4
+boot_next     = 4          # Windows by the firmware, through BootNext and a restart
+other_esp_pure = 4          # (pure) — which volumes hold loaders, duplicates, names (host-tested)
+esp_loaders = 7             # loaders on every ESP, and XBOOTLDR on the ESP's disk
+boot_next_pure = 4         # (pure) — which Boot#### starts a file, and a firmware that ignores BootNext (host-tested)
+boot_health_pure = 4          # (pure) — what a start does to the crash counter (host-tested)
 bli           = 4          # Boot Loader Interface variables (systemd's bootctl / systemctl contract)
+random_seed   = 4          # the seed file, the system token and the configuration table
 bli_pure      = 4          # (pure) — BLI feature bits, entry ids, timeouts, request matching (host-tested)
 policy_pure   = 4          # (pure) — policy fields, policy.toml parser, compiled-in floor (host-tested)
 boot_entry    = 4          # boot-entry identity (self-loop guard) + NVRAM Boot#### self-install
 boot_entry_pure = 4        # (pure) — EFI_LOAD_OPTION / BootOrder byte codecs (host-tested)
 partitions    = 4          # GPT/XBOOTLDR discovery feeding policy/state
 partition_classify_pure = 4 # (pure) — legacy-MBR os_type mountability classifier (host-tested)
+lvm_label_probe_pure = 4    # (pure) — where an LVM PV label may sit, for the partition probe (host-tested)
+md_raid_pure  = 4           # (pure) — superblock of an md RAID1 member, for the partition probe (host-tested)
+zfs_label_probe_pure = 4    # (pure) — ZFS label uberblock-ring offsets and magic scan for the partition probe (host-tested)
 drivers       = 4          # policy-gated legacy FS-driver loader
 bls           = 4          # BLS discovery coordinator (io shell over the L3 bls_parse;
                            #   drives health boot-counter + autodiscovery — Policy & State)
@@ -113,6 +146,7 @@ version        = 5          # (cross-cutting) build identity
 # --- Layer 6: Presentation ---
 gui     = 6
 console = 6
+factory_reset = 6
 
 # --- Layer 7: Orchestration ---
 boot      = 7
@@ -130,8 +164,11 @@ modules = ["diag", "version", "telemetry", "trust_log", "trust_log_pure"]
 # coordinator (drives health + autodiscovery), so bls→bls_parse is an ordinary
 # downward edge, not a same-layer pure-pair exemption.
 pe_loader_pure = "pe_loader"
+uki_extras_pure = "uki_extras"
 bli_pure = "bli"
+random_seed_pure = "random_seed"
 policy_pure = "policy"
 tpm_pure = "tpm"
 trust_log_pure = "trust_log"
 discovery_pure = "discovery"
+other_esp_pure = "esp_loaders"

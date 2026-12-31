@@ -14,6 +14,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Run by hand on any branch, so a branch can be checked before it is merged:
+  #   gh workflow run ci.yml --ref BRANCH
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -61,6 +64,16 @@ jobs:
       - name: Clippy, host test crate
         run: cd lamboot-fs-tests && cargo clippy --locked --all-targets -- -D warnings
 
+  reproducible:
+    name: Two builds give the same binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build twice in different directories and compare every .efi
+        # docs/REPRODUCIBLE-BUILDS.md
+        run: tools/ci/reproducible-build.sh "$RUNNER_TEMP/reproducible-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
   host-tests:
     name: Host tests (pure modules)
     runs-on: ubuntu-latest
@@ -75,9 +88,34 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install bats
-        run: sudo apt-get update && sudo apt-get install -y bats
+        run: sudo apt-get update && sudo apt-get install -y bats sqv
       - name: Run installer dual-contract suite
         run: bats tools/tests/installer/ < /dev/null
+
+      - name: Packaging tests
+        # The published tree carries no packaging/, so there is nothing to run there.
+        if: hashFiles('packaging/release.toml') != ''
+        run: bats tools/tests/packaging/ < /dev/null
+
+  proxmox-tests:
+    name: Proxmox host tools tests (bats)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install what the suites use
+        # Each of these is something a test would otherwise skip without:
+        # systemd-analyze, bwrap, virt-fw-vars, openssl.
+        run: >-
+          sudo apt-get update && sudo apt-get install -y bats python3 perl openssl git
+          systemd bubblewrap python3-virt-firmware
+      - name: Run the suites, and fail on any skipped test
+        run: |
+          set -o pipefail
+          bats --formatter tap tools/tests/proxmox/ < /dev/null | tee "$RUNNER_TEMP/proxmox.tap"
+          if grep -E '^ok [0-9]+ .* # skip' "$RUNNER_TEMP/proxmox.tap"; then
+            echo "::error::tests were skipped; install what they need"; exit 1
+          fi
 
   python-tests:
     name: Python tests (lamboot-inspect, archinstall plugin)
@@ -126,3 +164,25 @@ jobs:
             echo "::error::unresolved placeholder markers found"; exit 1
           fi
           echo "no placeholder markers"
+
+  packages:
+    name: Package builds and installs (${{ matrix.channel }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # deb, rpm and aur repackage the -bin tarball: stub loaders stand in
+        # for the signed ones, which need keys CI doesn't hold. deb-main builds
+        # the real loader from source in Debian unstable, and aur-source does the
+        # same on Arch.
+        channel: [deb, deb-main, rpm, aur, aur-source, archinstall]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build the package in a container, install it in a clean one, check the files
+        # The published tree carries no packaging/, so there is nothing to build there.
+        # Nothing is uploaded or published: the packages stay in the work directory.
+        if: hashFiles('tools/ci/package-smoke.sh') != '' && hashFiles('packaging/deb/**') != ''
+        run: tools/ci/package-smoke.sh "${{ matrix.channel }}"
+        env:
+          SMOKE_WORK: ${{ runner.temp }}/package-smoke

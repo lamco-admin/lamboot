@@ -34,6 +34,7 @@ use log::{debug, info};
 use uefi::{proto::media::fs::SimpleFileSystem, Handle};
 
 use crate::{
+    btrfs_root_pure::Subvolume,
     fs_backend::{
         BackendTag, DirEntry, FsBackend, FsError, FsStream, Metadata, Path, PathBuf, Uuid,
     },
@@ -151,7 +152,10 @@ impl VolumeCache {
         Some(data)
     }
 
-    fn insert(&mut self, key: CacheKey, data: Arc<[u8]>) {
+    /// Keep a copy of `data`, if it fits. The check comes before the copy: A
+    /// kernel or a UKI is far over the limit, and copying it first doubled the
+    /// memory its load needed.
+    fn insert(&mut self, key: CacheKey, data: &[u8]) {
         let data_len = data.len();
         if data_len > self.limit_bytes {
             return;
@@ -164,7 +168,10 @@ impl VolumeCache {
             }
         }
         self.used_bytes += data_len;
-        self.entries.push_front(CacheEntry { key, data });
+        self.entries.push_front(CacheEntry {
+            key,
+            data: Arc::from(data),
+        });
     }
 
     fn invalidate_path(&mut self, path: &Path) {
@@ -186,6 +193,9 @@ impl VolumeCache {
 // Volume — the caller-facing handle
 // ---------------------------------------------------------------------------
 
+/// Each open view holds its own chunk map, so their number is bounded.
+const MAX_SUBVOLUME_VIEWS: usize = 8;
+
 /// A mounted filesystem, routed through a concrete backend.
 ///
 /// `Volume` owns the backend. Dropping a `Volume` drops the backend, which
@@ -197,11 +207,16 @@ pub(crate) struct Volume {
     identity: VolumeIdentity,
     backend: BackendOwn,
     cache: VolumeCache,
+    /// btrfs subvolumes asked for so far, `None` for one that isn't there.
+    views: Vec<(Subvolume, Option<Box<Volume>>)>,
     /// FAT-only shortcut — set when the volume was constructed from a
     /// `FatBackend`. Exposes the underlying `SimpleFileSystem` handle so
     /// `EspWriter` and `boot::chainload_efi` can reuse it without a dyn
     /// downcast. `None` for every non-FAT backend.
     fat_handle: Option<Handle>,
+    /// One half of a software RAID mirror. The other half is out of reach here,
+    /// so a write would make the two differ behind the running system's back.
+    mirror_half: bool,
 }
 
 impl Volume {
@@ -213,8 +228,18 @@ impl Volume {
             identity,
             backend: BackendOwn::Owned(Box::new(backend)),
             cache: VolumeCache::new(),
+            views: Vec::new(),
             fat_handle: Some(handle),
+            mirror_half: false,
         }
+    }
+
+    pub(crate) fn set_mirror_half(&mut self, mirror_half: bool) {
+        self.mirror_half = mirror_half;
+    }
+
+    pub(crate) fn is_mirror_half(&self) -> bool {
+        self.mirror_half
     }
 
     /// Construct a volume from any non-FAT backend + identity.
@@ -223,8 +248,33 @@ impl Volume {
             identity,
             backend: BackendOwn::Owned(backend),
             cache: VolumeCache::new(),
+            views: Vec::new(),
             fat_handle: None,
+            mirror_half: false,
         }
+    }
+
+    /// The btrfs subvolume this volume reads, `None` on other filesystems.
+    pub(crate) fn subvolume_id(&mut self) -> Option<u64> {
+        self.backend_mut(|b| b.subvolume_id())
+    }
+
+    /// This volume as a mount of `subvolume` shows it, `None` when the volume
+    /// has no such subvolume.
+    pub(crate) fn view(&mut self, subvolume: &Subvolume) -> Option<&mut Volume> {
+        let at = if let Some(at) = self.views.iter().position(|(s, _)| s == subvolume) {
+            at
+        } else {
+            let view = self
+                .backend_mut(|b| b.open_subvolume(subvolume))
+                .map(|backend| Box::new(Volume::from_backend(self.identity.clone(), backend)));
+            if self.views.len() == MAX_SUBVOLUME_VIEWS {
+                self.views.remove(0);
+            }
+            self.views.push((subvolume.clone(), view));
+            self.views.len() - 1
+        };
+        self.views[at].1.as_deref_mut()
     }
 
     /// Run `f` with a `&mut dyn FsBackend`, whether the backend is owned outright
@@ -339,7 +389,7 @@ impl Volume {
         // multi-MB memcpy wasted on every kernel/initrd/UKI load (each read
         // exactly once, i.e. always a miss).
         let data = self.backend_mut(|b| b.read(path))?;
-        self.cache.insert(key, Arc::from(data.as_slice()));
+        self.cache.insert(key, &data);
         Ok(data)
     }
 
@@ -361,7 +411,7 @@ impl Volume {
         // Miss path: return the freshly-read bytes directly, cache one copy.
         // See `read` — avoids the redundant second full-buffer copy.
         let data = self.backend_mut(|b| b.read_at(path, offset, len))?;
-        self.cache.insert(key, Arc::from(data.as_slice()));
+        self.cache.insert(key, &data);
         Ok(data)
     }
 
@@ -412,6 +462,11 @@ impl Volume {
     ) -> Result<Vec<u8>, FsError> {
         let pb = PathBuf::from_str(&normalize_path_string(path))?;
         self.read_at(pb.as_path(), offset, len)
+    }
+
+    pub(crate) fn metadata_str(&mut self, path: &str) -> Result<Metadata, FsError> {
+        let pb = PathBuf::from_str(&normalize_path_string(path))?;
+        self.metadata(pb.as_path())
     }
 
     pub(crate) fn exists_str(&mut self, path: &str) -> bool {

@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "diag-shell"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "log",
  "uefi",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "lamboot-core"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "embedded-io",
  "ext4-view",
@@ -219,19 +219,34 @@ dependencies = [
 
 [[package]]
 name = "lamboot-fs-tests"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
+ "embedded-io",
  "ext4-view",
+ "lambutter",
+ "lamexfat",
+ "lamfat",
+ "lamfold",
+ "lamfold-cramfs",
+ "lamfold-erofs",
+ "lamfold-iso",
+ "lamfold-romfs",
+ "lamfold-squash",
+ "lamfold-udf",
+ "lamlvm",
+ "lamxfs",
+ "lamzfs",
  "log",
  "sha2",
+ "uefi",
  "zstd",
 ]
 
 [[package]]
 name = "lambutter"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "757c2132a5ccc3e0b60b49a73af22fe0714ff3dc6bd8c889931c215358c32741"
+checksum = "87efeab634d1efa4b0c880a9d7eb183adbcb775db8a9e5083210690f6804daba"
 dependencies = [
  "bitflags",
  "crc",
@@ -242,15 +257,15 @@ dependencies = [
 
 [[package]]
 name = "lamexfat"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ce638ea6ec9b137cb5c28e7b8891b57a1c3fb88b317ccc07f34b3dd36712921"
+checksum = "a3c835236ab432471502ca4b7240277f137facf8348b6483ccc3ecb73f06f812"
 
 [[package]]
 name = "lamfat"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7d4340238d6ebca31df00ac672df6615e3250247da0b31dfb8e2851e388fbf1"
+checksum = "6680feddb56260d7e6424c829aaf8cffd1da87c94f066029ff69a084ceea08f7"
 dependencies = [
  "bitflags",
  "log",
@@ -258,9 +273,9 @@ dependencies = [
 
 [[package]]
 name = "lamfold"
-version = "0.1.5"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4493321e1d73352fa58b08226a791eaa10f3aa95252c5c97f17f6bd1229ac99e"
+checksum = "660da1956e917003b44bc52aba6937c4eedcb660580fe3d8b403217e33dd4a76"
 dependencies = [
  "lz4_flex",
  "lzma-rust2",
@@ -268,68 +283,67 @@ dependencies = [
  "miniz_oxide",
  "ruzstd",
  "sha2",
- "zerocopy",
 ]
 
 [[package]]
 name = "lamfold-cramfs"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9382e8aca72c028a48f62e7f80891e5cce631758529c0b82decbb93840737b2b"
+checksum = "7d10a76b74752d471812e1d2b92be3dbfd247eb939777626a7a853d7ecfd10b1"
 dependencies = [
  "lamfold",
 ]
 
 [[package]]
 name = "lamfold-erofs"
-version = "0.1.3"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "395c8776e5617beca7f1bb77b56db5ab2bb3fee2872a19cc000d091ad335a652"
+checksum = "4d0ded8fb5a4566f0517943f7a30c072fd5b1d821f9d485af7f7e440b5cf00b1"
 dependencies = [
  "lamfold",
 ]
 
 [[package]]
 name = "lamfold-iso"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20ebbc18d155493063f129e55aefdf20cd8d49097bbc417579ac229a793c4438"
+checksum = "47a4717d1467de59b711343c25c8a11d2e51af412effaab8596d5fd9275a3f7d"
 dependencies = [
  "lamfold",
 ]
 
 [[package]]
 name = "lamfold-romfs"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd9bc363e36234f158cb3fefdb79412b9382fd77b5873866b422ebb86714a861"
+checksum = "288ddf512215683e98be838b5c669031353c832937210e003936c606b27e1f1f"
 dependencies = [
  "lamfold",
 ]
 
 [[package]]
 name = "lamfold-squash"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b4ff8596ea3045df8e0b0b89fffdab0611c8660d744de784afafd2a1b0e09f"
+checksum = "f7ea1b5fee4ef88e3c271c5c7d608ab080ed1b27aeb0ac85c13addd3885f4186"
 dependencies = [
  "lamfold",
 ]
 
 [[package]]
 name = "lamfold-udf"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "503dfa32ad58d6a22fcb1d7ab0e87c2331321270a84b3bb5b3f4e32b8c16d846"
+checksum = "7bf636824ed478563cef45a405cf9a33adf46625435937c4a02c37f58829ab32"
 dependencies = [
  "lamfold",
 ]
 
 [[package]]
 name = "lamlvm"
-version = "0.1.3"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8d20030a864ffd9a89e436950ae4adf5354548adc1aee657d717e32fb08f131"
+checksum = "51238a7e3a4279a1bed4cf6f87527c6acbd25308f8d3205266b711a78501663a"
 dependencies = [
  "embedded-io",
  "nom",
@@ -340,18 +354,18 @@ dependencies = [
 
 [[package]]
 name = "lamxfs"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5357c69ceba7772e4eb3950c5af7ab19d218ae4cfb91243558c31f74ffd453a9"
+checksum = "a78ca6a501a9cc360aab969da4921dae67ef1d5ef339e7da387781f3b57044bc"
 dependencies = [
  "crc",
 ]
 
 [[package]]
 name = "lamzfs"
-version = "0.1.4"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8888ee4160146fd379f3cf2f0e5aefa6f7acf4073386bc2f6e9f5aded47a3d5d"
+checksum = "eba753d2b7b009df653c993c4532a0f6a8c8e8007d33bf7e9d179b4f2d663c48"
 dependencies = [
  "blake3",
  "lz4_flex",
@@ -380,9 +394,9 @@ checksum = "6a027efd2ad3c4dbb4123b5c018e3efbe7f6236da7c7612f122dad030f5d2de5"
 
 [[package]]
 name = "lzma-rust2"
-version = "0.19.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c1bf3331fb5cf60f2ef15b63361f6cc39492a5d94c096053c395515e17d147f"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
 dependencies = [
  "sha2",
 ]
@@ -398,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "mem-quick"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "log",
  "uefi",
@@ -437,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "nvme-diag"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "log",
  "uefi",
@@ -445,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "pci-inventory"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "log",
  "uefi",

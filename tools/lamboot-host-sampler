@@ -68,7 +68,10 @@ find_esp_mount() {
             # Confirm vfat (catches the /boot=ext4 case where ESP is
             # actually at /boot/efi).
             local fstype
-            fstype=$(findmnt -no FSTYPE "$m" 2>/dev/null)
+            # Topmost mount, as mounted_fstype in lamboot-install: once an
+            # automounted /efi has fired, plain `findmnt` prints "autofs" and
+            # "vfat" on two lines, and neither line alone is a match.
+            fstype=$(findmnt -n -o FSTYPE --target "$m" 2>/dev/null | tail -n 1)
             if [ "$fstype" = "vfat" ]; then
                 echo "$m"
                 return 0

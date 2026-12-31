@@ -1,7 +1,7 @@
 # LamBoot Developer Guide
 
-**Version:** 0.16.5
-**Updated:** 2026-06-08
+**Version:** 0.18.0
+**Updated:** 2026-12-30
 **Audience:** new contributors, integrators, and anyone reading the LamBoot source
 
 ---
@@ -9,7 +9,7 @@
 ## 1. Project layout
 
 ```
-lamboot-dev/
+lamboot/
 ├── Cargo.toml                     Workspace manifest
 ├── lamboot-core/.cargo/config.toml  Default target = x86_64-unknown-uefi (one per UEFI crate; the root has none)
 ├── build.sh                       Build both targets + modules, prepare dist/
@@ -52,9 +52,12 @@ lamboot-dev/
 │       ├── pe_loader_pure.rs       Layer 3 — v0.16.1 hand-rolled no_std PE/COFF reader (load-bearing COFF + PE32+ fields from fixed offsets; no goblin, no DOS-stub parse)
 │       ├── smbios.rs              SMBIOS string extraction for diagnostics
 │       ├── tpm.rs                 TPM 2.0 measured boot (TCG2)
-│       ├── trust_log.rs           v0.8.3 — JSON-lines audit log
+│       ├── trust_log.rs           JSON-lines trust log
 │       ├── boot_entry.rs          Layer 4 — v0.16.3 boot-entry identity + NVRAM Boot#### self-install
-│       └── boot_entry_pure.rs     Layer 4 — host-tested EFI_LOAD_OPTION/BootOrder byte codecs
+│       ├── boot_entry_pure.rs     Layer 4 — host-tested EFI_LOAD_OPTION/BootOrder byte codecs
+│       └── ...                    102 modules in all: ARCHITECTURE-LAYERS.md §7 lists them
+├── lamboot-fs-tests/              Host tests of the pure modules (`cargo test`)
+├── fuzz/                          Fuzz targets for the parsers
 ├── lamboot-modules/               Chainloaded diagnostic EFI applications
 │   ├── diag-shell/
 │   ├── mem-quick/
@@ -62,7 +65,7 @@ lamboot-dev/
 │   └── pci-inventory/
 ├── tools/                         Host-side tooling
 │   ├── lamboot-install            Install script (bash)
-│   ├── sign-lamboot.sh            Sign bootloader + drivers + modules
+│   ├── sign-lamboot.sh            Sign bootloader + modules
 │   ├── sign-unlock / sign-lock    Session-cached signing-key unlock
 │   ├── lamboot-monitor.py         Proxmox host-side VM boot health monitor
 │   ├── layer-map.toml             Source of truth for the 8-layer module map
@@ -72,7 +75,7 @@ lamboot-dev/
 ├── examples/                      Sample policy.toml, BLS entries
 ├── dist/                          Build output (gitignored)
 ├── keys/                          Signing keys (gitignored)
-├── .github/workflows/ci.yml       CI: fmt + clippy + cargo check + layer contract
+├── .github/workflows/ci.yml       CI: the same checks, the tests, the reproducible build
 └── .githooks/                     pre-commit: fmt + clippy + cargo check + layer contract
 ```
 
@@ -112,13 +115,17 @@ cargo clippy
 ./run-qemu.sh
 ```
 
-**No `cargo test` for UEFI targets** — UEFI binaries cannot run on the host. Tests that must run cross-compiled live inside in-tree runtime check modules; QEMU is the integration-test vehicle.
+**No `cargo test` for UEFI targets** — UEFI binaries cannot run on the host. The pure modules (`*_pure.rs` and the parsers) are tested there by the `lamboot-fs-tests` crate:
+
+```bash
+cd lamboot-fs-tests && cargo test --locked
+```
+
+The installer and the kernel hook have `bats` tests in `tools/tests/`. QEMU is the integration-test vehicle.
 
 ---
 
 ## 4. Coding standards (enforced)
-
-See `CLAUDE.md` in the repo root for the canonical rules. Summary:
 
 ### Comments
 - Write *why* comments, not *what* comments. If the code's intent isn't obvious, add a one-line rationale. Don't restate the code.
@@ -197,14 +204,13 @@ See `CLAUDE.md` in the repo root for the canonical rules. Summary:
    }
    ```
 4. Add `"lamboot-modules/my-diag"` to the root `Cargo.toml` `workspace.members`.
-5. Add a manifest entry in `dist/EFI/LamBoot/modules/manifest.toml`:
+5. Add a manifest entry in `lamboot-modules/manifest.toml`:
    ```toml
    [modules.my-diag]
    name = "My Diagnostic"
-   description = "What it does in one sentence"
-   version = "0.1.0"
    ```
-6. Rebuild via `./build.sh`. The module appears in the LamBoot menu.
+6. Add the module's name to the module lists in `build.sh` (the `cargo build` and `for mod_name` lines, for both architectures).
+7. Rebuild via `./build.sh`. The module appears in the LamBoot menu.
 
 ---
 
@@ -215,7 +221,7 @@ See `CLAUDE.md` in the repo root for the canonical rules. Summary:
 # Stores keys/pk.{key,crt}, keys/kek.{key,crt}, keys/db.{key,crt}
 
 # One-time per session: unlock the signing key into tmpfs
-./tools/sign-unlock
+source tools/sign-unlock
 # Prompts for the db.key passphrase, stashes it in
 # /run/user/$UID/lamboot-signing/db.key, exports LAMBOOT_SIGN_KEY.
 
@@ -225,10 +231,10 @@ See `CLAUDE.md` in the repo root for the canonical rules. Summary:
 # Produces dist/EFI/LamBoot/lambootx64-signed.efi and db.der.
 
 # End of session
-./tools/sign-lock   # Drops the unlocked key from tmpfs
+source tools/sign-lock   # Drops the unlocked key from tmpfs
 ```
 
-The signing script uses `llvm-objcopy` to embed the SBAT section; falls back to GNU `objcopy` with a warning because GNU objcopy corrupts UEFI PE binaries in some configurations.
+The signing script uses `llvm-objcopy` to embed the SBAT section; without it the script stops, because GNU `objcopy` corrupts UEFI PE binaries in some configurations. `LAMBOOT_ALLOW_GNU_OBJCOPY=1` allows GNU `objcopy` for a build that nobody will boot.
 
 ---
 
@@ -238,7 +244,10 @@ The signing script uses `llvm-objcopy` to embed the SBAT section; falls back to 
 1. `cargo fmt --check` (nightly)
 2. `cargo clippy` — all warnings treated as errors
 3. `cargo check --target x86_64-unknown-uefi`
-4. `python3 tools/check-layers.py` — the layer contract: every module must carry a `//! Layer: N` declaration matching `tools/layer-map.toml`, and the dependency graph must stay an acyclic DAG with no upward edges. `.github/workflows/ci.yml` runs the same four checks on every push.
+4. `python3 tools/check-layers.py` — the layer contract: every module must carry a `//! Layer: N` declaration matching `tools/layer-map.toml`, and the dependency graph must stay an acyclic DAG with no upward edges
+5. A check that the installer and the loader agree on the file systems LamBoot reads, a scan for left-over placeholders, and the installer's `bats` tests where `bats` is installed
+
+`.github/workflows/ci.yml` runs these on every push, and the host tests, the Python tests, the license notices, the packages and a comparison of two builds as well.
 
 Enabled via `git config core.hooksPath .githooks` (already set in this repo). To run manually:
 
@@ -250,8 +259,8 @@ Enabled via `git config core.hooksPath .githooks` (already set in this repo). To
 
 ## 8. Release cadence
 
-1. Land features on `main` with feature-complete commits.
-2. Bump version in `Cargo.toml` (`workspace.package.version`).
+1. Merge finished features to `main`.
+2. Bump the version: `tools/sync-versions.sh --bump X.Y.Z` changes it everywhere.
 3. Update `CHANGELOG.md` with a new dated section.
 4. Build + sign: `./build.sh && ./tools/sign-lamboot.sh`.
 5. Package: `./package-release.sh`.
@@ -262,10 +271,10 @@ Enabled via `git config core.hooksPath .githooks` (already set in this repo). To
 ## 9. Debugging tips
 
 - **QEMU serial log.** Every test harness pipes to a file — grep that first for `ERROR` / `trust:` / `Security`.
-- **SB failures leave artefacts.** If the firmware refuses to boot LamBoot with SB enabled, check the trust log — `\loader\boot-trust.log` is written before handoff, readable from any Linux booted afterward.
+- **SB failures leave artifacts.** If the firmware refuses to boot LamBoot with SB enabled, check the trust log — `\loader\boot-trust.log` is written before handoff, readable from any Linux booted afterward.
 - **Binary integrity after signing.** `sbverify --cert keys/db.crt dist/EFI/LamBoot/lambootx64-signed.efi` — if this fails, the signing pipeline is broken. If it passes but firmware refuses, the cert isn't enrolled.
 - **Shim ACCESS_DENIED on kernel.** This is typically not LamBoot; it's ShimLock::Verify failing on the kernel. Check the kernel's signature separately with `sbverify`.
-- **Driver loading failures.** Under SB, filesystem drivers must be signed *and* SecurityOverride must be active. Check the trust log; look for `driver_rejected` events with reason.
+- **Driver loading failures.** Under SB, filesystem drivers must be signed *and* SecurityOverride must be active. Check the trust log; look for `legacy_driver_rejected` events, which have the path and the status.
 
 ---
 
@@ -277,8 +286,7 @@ See `CONTRIBUTING.md` for:
 - DCO / sign-off (recommended but not required)
 
 **Good first issues:**
-- Diagnostic modules (NVMe SMART richness, PCI enumeration completeness, memory-test patterns)
-- New filesystem driver packaging (testing, signing)
+- Diagnostic modules (PCI enumeration completeness, memory-test patterns)
 - Distro-specific install script hardening (OpenSUSE, Arch, Gentoo equivalence)
 - Documentation refinements for unusual hardware platforms
 - Localization of the GUI

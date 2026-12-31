@@ -1,0 +1,29 @@
+{"seq":0,"event":"boot_start","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"version=0.17.1 arch=x86_64 sb=Disabled crash_counter=0"}
+{"seq":1,"event":"firmware_quirks_applied","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"none"}
+{"seq":2,"event":"input_subsystem","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"simple_text_input=3 simple_pointer=1 usb_io=1"}
+{"seq":3,"event":"policy_loaded","path":"/EFI/LamBoot/policy.toml","size":0,"sha256":"","verified_via":"","status":"SUCCESS"}
+{"seq":4,"event":"volume_mounted","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"backend=ext4-view@1.0.0 fs_uuid=f36e4b12-3746-4f2d-8f1d-5b3739408c62 partition_guid=68b62533-edd9-4f4b-8547-81729ea8056a index=2"}
+{"seq":5,"event":"lvm_probe_pass_start","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"discovered_partitions=3 candidate_handles=3 source=gpt_typed"}
+{"seq":6,"event":"lvm_pv_probe","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"source=gpt_typed partition_guid=68b62533-edd9-4f4b-8547-81729ea8056a signature_found=false"}
+{"seq":7,"event":"lvm_pv_probe","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"source=gpt_typed partition_guid=96e2cfaa-dfbd-44c1-ac85-43dffb396673 signature_found=true"}
+{"seq":8,"event":"lvm_lv_open_failed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"lv_name=root source=gpt_typed partition_guid=96e2cfaa-dfbd-44c1-ac85-43dffb396673 error_token=unsupported reason=not_linear"}
+{"seq":9,"event":"lvm_lv_open_failed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"lv_name=pve-root source=gpt_typed partition_guid=96e2cfaa-dfbd-44c1-ac85-43dffb396673 error_token=unsupported reason=no_such_lv"}
+{"seq":10,"event":"lvm_lv_open_failed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"lv_name=system source=gpt_typed partition_guid=96e2cfaa-dfbd-44c1-ac85-43dffb396673 error_token=unsupported reason=no_such_lv"}
+{"seq":11,"event":"lvm_lv_open_failed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"lv_name=ubuntu-lv source=gpt_typed partition_guid=96e2cfaa-dfbd-44c1-ac85-43dffb396673 error_token=unsupported reason=no_such_lv"}
+{"seq":12,"event":"lvm_lv_open_failed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"lv_name=rootlv source=gpt_typed partition_guid=96e2cfaa-dfbd-44c1-ac85-43dffb396673 error_token=unsupported reason=no_such_lv"}
+{"seq":13,"event":"lvm_pv_probe","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"source=gpt_typed partition_guid=00000000-0000-0000-0000-000000000000 signature_found=false"}
+{"seq":14,"event":"lvm_probe_pass_end","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"pv_signatures_found=1"}
+{"seq":15,"event":"bls_entries_found","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"volume_index=0 backend=fat count=0"}
+{"seq":16,"event":"bls_entries_found","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"volume_index=2 backend=ext4-view@1.0.0 count=2"}
+{"seq":17,"event":"entries_discovered","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"total=3 extra_volumes=2"}
+{"seq":18,"event":"boot_entry_self_installed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"num=0005 status=already_present"}
+{"seq":19,"event":"entry_selected","path":"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Forty Five)","size":0,"sha256":"","verified_via":"","status":"","note":"id=bls-0b77107b57cb4eeda5827d41becfc951-7.2.11-300.fc45.x86_64"}
+{"seq":20,"event":"boot_attempt","path":"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Forty Five)","size":0,"sha256":"","verified_via":"","status":"","note":"id=bls-0b77107b57cb4eeda5827d41becfc951-7.2.11-300.fc45.x86_64 kind=LinuxLegacy { kernel_path: \"\\\\vmlinuz-7.2.11-300.fc45.x86_64\", initrd_paths: [\"\\\\initramfs-7.2.11-300.fc45.x86_64.img\"], options: \"root=/dev/mapper/fedora_lambutter--fedora45--thinp-root ro console=ttyS0,115200n8 console=tty0 rd.lvm.lv=fedora_lambutter-fedora45-thinp/root rhgb quiet\" }"}
+{"seq":21,"event":"kernel_load_phase","path":"\\vmlinuz-7.2.11-300.fc45.x86_64","size":0,"sha256":"","verified_via":"","status":"","note":"phase=resolve_volume"}
+{"seq":22,"event":"kernel_load_phase","path":"\\vmlinuz-7.2.11-300.fc45.x86_64","size":0,"sha256":"","verified_via":"","status":"","note":"phase=read_bytes_start volume_index=2 backend=ext4-view@1.0.0"}
+{"seq":23,"event":"kernel_load_phase","path":"\\vmlinuz-7.2.11-300.fc45.x86_64","size":0,"sha256":"","verified_via":"","status":"","note":"phase=read_bytes_done size=19024232"}
+{"seq":24,"event":"kernel_load_phase","path":"\\vmlinuz-7.2.11-300.fc45.x86_64","size":0,"sha256":"","verified_via":"","status":"","note":"phase=bytes_acquired total_size=19024232 backend=ext4-view@1.0.0"}
+{"seq":25,"event":"kernel_measurement_skipped","path":"\\vmlinuz-7.2.11-300.fc45.x86_64","size":0,"sha256":"","verified_via":"","status":"","note":"pcr=4 reason=no_tpm_or_tcg2_error"}
+{"seq":26,"event":"cmdline_measurement_skipped","path":"\\vmlinuz-7.2.11-300.fc45.x86_64","size":0,"sha256":"","verified_via":"","status":"","note":"pcr=12 reason=no_tpm_or_tcg2_error"}
+{"seq":27,"event":"image_verified","path":"\\vmlinuz-7.2.11-300.fc45.x86_64","size":0,"sha256":"3de692df9e8d14d8dc3c0d935ec4c04fbe9231d8bdc18aeda1b6f0e20c7a1d1c","verified_via":"degraded_trust_sb_off","status":"SKIPPED"}
+{"seq":28,"event":"image_loaded_native","path":"\\vmlinuz-7.2.11-300.fc45.x86_64","size":0,"sha256":"3de692df9e8d14d8dc3c0d935ec4c04fbe9231d8bdc18aeda1b6f0e20c7a1d1c","verified_via":"degraded_trust_sb_off","status":"SUCCESS","note":"backend=ext4-view@1.0.0 loader=native_pe_loader wx=no_protocol"}

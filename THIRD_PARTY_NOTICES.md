@@ -3,7 +3,8 @@
 LamBoot's own code is licensed MIT OR Apache-2.0 (see LICENSE-MIT and
 LICENSE-APACHE). The LamBoot EFI binaries (lambootx64.efi, lambootaa64.efi and
 the diagnostic modules) also contain the third-party Rust crates listed below,
-each under the licence shown with it. The source of every crate is available
+each under the licence shown with it, and two third-party bitmap fonts described
+at the end under Font data. The source of every crate is available
 from crates.io at the address given next to it, which is also where to get the
 source of the MPL-2.0 code.
 
@@ -29,22 +30,22 @@ This file is generated from Cargo.lock by tools/gen-third-party-notices.py.
 - ext4-view 1.0.0 (MIT OR Apache-2.0): https://crates.io/crates/ext4-view/1.0.0
 - heck 0.5.0 (MIT OR Apache-2.0): https://crates.io/crates/heck/0.5.0
 - hybrid-array 0.4.15 (MIT OR Apache-2.0): https://crates.io/crates/hybrid-array/0.4.15
-- lambutter 0.5.0 (MIT OR Apache-2.0): https://crates.io/crates/lambutter/0.5.0
-- lamexfat 0.1.2 ((MIT OR Apache-2.0) AND Apache-2.0): https://crates.io/crates/lamexfat/0.1.2
-- lamfat 0.4.3 (MIT): https://crates.io/crates/lamfat/0.4.3
-- lamfold 0.1.5 (MIT OR Apache-2.0): https://crates.io/crates/lamfold/0.1.5
-- lamfold-cramfs 0.1.0 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-cramfs/0.1.0
-- lamfold-erofs 0.1.3 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-erofs/0.1.3
-- lamfold-iso 0.1.2 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-iso/0.1.2
-- lamfold-romfs 0.1.1 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-romfs/0.1.1
-- lamfold-squash 0.1.1 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-squash/0.1.1
-- lamfold-udf 0.1.1 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-udf/0.1.1
-- lamlvm 0.1.3 (MIT): https://crates.io/crates/lamlvm/0.1.3
-- lamxfs 0.1.3 (MIT OR Apache-2.0): https://crates.io/crates/lamxfs/0.1.3
-- lamzfs 0.1.4 (MIT): https://crates.io/crates/lamzfs/0.1.4
+- lambutter 0.6.0 (MIT OR Apache-2.0): https://crates.io/crates/lambutter/0.6.0
+- lamexfat 0.2.0 ((MIT OR Apache-2.0) AND Apache-2.0): https://crates.io/crates/lamexfat/0.2.0
+- lamfat 0.5.0 (MIT): https://crates.io/crates/lamfat/0.5.0
+- lamfold 0.2.0 (MIT OR Apache-2.0): https://crates.io/crates/lamfold/0.2.0
+- lamfold-cramfs 0.2.0 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-cramfs/0.2.0
+- lamfold-erofs 0.2.0 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-erofs/0.2.0
+- lamfold-iso 0.2.0 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-iso/0.2.0
+- lamfold-romfs 0.2.0 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-romfs/0.2.0
+- lamfold-squash 0.2.0 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-squash/0.2.0
+- lamfold-udf 0.2.0 (MIT OR Apache-2.0): https://crates.io/crates/lamfold-udf/0.2.0
+- lamlvm 0.2.0 (MIT): https://crates.io/crates/lamlvm/0.2.0
+- lamxfs 0.1.4 (MIT OR Apache-2.0): https://crates.io/crates/lamxfs/0.1.4
+- lamzfs 0.2.0 (MIT): https://crates.io/crates/lamzfs/0.2.0
 - log 0.4.35 (MIT OR Apache-2.0): https://crates.io/crates/log/0.4.35
 - lz4_flex 0.13.2 (MIT): https://crates.io/crates/lz4_flex/0.13.2
-- lzma-rust2 0.19.0 (Apache-2.0): https://crates.io/crates/lzma-rust2/0.19.0
+- lzma-rust2 0.27.0 (Apache-2.0): https://crates.io/crates/lzma-rust2/0.27.0
 - lzokay 2.0.1 (MIT): https://crates.io/crates/lzokay/2.0.1
 - memchr 2.8.3 (Unlicense OR MIT): https://crates.io/crates/memchr/2.8.3
 - minimal-lexical 0.2.1 (MIT OR Apache-2.0): https://crates.io/crates/minimal-lexical/0.2.1
@@ -164,7 +165,7 @@ limitations under the License.
 
 ### Apache License 2.0 (Apache-2.0)
 
-Used by: lamexfat 0.1.2
+Used by: lamexfat 0.2.0
 
 ```
 Apache License
@@ -355,7 +356,7 @@ Apache License
       same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright 2025-2026 Lamco Development LLC
+   Copyright 2026 Lamco Development LLC
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -374,7 +375,7 @@ Apache License
 
 ### Apache License 2.0 (Apache-2.0)
 
-Used by: lzma-rust2 0.19.0
+Used by: lzma-rust2 0.27.0
 
 ```
 Apache License
@@ -1081,7 +1082,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: lambutter 0.5.0, lamfold 0.1.5, lamfold-cramfs 0.1.0, lamfold-erofs 0.1.3, lamfold-iso 0.1.2, lamfold-romfs 0.1.1, lamfold-squash 0.1.1, lamfold-udf 0.1.1, lamxfs 0.1.3, lamzfs 0.1.4
+Used by: lambutter 0.6.0, lamfold 0.2.0, lamfold-cramfs 0.2.0, lamfold-erofs 0.2.0, lamfold-iso 0.2.0, lamfold-romfs 0.2.0, lamfold-squash 0.2.0, lamfold-udf 0.2.0, lamxfs 0.1.4, lamzfs 0.2.0
 
 ```
 MIT License
@@ -1111,7 +1112,7 @@ SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: lamfat 0.4.3
+Used by: lamfat 0.5.0
 
 ```
 MIT License
@@ -1142,7 +1143,7 @@ SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: lamlvm 0.1.3
+Used by: lamlvm 0.2.0
 
 ```
 MIT License
@@ -1271,7 +1272,6 @@ Copyright 2013-2014 RAD Game Tools and Valve Software
 Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
 Copyright (c) 2017 Frommi
 Copyright (c) 2017-2024 oyvindln
-
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2061,28 +2061,35 @@ authorization of the copyright holder.
 
 ---
 
-### lamexfat 0.1.2: NOTICE
+### lamexfat 0.2.0: NOTICE
 
 ```
-lamexfat — third-party attribution
+lamexfat: third-party attribution
 
-lamexfat vendors the parsing core of:
+Four modules of lamexfat, src/dir.rs, src/fat.rs, src/upcase.rs and
+src/vbr.rs, are adapted from:
 
   exfat-slim
+  Author: David Haig (GitHub: ninjasource)
+  Repository: https://github.com/ninjasource/exfat-slim
   License: Apache-2.0
 
-The vendored portions retain that license (per-file SPDX headers mark them); new
-lamexfat code is licensed MIT OR Apache-2.0 (see LICENSE-MIT, LICENSE-APACHE).
+The four files stay Apache-2.0 (per-file SPDX headers mark them). Each carries
+the notice "Adapted from exfat-slim by David Haig (Apache-2.0); modifications
+Copyright 2026 Lamco Development LLC".
+
+The rest of lamexfat is Copyright 2026 Lamco Development LLC and licensed
+MIT OR Apache-2.0 (see LICENSE-MIT, LICENSE-APACHE).
 ```
 
 ---
 
-### lamfat 0.4.3: NOTICE
+### lamfat 0.5.0: NOTICE
 
 ```
 lamfat — third-party attribution
 
-This crate is a faithful republish of:
+This crate is a maintained fork of:
 
   fatfs (rafalh/rust-fatfs)
   Upstream commit: c4b88477b22ca7e5131fbd8891f62a5deaa88e6e (the no_std 0.4.0 git line)
@@ -2090,14 +2097,14 @@ This crate is a faithful republish of:
   License: MIT
 
 lamfat keeps that MIT license. LICENSE-MIT carries both the upstream copyright
-(Rafał Harabień) and the Lamco Development LLC copyright for the republish-level
+(Rafał Harabień) and the Lamco Development LLC copyright for the fork-level
 changes. See PROVENANCE.md for the exact upstream commit and the full list of
 changes from upstream.
 ```
 
 ---
 
-### lamfold 0.1.5: NOTICE
+### lamfold 0.2.0: NOTICE
 
 ```
 lamfold — third-party attribution
@@ -2111,21 +2118,23 @@ permissive no_std crates as dependencies (each retains its own license):
   ruzstd        MIT                         (zstd decode)
   lzma-rust2    Apache-2.0                  (xz/lzma decode)
   lzokay        MIT                         (lzo decode)
-  zerocopy      BSD-2-Clause OR Apache-2.0 OR MIT   (zero-copy bounded parse)
-  heapless      MIT OR Apache-2.0           (fixed-capacity containers)
+  sha2          MIT OR Apache-2.0           (SHA-256, the `verify` feature)
+
+and, beneath those, `adler2` (0BSD OR MIT OR Apache-2.0) under miniz_oxide,
+`zerocopy` (BSD-2-Clause OR Apache-2.0 OR MIT) under lzokay, and `cfg-if`,
+`cpufeatures`, `digest`, `block-buffer`, `crypto-common`, `hybrid-array`,
+`typenum` and `const-oid` under sha2, all permissive.
 
 No GPL/LGPL/AGPL/MPL/EUPL anywhere in the dependency tree (cargo-deny enforced).
 
 Format frontend crates (lamfold-iso, -udf, -squash, -erofs, …) are clean-roomed
 from public specifications and carry their own NOTICE recording the BSD/MIT
 references studied; they copy no GPL implementation code.
-
-M0 license-gate audit: the project license audit
 ```
 
 ---
 
-### lamfold-cramfs 0.1.0: NOTICE
+### lamfold-cramfs 0.2.0: NOTICE
 
 ```
 lamfold-cramfs — third-party attribution
@@ -2137,6 +2146,12 @@ clean-roomed from the public cramfs format:
       — kernel Documentation/filesystems/cramfs.rst + cramfs_fs.h
       (superblock, 12-byte bitfield inode, directory records, the per-page
        zlib block index)
+
+  The superblock flag values this reader accepts (the low byte, holes 0x100,
+  wrong signature 0x200, shifted root offset 0x400, and the refused
+  EXT_BLOCK_POINTERS 0x800) are taken from the CRAMFS_FLAG_* and
+  CRAMFS_SUPPORTED_FLAGS #define lines of cramfs_fs.h, the public format header
+  named above.
 
 The following GPL implementation was explicitly FENCED OFF — not read, not
 transcribed:
@@ -2151,13 +2166,11 @@ contains no compression code.
 Test fixtures are generated with mkcramfs from cramfs-tools (a tool, not a
 source) and verified with cramfsck as an oracle; the on-disk bytes are data, not
 code.
-
-M0 license-gate audit: the project license audit
 ```
 
 ---
 
-### lamfold-erofs 0.1.3: NOTICE
+### lamfold-erofs 0.2.0: NOTICE
 
 ```
 lamfold-erofs — third-party attribution
@@ -2175,6 +2188,57 @@ tree, so its structure layout is referenced directly. The EROFS *driver* code
 (`fs/erofs/*.c`) is GPL-2 and was explicitly FENCED OFF — not read, not
 transcribed.
 
+erofs-utils (https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git)
+            include/erofs_fs.h is SPDX MIT; lib/zmap.c and lib/data.c are
+            SPDX GPL-2.0+ OR MIT and were read under the MIT option. The
+            compressed-index lookup in src/zmap.rs (lcluster loading for the full
+            and compact indexes, the extent walk, the per-pack block address
+            rule) and the chunk index handling follow the algorithms in
+            lib/zmap.c and lib/data.c at v1.9.4 (commit f36cadb), written
+            afresh in Rust. The rule that a directory name ends at the next
+            name's offset, with only a block's last name measured by
+            strnlen, comes from lib/namei.c (find_target_dirent), same
+            version and license option. The inline-pcluster and fragment
+            rules (where inline data starts, the whole-file fragment header bit,
+            the high half of a fragment offset in a full index, the packed inode
+            read) follow lib/zmap.c, lib/data.c and lib/fragments.c, and the
+            interlaced plain layout follows lib/decompress.c and lib/compress.c
+            (write_uncompressed_block), all at v1.9.4, MIT option. The compact
+            index entry layout for logical clusters above 12 bits (lobits and the
+            2- and 4-byte pack forms) follows lib/zmap.c, and the block size
+            range lib/super.c, same version. The format caps (1 MiB encoded, 12 MiB decoded
+            pclusters, 8 MiB LZMA dictionary) come from include/erofs_fs.h.
+            The extra-device handling (the device table, the device id mask,
+            the unified address space that maps a data address to a device) follows
+            erofs_init_devices in lib/super.c and erofs_map_dev in lib/data.c at
+            the dev branch commit 0538bc0 (2026-12-12), MIT option, written afresh
+            in Rust; include/erofs_fs.h at the same commit gives struct
+            erofs_deviceslot and the chunk index.
+            The 48-bit layout follows erofs_read_inode_from_disk in lib/namei.c
+            (the high half of a block address lives in i_nb, and only for
+            extended inodes and for compact non-directories with NLINK_1),
+            erofs_read_superblock in lib/super.c (the 8-byte root nid) and
+            __erofs_map_blocks in lib/data.c (the 48-bit chunk index mask). The
+            encoded-extents index (record sizes, the lookup, the plen format and
+            partial bits, the fragment record) follows z_erofs_map_blocks_ext and
+            z_erofs_fill_inode_lazy in lib/zmap.c and, for what each record means,
+            z_erofs_write_extents and z_erofs_write_mapheader in lib/compress.c,
+            all at the dev commit 0538bc0, MIT option, written afresh in Rust.
+            The metabox (the nid bit, the inode location inside the metabox,
+            the metabox read as a file, the rules on the metabox nid) follows
+            erofs_iloc and erofs_inode_in_metabox in include/erofs/internal.h,
+            erofs_bread in lib/data.c and erofs_read_superblock in lib/super.c,
+            same commit and license option. Linux 7.2's Z_EROFS_LI_HOLE is from the
+            kernel's erofs_fs.h (SPDX MIT); only that header's comment was used.
+            Copyright (C) 2017-2021 HUAWEI, Inc. and Alibaba Cloud; MIT.
+
+composefs (https://github.com/containers/composefs), libcomposefs 1.0.8
+            (GPL-2.0-or-later OR Apache-2.0) was used as a tool: mkcomposefs built
+            the composefs_small.erofs test image, and the overlay xattr names the
+            reader recognizes (`overlay.metacopy`, `overlay.redirect` under the
+            `trusted.` and `user.` prefixes) come from its format. None of its
+            code is used.
+
 Permissive implementation consulted ONLY as an architecture reference and as a
 test oracle (never copied):
 
@@ -2186,13 +2250,11 @@ validated byte-for-byte against the `fsverity` userspace tool as an oracle.
 
 Test fixtures are generated with mkfs.erofs (a tool, not a source) and verified
 with dump.erofs / fsck.erofs as oracles; the on-disk bytes are data, not code.
-
-M0 license-gate audit: the project license audit
 ```
 
 ---
 
-### lamfold-iso 0.1.2: NOTICE
+### lamfold-iso 0.2.0: NOTICE
 
 ```
 lamfold-iso — third-party attribution
@@ -2220,13 +2282,11 @@ transcribed — to preserve the clean-room:
 
 Test fixtures are generated with xorriso (a tool, not a source); the on-disk
 bytes are data, not code.
-
-M0 license-gate audit: the project license audit
 ```
 
 ---
 
-### lamfold-romfs 0.1.1: NOTICE
+### lamfold-romfs 0.2.0: NOTICE
 
 ```
 lamfold-romfs — third-party attribution
@@ -2249,33 +2309,112 @@ There is no usable permissive romfs reader to reuse; this is from-scratch.
 
 Test fixtures are generated with genromfs (a tool, not a source); the on-disk
 bytes are data, not code.
-
-M0 license-gate audit: the project license audit
 ```
 
 ---
 
-### lamfold-squash 0.1.1: NOTICE
+### lamfold-squash 0.2.0: NOTICE
 
 ```
-lamfold-squash — third-party attribution
+lamfold-squash: Third-party attribution
 
 lamfold-squash is original Lamco Development work (MIT OR Apache-2.0),
-clean-roomed from the public SquashFS 4.0 on-disk format:
+clean-roomed from the public SquashFS 4.0 on-disk format.
 
-  SquashFS Binary Format — kernel Documentation/filesystems/squashfs.rst
-                           + the community-maintained format description
-  (superblock, compressed 8 KiB metadata blocks, inode/directory tables,
-   data blocks, the shared fragment table)
+Provenance of the on-disk layouts
+
+The xattr table, xattr id table and lookup, export table, prefix ids and flag
+values were first written from prior knowledge, without a fetched source. They
+were then verified against the sources below. The other layouts carried no
+per-element citation when written and were checked in the same pass. No text or
+code was copied from any of these sources.
+
+  [F] Community format description, https://dr-emann.github.io/squashfs/
+      (CC BY-SA 4.0)
+  [K] Linux Documentation/filesystems/squashfs.rst (marked GPL-2.0;
+      documentation, read as a format description; it gives no field offsets
+      for the xattr or export tables)
+  [S] libsqsh, https://github.com/Gottox/libsqsh, commit f5d687f
+      (BSD-2-Clause, in LICENSE and in each file read)
+  [B] backhand, https://github.com/wcampbell0x2a/backhand, commit 8d558cc
+      (MIT OR Apache-2.0)
+
+In the table, "data.h" is [S] common/include/sqsh_data_private.h.
+
+  Element and confirming sources
+  Superblock fields, magic, version, compression ids, block size and log
+      [F] "The superblock"; [S] data.h:437-459
+  Compressor options flag 0x0400, the only superblock flag read
+      [F] "Superblock Flags"; [S] include/sqsh_data.h:73
+  All ones for an absent table
+      [B] backhand/src/v4/squashfs.rs:91 ([F] is silent)
+  Metadata block header: 0x8000 stored, 0x7FFF length, 8 KiB
+      [F] "Metadata Blocks"; [K] 3.2; [S] data.h:420-425,
+      common/src/data/metablock_data.c:38-44
+  Size word: Bit 24 stored, the other bits length, zero length sparse
+      [F] "Datablocks & Fragments"; [S] common/include/sqsh_common_private.h:71-77
+  xz options block: Position, 8 bytes, dictionary then filters, dictionary shape
+      [F] "Compression Options"; [S] data.h:50-53,
+      libsqsh/src/archive/compression_options.c:64-68
+      The BCJ filter bits are not read: An xz stream names its own filters.
+      The gzip, LZ4, Zstd and LZO options are not read.
+  Inode reference: 16-bit offset, block above it
+      [F] "Inode References"; [K] 3.2
+  Inode header, types 1 to 14, every inode body and its xattr index
+      [F] "Inode Header" and each inode type; [S] data.h:158-173, 182-263
+  Extended symlink: The xattr index follows the target
+      [F] "Extended Symlink"; [S] common/src/data/inode_data.c:291-318
+  Directory header and entry, names stored one short, 256 entries, size plus 3
+      [F] "Directory Table", "Directory Header", "Directory Entry";
+      [S] data.h:106-119
+  Directory index: Fields, block relative to the directory table, byte offset
+  into the listing
+      [F] "Directory Index"; [S] data.h:175-180,
+      libsqsh/src/directory/directory_iterator.c:62-64, 88-140
+  ID table: u32 ids, 2048 to a block, u64 block pointers
+      [F] "UID/GID Table"; [S] libsqsh/src/table/id_table.c:43-44,
+      libsqsh/src/table/table.c:69-71, 118-123
+  Fragment table and 16-byte entry, 512 to a block
+      [F] "Fragment Table", "Fragment Block Entry"; [S] data.h:143-147
+  Export table: u64 references, 1024 to a block, index is inode number less 1
+      [F] "Export Table"; [S] libsqsh/src/table/export_table.c:43-46, 66
+  Xattr id table header (lists start u64, count u32, unused u32) and pointers
+      [F] "Xattr ID Table"; [S] data.h:521-526
+  Xattr lookup entry (reference u64, count u32, size u32), 512 to a block
+      [F] "Xattr Lookup Table"; [S] data.h:515-519
+  Xattr references are relative to the first list block
+      [S] libsqsh/src/xattr/xattr_iterator.c:73-83, 139-150 ([F] calls the
+      position absolute in one place and relative in another)
+  Xattr key entry; the name size excludes the prefix
+      [F] "Xattr Key Entry"; [S] data.h:504-508, xattr_iterator.c:202-208
+      ([F] also gives the name's length as name_size less the prefix, which
+      [S] contradicts)
+  Prefix ids 0 user., 1 trusted., 2 security.
+      [F] "Xattr Table"; [S] include/sqsh_data.h:135-138,
+      xattr_iterator.c:264-274
+  Out-of-line flag 0x0100
+      [F] "Xattr Key Entry"; [S] xattr_iterator.c:248-257
+  Value entry; out of line, an 8-byte reference to another value entry
+      [F] "Xattr Value Entry"; [S] data.h:510-513, xattr_iterator.c:132-167
+  Fragment and ID metadata blocks precede their pointers
+      [B] backhand/src/v4/filesystem/writer.rs:960
+
+No permitted source covers these, which the reader relies on. They rest on
+images from mksquashfs, checked with unsquashfs:
+
+  The export table's metadata blocks precede its pointers.
+  The xattr lists precede the xattr id blocks, which precede the header.
+  A subdirectory's inode is written before its parent's (the loop check).
 
 Permissive implementations consulted ONLY as architecture references and as test
 oracles (never copied):
 
   backhand (wcampbell)     MIT          (no_std-friendly reader shape)
-  squashfs-ng deku notes   permissive   (field-layout cross-check)
+  libsqsh (Enno Boland)    BSD-2-Clause (architecture reference, test reader and
+                                         the layout check above; no code taken)
 
-The following GPL implementations were explicitly FENCED OFF — not read, not
-transcribed — to preserve the clean-room:
+The following GPL implementations were explicitly FENCED OFF (not read, not
+transcribed) to preserve the clean-room:
 
   Linux kernel fs/squashfs   GPL-2.0
   squashfs-tools (mksquashfs/unsquashfs)   GPL-2.0
@@ -2286,13 +2425,11 @@ compression code of its own.
 
 Test fixtures are generated with mksquashfs (a tool, not a source) and verified
 with unsquashfs as an oracle; the on-disk bytes are data, not code.
-
-M0 license-gate audit: the project license audit
 ```
 
 ---
 
-### lamfold-udf 0.1.1: NOTICE
+### lamfold-udf 0.2.0: NOTICE
 
 ```
 lamfold-udf — third-party attribution
@@ -2301,7 +2438,7 @@ lamfold-udf is original Lamco Development work (MIT OR Apache-2.0), clean-roomed
 from the freely-available specifications:
 
   ECMA-167 (Volume and File Structure for Write-Once and Rewritable Media)
-  OSTA Universal Disk Format (UDF) 1.02
+  OSTA Universal Disk Format (UDF) specification, revisions 1.02 to 2.01
 
 Permissive implementations consulted ONLY as architecture references and as test
 oracles (never copied):
@@ -2316,13 +2453,11 @@ The GPL implementations were FENCED OFF — not read, not transcribed:
 
 Test fixtures are generated with mkudffs (a tool, not a source); the on-disk
 bytes are data, not code.
-
-M0 license-gate audit: the project license audit
 ```
 
 ---
 
-### lamxfs 0.1.3: NOTICE
+### lamxfs 0.1.4: NOTICE
 
 ```
 lamxfs
@@ -2342,12 +2477,20 @@ is vendored, copied, or adapted. The on-disk format is a published interface;
 the code that reads it here is original.
 
 Third-party dependencies
-------------------------
-Runtime dependencies are permissively licensed and are not redistributed in
-source form by this crate:
+-----------------------
+The only runtime dependency is permissively licensed and is not redistributed
+in source form by this crate:
 
-  crc32c   (MIT OR Apache-2.0)  — CRC32C for v5 self-describing-metadata checks
-  log      (MIT OR Apache-2.0)  — optional diagnostics (off by default)
+  crc          (MIT OR Apache-2.0)  - CRC32C for v5 self-describing-metadata checks
+  crc-catalog  (MIT OR Apache-2.0)  - the CRC algorithm parameters, pulled in by crc
+
+Test-only dependencies, which aren't part of the published package:
+
+  ruzstd       (MIT)                - decompresses the committed test images
+  sha2         (MIT OR Apache-2.0)  - hashes file contents in the oracle tests
+
+The separate fuzz crate (fuzz/, not published) also uses libfuzzer-sys
+(MIT OR Apache-2.0, and NCSA for its bundled LLVM libFuzzer) and ruzstd.
 
 Their license terms are reproduced by the consuming binary's third-party-notice
 aggregation per the usual Rust/Cargo distribution model.
@@ -2355,18 +2498,18 @@ aggregation per the usual Rust/Cargo distribution model.
 
 ---
 
-### lamzfs 0.1.4: NOTICE
+### lamzfs 0.2.0: NOTICE
 
 ```
-lamzfs — third-party attribution
+lamzfs third-party attribution
 ================================
 
 lamzfs vendors the on-disk ZFS *decoders* from:
 
-  rzfs  —  https://github.com/cybojanek/rzfs
+  rzfs: https://github.com/cybojanek/rzfs
   Commit: ea41cf0b5b29c17df92c4a631184aa1db5eb72a9
   Upstream license: GPL-2.0 OR MIT (per-file SPDX, dual)
-  Copyright (c) the rzfs authors (cybojanek)
+  Copyright (c) 2024 Jan Kasiak
 
 LICENSE ELECTION
 ----------------
@@ -2376,10 +2519,38 @@ from `GPL-2.0 OR MIT` to `MIT`, with a provenance line recording the source
 commit. The election is a downstream right of the `OR` license; no GPL terms
 apply to lamzfs.
 
-The MIT election was validated by a dependency audit at the vendored commit:
-`rzfs/lib/Cargo.toml` declares an EMPTY `[dependencies]` section (zero runtime
-dependencies), so nothing transitive can re-impose GPL-only terms. See
-docs/PORTING-NOTES.md for the audit record.
+At the vendored commit, `rzfs/lib/Cargo.toml` declares an empty
+`[dependencies]` section (no runtime dependencies), so nothing transitive can
+re-impose GPL-only terms.
+
+The rzfs MIT license, which requires its copyright and permission notice to
+accompany copies and substantial portions of the vendored files, reads:
+
+    Copyright (c) 2024 Jan Kasiak
+
+    Permission is hereby granted, free of charge, to any
+    person obtaining a copy of this software and associated
+    documentation files (the "Software"), to deal in the
+    Software without restriction, including without
+    limitation the rights to use, copy, modify, merge,
+    publish, distribute, sublicense, and/or sell copies of
+    the Software, and to permit persons to whom the Software
+    is furnished to do so, subject to the following
+    conditions:
+
+    The above copyright notice and this permission notice
+    shall be included in all copies or substantial portions
+    of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+    ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+    TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+    PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+    SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+    IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
 
 WHAT IS VENDORED (MIT)
 ----------------------
@@ -2387,13 +2558,16 @@ The `src/phys/`, `src/checksum/`, `src/compression/`, and `src/util/` subtrees
 (the format decoders, scalar checksums, and the LZJB decompressor) are ported
 from rzfs `lib/src`. The std-only `userspace` block device layer, the
 SIMD-accelerated checksum paths, the `arch` CPUID dispatch, and the
-`exe`/`fuse`/`module` crates are not vendored — lamzfs is scalar-only and
+`exe`/`fuse`/`module` crates are not vendored: lamzfs is scalar-only and
 `#![forbid(unsafe_code)]`.
 
 CHANGES TO VENDORED FILES
 -------------------------
-Each is marked with a `lamzfs:` comment at the change.
+Each is marked with a comment at the change. rzfs's own `#[cfg(test)]` test
+modules and a few imports they alone used are not carried.
 
+- src/phys/block_pointer.rs: The logical and physical sizes of an embedded
+  block pointer are stored minus one, so both get the missing `+ 1` on decode.
 - src/phys/nv.rs (0.1.3): XDR fixed-width arrays are read after their element
   count, so a label holding one (raidz_expand_txgs) decodes; a native-encoded
   list returns UnknownEncoding instead of reaching todo!().
@@ -2402,20 +2576,128 @@ Each is marked with a `lamzfs:` comment at the change.
 
 WHAT IS NEW lamzfs CODE (MIT OR Apache-2.0)
 -------------------------------------------
-All other files — the pool import, vdev topology + DVA routing, dataset walk,
-ZAP/path resolution, file read with decompression dispatch, the `BlockRead`
-seam, and the public API and error surface — are original lamzfs code under
+All other files (the pool import, vdev topology and DVA routing, dataset walk,
+ZAP and path resolution, file read with decompression dispatch, the `BlockRead`
+seam, and the public API and error surface) are original lamzfs code under
 `MIT OR Apache-2.0` (see LICENSE-MIT, LICENSE-APACHE).
 
 CRATE LICENSE FLOOR
 -------------------
 Because the vendored subtree is MIT-only, the crate's effective floor license is
 `MIT` (Cargo.toml `license = "MIT"`). New files are additionally available under
-Apache-2.0 per their SPDX headers. Microsoft Secure Boot signing accepts MIT; no
-GPL code is linked.
+Apache-2.0 per their SPDX headers. No GPL code is linked.
 
 The third-party crates lamzfs depends on at build time (`lz4_flex`, `ruzstd`,
 `miniz_oxide`, `sha2` for SHA-512 and `blake3` for BLAKE3) are each
 permissive (MIT / MIT-or-Apache / Zlib / CC0-or-Apache) and carry their own
 notices.
+```
+
+## Font data
+
+The boot menu draws its text with two Terminus Bold bitmap fonts, compiled
+into the EFI binaries from lamboot-core/src/font_terminus_16.raw and
+font_terminus_32.raw. They are under the SIL Open Font License 1.1.
+
+```
+Terminus Bold bitmap fonts: font_terminus_16.raw (8x16) and font_terminus_32.raw (16x32)
+
+Copyright (c) 2010 Dimitar Toshkov Zhekov, with Reserved Font Name "Terminus Font".
+
+These two files are the first 256 glyphs of the Lat2-TerminusBold16 and
+Lat2-TerminusBold32x16 console fonts of console-setup, which are generated from
+the Terminus Font BDF sources. They are compiled into lambootx64.efi and
+lambootaa64.efi for the boot menu.
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://openfontlicense.org
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
 ```

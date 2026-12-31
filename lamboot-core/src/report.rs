@@ -102,7 +102,12 @@ fn json_escape(s: &str) -> String {
 }
 
 /// Write a boot report in JSON format
-pub(crate) fn write_boot_report(esp: &mut Volume, entry: &BootEntry, ctx: &BootContext) -> Result {
+pub(crate) fn write_boot_report(
+    esp: &mut Volume,
+    entry: &BootEntry,
+    edited_cmdline: Option<&str>,
+    ctx: &BootContext,
+) -> Result {
     let reports_dir = path(REPORTS_DIR)?;
     let boot_report = path(BOOT_REPORT)?;
     {
@@ -150,6 +155,27 @@ pub(crate) fn write_boot_report(esp: &mut Volume, entry: &BootEntry, ctx: &BootC
     };
     let loader = crate::trust_log_pure::report_loader(ctx.route_is_firmware, is_chainload);
 
+    // The line a kernel is started with, and where it comes from. A UKI's own
+    // isn't passed by LamBoot and is read by its stub, so it isn't here.
+    let (cmdline, cmdline_source) = match (edited_cmdline, &entry.kind) {
+        (Some(line), _) => (line, "edited"),
+        (None, crate::boot_types::EntryKind::LinuxLegacy { options, .. }) => {
+            (options.as_str(), "entry")
+        }
+        (None, crate::boot_types::EntryKind::Uki { conf, .. }) => {
+            match conf.as_ref().and_then(|c| c.options.as_deref()) {
+                // With Secure Boot the stub ignores passed options when the
+                // image has a `.cmdline`, which isn't known here.
+                Some(_) if ctx.report_sb != crate::trust_log_pure::ReportSbState::Off => {
+                    ("", "uki_stub_decides")
+                }
+                Some(options) => (options, "entry"),
+                None => ("", "uki_image"),
+            }
+        }
+        (None, _) => ("", ""),
+    };
+
     let json = format!(
         r#"{{
   "schema_version": {},
@@ -162,6 +188,9 @@ pub(crate) fn write_boot_report(esp: &mut Volume, entry: &BootEntry, ctx: &BootC
   "path": "{}",
   "verified_via": "{}",
   "loader": "{}",
+  "cmdline": "{}",
+  "cmdline_edited": {},
+  "cmdline_source": "{}",
   "system_manufacturer": "{}",
   "system_product": "{}",
   "fleet_id": "{}",
@@ -200,6 +229,9 @@ pub(crate) fn write_boot_report(esp: &mut Volume, entry: &BootEntry, ctx: &BootC
         }),
         json_escape(verified_via),
         json_escape(loader),
+        json_escape(cmdline),
+        edited_cmdline.is_some(),
+        cmdline_source,
         json_escape(sys_manufacturer),
         json_escape(sys_product),
         json_escape(fleet),
@@ -216,6 +248,7 @@ pub(crate) fn write_boot_report(esp: &mut Volume, entry: &BootEntry, ctx: &BootC
     {
         let mut w = writer_for(esp)?;
         w.write(boot_report.as_path(), json.as_bytes())?;
+        let _ = w.end_torn_line(path(AUDIT_LOG)?.as_path());
     }
 
     append_audit_log(

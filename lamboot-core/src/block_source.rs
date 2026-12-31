@@ -64,6 +64,14 @@ pub(crate) trait BlockSource: EioRead + EioSeek {
     fn byte_len(&self) -> u64;
 }
 
+/// A borrowed source is a source, so a volume can be tried over it and the
+/// source handed on afterwards.
+impl<S: BlockSource> BlockSource for &mut S {
+    fn byte_len(&self) -> u64 {
+        (**self).byte_len()
+    }
+}
+
 /// Any `lamlvm` logical-volume reader is a `BlockSource`. Blanket over the PV
 /// reader type so this module never has to name a concrete backend's PV
 /// adapter (which would be a backwards dependency from the seam onto a
@@ -231,10 +239,26 @@ pub(crate) struct BlockIoSource {
     block_io: ScopedProtocol<BlockIO>,
     media_id: u32,
     block_size: u64,
+    /// Where byte 0 of this source is on the device.
+    base: u64,
     position: u64,
     /// Cached total media bytes for `SeekFrom::End` and [`BlockSource::byte_len`].
     /// `BlockIO::media` reports the last LBA index, not the byte count.
     media_len: u64,
+}
+
+/// A partition, or the part of one that holds the data: `(start, length)` in
+/// bytes, as an md RAID member's superblock gives it.
+#[derive(Clone, Copy)]
+pub(crate) struct Region {
+    pub(crate) handle: Handle,
+    pub(crate) part: Option<(u64, u64)>,
+}
+
+impl Region {
+    pub(crate) fn whole(handle: Handle) -> Self {
+        Self { handle, part: None }
+    }
 }
 
 impl BlockIoSource {
@@ -243,6 +267,23 @@ impl BlockIoSource {
     /// handle so an exclusive grab is both available and desirable.
     pub(crate) fn open(handle: Handle) -> Result<Self, FsError> {
         Self::from_block_io(boot::open_protocol_exclusive::<BlockIO>(handle)?)
+    }
+
+    /// Open a part of a partition, as `open` does the whole. A region that
+    /// doesn't fit on the partition is refused.
+    pub(crate) fn open_region(region: Region) -> Result<Self, FsError> {
+        let mut source = Self::open(region.handle)?;
+        if let Some((start, len)) = region.part {
+            if start
+                .checked_add(len)
+                .is_none_or(|end| end > source.media_len)
+            {
+                return Err(FsError::Unsupported("region past the partition's end"));
+            }
+            source.base = start;
+            source.media_len = len;
+        }
+        Ok(source)
     }
 
     /// Open the `BlockIO` **non-exclusively** (`GetProtocol`). Required for an
@@ -286,6 +327,7 @@ impl BlockIoSource {
             block_io,
             media_id,
             block_size,
+            base: 0,
             position: 0,
             media_len,
         })
@@ -331,9 +373,12 @@ impl EioRead for BlockIoSource {
         let want = (dst.len() as u64).min(remaining) as usize;
         let dst = &mut dst[..want];
 
-        let (first_lba, aligned_len, intra) =
-            compute_aligned_read(self.position, dst.len(), self.block_size)
-                .ok_or(BlockIoError("alignment-compute overflow"))?;
+        let (first_lba, aligned_len, intra) = compute_aligned_read(
+            self.base.saturating_add(self.position),
+            dst.len(),
+            self.block_size,
+        )
+        .ok_or(BlockIoError("alignment-compute overflow"))?;
 
         let mut buf = vec![0u8; aligned_len];
         self.block_io

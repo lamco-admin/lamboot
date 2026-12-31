@@ -58,3 +58,27 @@ pub fn checked_read_len(size: u64) -> Result<usize, TooLarge> {
         max: MAX_BOOT_FILE_BYTES,
     })
 }
+
+/// A full-file read that returned a different number of bytes than the
+/// directory entry or inode says the file has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeMismatch {
+    pub size: u64,
+    pub got: u64,
+}
+
+/// Check that a full-file read returned exactly the size the entry reports.
+///
+/// A filesystem reader that stops early at the end of a damaged chain hands
+/// back a shorter file as if it were whole, and a truncated kernel or initrd is
+/// worse than a refused one. The read buffer is sized from the entry, so a
+/// longer read can't happen with a sound reader; it is refused too, since it
+/// means the reader and the entry disagree.
+pub fn check_read_matches_size(size: u64, got: usize) -> Result<(), SizeMismatch> {
+    let got = got as u64;
+    if got == size {
+        Ok(())
+    } else {
+        Err(SizeMismatch { size, got })
+    }
+}

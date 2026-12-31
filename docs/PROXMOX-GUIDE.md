@@ -1,7 +1,10 @@
 # LamBoot Proxmox Integration Guide
 
-**Version:** 0.16.5
-**Updated:** 2026-06-08
+**Version:** 0.18.0
+**Updated:** 2026-12-30
+
+For hosts installed unattended, see
+[LamBoot in a Proxmox VE Automated Installation](PROXMOX-AUTOMATED-INSTALL.md).
 
 ## Overview
 
@@ -9,7 +12,7 @@ LamBoot is designed as a VM-first bootloader for Proxmox/QEMU/KVM environments. 
 
 - **GUI system info display** — VM ID, hypervisor, Secure Boot state visible at boot
 - **Host-side boot health monitoring** via NVRAM variables (no guest agent needed)
-- **Automatic VMID injection** via hookscript — no manual config per VM
+- **VM identity from the host**: One command per VM (`lamboot-pve-setup`), then the VMID, fleet and role reach LamBoot at every start
 - **Crash loop detection** with automatic fallback and snapshot-aware reset
 - **Compact binary** for fast VM cold boot
 - **Pre-boot diagnostics** accessible without booting the guest OS
@@ -19,130 +22,75 @@ LamBoot is designed as a VM-first bootloader for Proxmox/QEMU/KVM environments. 
 
 ### Prerequisites
 
-- Proxmox VE 7.x or 8.x
+- Proxmox VE 8 or 9 (the tools are tested on 9)
 - VM configured with OVMF (UEFI) firmware (`bios: ovmf` in VM config)
 - EFI disk (`efidisk0`) present
 
 ### Step 1: Install LamBoot in the Guest
 
+Install the package for the guest's distribution, or unpack a release tarball (see the [Quick Start](../QUICKSTART.md)), then:
+
 ```bash
-# Inside the guest VM:
-sudo mount /dev/vda1 /boot/efi  # or wherever your ESP is
-
-# Copy LamBoot files
-sudo mkdir -p /boot/efi/EFI/LamBoot/{drivers,modules,reports}
-sudo cp lambootx64.efi /boot/efi/EFI/LamBoot/
-sudo cp policy.toml /boot/efi/EFI/LamBoot/
-
-# Create UEFI boot entry
-sudo efibootmgr -c -d /dev/vda -p 1 \
-    -l '\EFI\LamBoot\lambootx64.efi' -L 'LamBoot'
-
-# (Optional) Set LamBoot as first boot option
-sudo efibootmgr -o XXXX  # where XXXX is the LamBoot entry number
+sudo lamboot-install --with-modules
 ```
 
-Since v0.16.3 the manual `efibootmgr` steps are optional: on first boot LamBoot self-installs a labeled `LamBoot` `Boot####` entry pointing at `\EFI\LamBoot\lambootx64.efi` and front-loads `BootOrder` directly from the UEFI environment (no `efibootmgr`, no OS, no SELinux-confined-service block — `Boot####`/`BootOrder` are non-authenticated, so no Secure Boot keys are involved). It is idempotent on the exact `LamBoot` description. Disable it with `[boot-entry] self_install = false` in `policy.toml` (default **on**) if you manage firmware boot order externally.
+The installer finds the ESP, writes the boot entries, sets up the kernel hooks and the service that reports good starts, and makes LamBoot the default. The [Install Reference](INSTALL-REFERENCE.md) has every option.
+
+LamBoot also keeps its firmware entry itself: At every start it makes sure that a `LamBoot` entry exists, without `efibootmgr` or the operating system. Disable that with `[boot-entry] self_install = false` in `policy.toml` if you manage the boot order externally.
 
 > **Proxmox/OVMF caveat:** if the ESP lives on a disk that is not in the VM's `boot:` order, OVMF prunes the named `Boot####` entry on reboot — self-install cannot prevent this. Add the ESP's disk to the boot order on the host (`qm set VMID --boot order=...`) or install via the removable-media fallback (`lamboot-install --update --fallback`). The installer emits an `esp_on_separate_disk` warning when it detects this layout.
 
-### Step 2: Install Filesystem Drivers (Optional)
+### Step 2: Configure Policy (Optional)
 
-Since the v0.16.0 native readers, LamBoot reads ext4, btrfs, XFS, exFAT, ZFS (single-disk/mirror/RAIDZ1 boot pools), and FAT natively in-binary, read-only, so a separate ext4/btrfs/xfs `/boot` needs no firmware driver and this step is normally unnecessary. LamBoot ships no filesystem drivers from 0.17.0 on. Only a `/boot` on f2fs, NTFS or a standalone ISO 9660 partition needs one: copy a UEFI driver for it into the drivers directory (under Secure Boot it must be signed by a key your firmware or shim trusts):
+`EFI/LamBoot/policy.toml` on the ESP has the settings, with a comment for each. For a server that should start quickly and fall back by itself:
 
-```bash
-sudo cp f2fs_x64.efi /boot/efi/EFI/LamBoot/drivers/
-```
-
-### Step 3: Install kernel-install Plugin (Optional)
-
-For automatic BLS entry creation when kernels are installed:
-
-```bash
-sudo cp 90-lamboot.install /usr/lib/kernel/install.d/
-sudo chmod +x /usr/lib/kernel/install.d/90-lamboot.install
-
-# Create the entries directory on the ESP
-sudo mkdir -p /boot/efi/loader/entries
-```
-
-### Step 4: Configure Policy
-
-```bash
-sudo cat > /boot/efi/EFI/LamBoot/policy.toml << 'EOF'
-version = 1
+```toml
 default_timeout_ms = 3000
 
 [security]
 crash_threshold = 3
 fallback_order = ["fallback"]
-
-[watchdog]
-enabled = true
-grace_seconds = 300
-EOF
 ```
+
+A `/boot` on ext4, btrfs, XFS, exFAT, ZFS (single disk, mirror or RAIDZ1) or FAT needs no driver. For f2fs or NTFS, copy a UEFI driver into `EFI/LamBoot/drivers/` on the ESP; under Secure Boot it must be signed by a key your firmware or shim trusts.
 
 ## Host-Side Monitoring
 
 ### Setup on Proxmox Host
 
 ```bash
-# Copy the monitor script to the Proxmox host
-scp tools/lamboot-monitor.py root@proxmox:/usr/local/bin/
+# From apt.lamco.ai: the monitor, with its timer
+apt install lamboot-toolkit-pve
 
-# Make executable
-chmod +x /usr/local/bin/lamboot-monitor.py
+# Or by hand, from a LamBoot release tarball
+install -m 0755 lamboot-monitor.py /usr/local/bin/lamboot-pve-monitor
 
 # Test it
-lamboot-monitor.py
+lamboot-pve-monitor
 ```
 
 ### Automated Monitoring
 
-Create a systemd timer for periodic checks:
+The package brings `lamboot-monitor.timer`, which checks every five minutes and appends to `/var/log/lamboot/fleet.jsonl`:
 
 ```bash
-# /etc/systemd/system/lamboot-monitor.timer
-cat > /etc/systemd/system/lamboot-monitor.timer << 'EOF'
-[Unit]
-Description=LamBoot VM boot health check
-
-[Timer]
-OnBootSec=60
-OnUnitActiveSec=300
-
-[Install]
-WantedBy=timers.target
-EOF
-
-# /etc/systemd/system/lamboot-monitor.service
-cat > /etc/systemd/system/lamboot-monitor.service << 'EOF'
-[Unit]
-Description=LamBoot VM boot health monitor
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/lamboot-monitor.py --alert-webhook http://your-webhook-url
-EOF
-
-systemctl daemon-reload
 systemctl enable --now lamboot-monitor.timer
 ```
 
 ### Webhook Integration
 
-The monitor sends JSON alerts to any webhook endpoint:
+With `alert_webhook` in `/etc/lamboot/fleet.toml`, or `--webhook URL`, the monitor sends a JSON alert when a VM enters or leaves the critical state, once for each change. The URL must be HTTPS:
 
 ```json
 {
   "alert": "lamboot-crash-loop",
-  "timestamp": "2026-03-27T12:00:00",
+  "host": "pve-node1",
+  "timestamp": "2026-12-27T12:00:00",
   "vms": [
     {
       "vmid": 102,
       "name": "broken-vm",
-      "state": "CrashLoop",
+      "state": "Booting",
       "crash_count": 5,
       "last_entry": "fedora-6.12.0",
       "status": "critical"
@@ -151,42 +99,39 @@ The monitor sends JSON alerts to any webhook endpoint:
 }
 ```
 
-Compatible with: Slack incoming webhooks, PagerDuty, Grafana OnCall, ntfy.sh, custom HTTP endpoints.
+Each entry in `vms` has all the fields of the monitor's `--json` output.
 
 ## VM Identity and Fleet Management
 
 ### Displaying VMID on the Boot Screen
 
-LamBoot can display the Proxmox VMID and fleet tags on the boot screen and in boot reports. This is configured via SMBIOS OEM string injection in the VM config.
+The boot menu shows the VMID, and the boot report has the VMID, fleet and role. The host passes them in, in one of two ways.
 
-**Step 1: Add SMBIOS OEM strings to the VM config**
-
-On the Proxmox host, edit `/etc/pve/qemu-server/<vmid>.conf`:
+**With the hookscript (recommended):** `sudo lamboot-pve-setup setup VMID` (from `lamboot-toolkit-pve`) attaches the hookscript and adds one line to the VM's configuration, on a stopped VM:
 
 ```
-args: -smbios type=11,value=lamboot.vmid=201
+args: -fw_cfg name=opt/lamboot/config,file=/var/lib/lamboot/201.json
 ```
 
-Or for fleet management with multiple tags:
+The hookscript then writes that file at every start. `/etc/lamboot/fleet.toml` says which fleet and role a VM has. The [Guest-Integration Layer](PROXMOX-GUEST-INTEGRATION-LAYER.md) document describes the files and how to set this up by hand.
+
+**With SMBIOS strings:** For a VMID and a fleet name without a hookscript, add them to `/etc/pve/qemu-server/<vmid>.conf`:
 
 ```
-args: -smbios type=11,value=lamboot.vmid=201,value=lamboot.fleet-id=prod-cluster-01,value=lamboot.role=webserver
+args: -smbios type=11,value=lamboot.vmid=201,value=lamboot.fleet-id=prod-cluster
 ```
 
-**Step 2: Verify in LamBoot**
-
-After rebooting the VM, LamBoot reads these OEM strings automatically:
-- The VMID appears in the boot report (`/EFI/LamBoot/reports/boot.json`)
-- The fleet-id is logged at boot and included in the report
-- Serial console shows: `SMBIOS OEM strings: N`
+LamBoot reads `lamboot.vmid` and `lamboot.fleet-id`; values from fw_cfg win over these.
 
 **What the boot report includes:**
 
 ```json
 {
-  "lamboot_version": "0.2.0",
+  "lamboot_version": "0.18.0",
   "vmid": "201",
-  "fleet_id": "prod-cluster-01",
+  "fleet_id": "prod-cluster",
+  "role": "webserver",
+  "host_node": "pve-node1",
   "hypervisor": "KVM",
   "system_manufacturer": "QEMU",
   "system_product": "Standard PC (Q35 + ICH9, 2009)",
@@ -196,21 +141,12 @@ After rebooting the VM, LamBoot reads these OEM strings automatically:
 }
 ```
 
-**Available OEM string keys:**
-
-| Key | Purpose | Example |
-|-----|---------|---------|
-| `lamboot.vmid` | Proxmox VM ID | `201` |
-| `lamboot.fleet-id` | Fleet/cluster identifier | `prod-cluster-01` |
-| `lamboot.role` | VM role tag | `webserver` |
-| `lamboot.monitor` | Monitoring endpoint URL | `http://10.0.0.1:9090` |
-
-**For VM templates:** Add the `args:` line to the template config. Override per-clone by editing the cloned VM's config with the correct VMID.
+**For VM templates:** Run `lamboot-pve-setup setup` on each clone. A copied `args:` line names the template's VMID.
 
 ### Hypervisor Detection
 
 LamBoot automatically detects the hypervisor via CPUID:
-- **KVM** (Proxmox/QEMU) — detected as "KVM"
+- **KVM** (Proxmox/QEMU): Detected as "KVM", also in a VM whose OS type is Windows
 - **Hyper-V**, **VMware**, **Xen**, **VirtualBox** — all detected
 - Bare metal — "not detected" (graceful)
 
@@ -229,16 +165,12 @@ The boot report includes `iommu` (type) and `iommu_units` (count of DRHD/IVHD bl
 1. Create a new VM in Proxmox with OVMF firmware
 2. Install your base OS (Fedora, Ubuntu, Debian, etc.)
 3. Install LamBoot (steps above)
-4. Install the kernel-install plugin
-5. Test: reboot and verify LamBoot shows the boot menu
-6. Convert to template in Proxmox
+4. Test: reboot and verify LamBoot shows the boot menu
+5. Convert to template in Proxmox
 
 ### Cloning from Template
 
-VMs cloned from the template automatically get LamBoot. Each clone:
-- Gets a new OVMF_VARS.fd (fresh NVRAM, state=Fresh)
-- Has LamBoot on the ESP
-- Will auto-detect the installed OS via BLS entries
+VMs cloned from the template automatically get LamBoot. Each clone has a copy of the template's ESP and efidisk, with LamBoot, its boot entries and its firmware variables.
 
 ## How NVRAM Monitoring Works
 
@@ -249,9 +181,8 @@ LamBoot writes UEFI NVRAM vars   ->   OVMF stores to efidisk0
   - LamBootCrashCount                          |
   - LamBootLastEntry                           v
   - LamBootTimestamp              lamboot-monitor.py reads the
-                                  efidisk image file directly
-                                  (no qemu-nbd needed for raw
-                                   OVMF_VARS.fd files)
+                                  efidisk directly, running VM
+                                  or not, and never writes to it
                                            |
                                            v
                                   Searches for LAMBOOT vendor
@@ -260,9 +191,11 @@ LamBoot writes UEFI NVRAM vars   ->   OVMF stores to efidisk0
                                            |
                                            v
                                   Assesses health:
-                                    OK = BootedOK, count=0
-                                    WARN = Booting (recent)
-                                    CRIT = CrashLoop or high count
+                                    healthy  = counter 0
+                                    warning  = counter above 0
+                                    critical = counter at threshold
+                                    unknown  = guest never reported
+                                               a good start
                                            |
                                            v
                                   Alert via webhook / JSON / table
@@ -270,45 +203,32 @@ LamBoot writes UEFI NVRAM vars   ->   OVMF stores to efidisk0
 
 No guest agent is needed. The monitoring is completely non-intrusive.
 
-## Hookscript — Automated VMID and Monitoring
-
-The LamBoot hookscript integrates with Proxmox's VM lifecycle to automatically inject VMID into SMBIOS OEM strings and capture boot health data.
+## Hookscript: Identity and Boot Health at Every Start
 
 ### Installation
 
 ```bash
 # On the Proxmox host:
-cp lamboot-hookscript.pl /var/lib/vz/snippets/
+cp lamboot-hookscript.pl /var/lib/vz/snippets/     # from LamBoot's repository, tools/
 chmod +x /var/lib/vz/snippets/lamboot-hookscript.pl
 
-# Enable for a VM:
-qm set 201 --hookscript local:snippets/lamboot-hookscript.pl
+# For each VM, with the VM stopped:
+sudo lamboot-pve-setup setup 201
 ```
 
 ### What It Does
 
 | Phase | Action |
 |-------|--------|
-| **pre-start** | Auto-injects `lamboot.vmid=VMID` into the VM's SMBIOS OEM strings (if not already set). Checks previous boot health and logs warnings for crash loop state. |
-| **post-start** | Logs VM start event. |
-| **post-stop** | Captures boot health from OVMF NVRAM to fleet log. Calls `lamboot-monitor.py` for health assessment. |
+| **pre-start** | Writes the VM's identity to `/var/lib/lamboot/<VMID>.json`, which QEMU passes to LamBoot. Reads the previous boot's health and logs a warning after a crash loop. |
+| **post-start** | Logs the start. |
+| **post-stop** | Reads the boot's health with the monitor and appends it to the fleet log. |
 
-### Automatic VMID Injection
-
-On every VM start, the hookscript checks if `lamboot.vmid=` is in the VM's `args:` config line. If not, it adds:
-
-```
-args: -smbios type=11,value=lamboot.vmid=201
-```
-
-This means:
-- **No manual `qm set --args` needed** — the hookscript handles it
-- **Works with cloned VMs** — each clone gets its correct VMID automatically
-- **Non-destructive** — existing args are preserved, VMID is appended
+It never changes the VM's configuration, and an error in it never keeps a VM from starting. The `args:` line and the hookscript are set once per VM, by `lamboot-pve-setup` or by hand.
 
 ### Fleet Log
 
-The hookscript appends health assessments to `/var/log/lamboot/fleet.jsonl` (one JSON record per line). This provides a historical record of boot health across all VMs with the hookscript enabled.
+The hookscript appends health assessments to `/var/log/lamboot/fleet.jsonl` (one line per record). This provides a historical record of boot health across all VMs with the hookscript enabled.
 
 ## GUI System Information
 
@@ -318,7 +238,7 @@ When running in a Proxmox VM with VMID configured, the LamBoot boot menu header 
 - **Hypervisor**: Auto-detected via CPUID (shows `KVM` for Proxmox)
 - **Build info**: Secure Boot state, filesystem driver count
 
-This information is gathered automatically — the VMID from SMBIOS OEM strings (injected by the hookscript), the hypervisor from CPUID, and Secure Boot from UEFI variables.
+This information is gathered automatically — the VMID from the host's fw_cfg file or SMBIOS strings, the hypervisor from CPUID, and Secure Boot from UEFI variables.
 
 ## Deployment Options
 
@@ -338,7 +258,7 @@ This is the standard approach — the installer handles ESP detection, driver se
 
 ### Option B: Host-Side Deploy via qemu-nbd
 
-For VMs that can't boot or for batch deployment:
+For a VM that can't boot, to put a working loader in place:
 
 ```bash
 # On the Proxmox host:
@@ -347,15 +267,15 @@ lvchange -ay pve/vm-VMID-disk-N
 qemu-nbd --connect=/dev/nbd0 -f raw /dev/pve/vm-VMID-disk-N
 mount /dev/nbd0p1 /tmp/esp
 
-# Copy LamBoot files
-cp -r dist/EFI/LamBoot /tmp/esp/EFI/
+# Replace the loader
+cp lambootx64.efi /tmp/esp/EFI/LamBoot/       # the file the VM's boot entry starts
 
 umount /tmp/esp
 qemu-nbd -d /dev/nbd0
 qm start VMID
 ```
 
-This method bypasses the installer — no BLS entry generation, no systemd integration. Suitable for deploying updated binaries to existing installations.
+This bypasses the installer. Under Secure Boot use the signed file, and put it at the name shim starts (`grubx64.efi` beside LamBoot's `shimx64.efi`) as well. Run `sudo lamboot-install --update` in the guest once it's up.
 
 ### Option C: Offline Repair
 
@@ -375,29 +295,27 @@ See [LamBoot Tools](LAMBOOT-TOOLS-OVERVIEW.md) for details.
 # Check if UEFI entry exists
 efibootmgr -v
 
-# Re-create entry
-efibootmgr -c -d /dev/vda -p 1 -l '\EFI\LamBoot\lambootx64.efi' -L 'LamBoot'
+# Write it again (from the guest; pick another entry in the firmware's boot menu to get there)
+sudo lamboot-install --update --make-default
 ```
 
 ### BLS entries not found
 
 ```bash
 # Verify entries exist
-ls /boot/efi/loader/entries/
+ls /boot/efi/loader/entries/ /boot/loader/entries/
 ```
 
-LamBoot reads `/boot` natively (ext4/btrfs/XFS/exFAT/ZFS/FAT) — no EfiFs driver is needed. If a BIOS-installed RHEL-family VM (legacy-MBR table, XFS `/boot` as a primary partition) shows no entries, update to v0.16.3 or later: partition discovery now enumerates MBR and BlockIO-only partitions, not just GPT. Check `boot.log` for the discovered partition count and the mount path the native backend took.
+LamBoot reads `/boot` natively (ext4/btrfs/XFS/exFAT/ZFS/FAT) — no EfiFs driver is needed. The [Troubleshooting Guide](TROUBLESHOOTING-GUIDE.md) has the causes of an empty menu.
 
 ### VM stuck in CrashLoop
 
 On the Proxmox host:
 ```bash
-# Check status
-lamboot-monitor.py --vmid 102
-
-# To reset: stop VM, clear NVRAM by removing and re-adding efidisk0
-# Or: boot from rescue media and clear the NVRAM variable
+lamboot-pve-monitor --vmid 102
 ```
+
+In the VM's console, pick an entry that works in LamBoot's menu. A good start resets the counter. Don't remove the efidisk to reset it: That also deletes every boot entry and enrolled key.
 
 ### Monitor can't read OVMF_VARS
 
@@ -406,7 +324,7 @@ lamboot-monitor.py --vmid 102
 ls -la /var/lib/vz/images/100/
 
 # pvesm path may need root access
-sudo lamboot-monitor.py --vmid 100
+sudo lamboot-pve-monitor --vmid 100
 ```
 
 ---

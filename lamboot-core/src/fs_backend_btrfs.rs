@@ -48,13 +48,15 @@
 //! at the crate level — every byte read goes through validated tree-walk
 //! + metadata-CRC32C verification before being returned.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
+use core::cell::RefCell;
 
-use lambutter::{Btrfs, Error as LbErr, SuperblockReason};
+use lambutter::{BlockRead as _, Btrfs, Error as LbErr, SuperblockReason};
 use uefi::Handle;
 
 use crate::{
     block_source::{BlockIoSource, BlockSource, SourceReader},
+    btrfs_root_pure::Subvolume,
     fs_backend::{
         BackendTag, DirEntry, FileKind, FsBackend, FsError, Metadata, Path, PathBuf, Uuid,
     },
@@ -73,6 +75,86 @@ const MAX_SYMLINK_DEPTH: u8 = 40;
 pub(crate) const BTRFS_BACKEND_TAG: BackendTag =
     concat!("lambutter@", env!("LAMBOOT_DEP_LAMBUTTER"));
 
+/// Byte offset of the primary btrfs superblock.
+const SUPERBLOCK_OFFSET: u64 = 0x1_0000;
+/// Offset of `total_bytes` inside the superblock. lambutter 0.5 keeps the field
+/// private, so the wrapper peeks it from the bytes.
+const SUPERBLOCK_TOTAL_BYTES_OFFSET: u64 = 0x70;
+
+/// A btrfs volume whose superblock claims more bytes than the source holds,
+/// which is what a truncated partition looks like. Linux refuses to mount
+/// such a volume; LamBoot keeps reading what exists and reports the shortfall
+/// so a later `Corrupt(extent_read)` has an explanation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShortVolume {
+    pub(crate) total_bytes: u64,
+    pub(crate) source_bytes: u64,
+}
+
+impl ShortVolume {
+    fn from_sizes(total_bytes: u64, source_bytes: u64) -> Option<Self> {
+        (total_bytes > source_bytes).then_some(Self {
+            total_bytes,
+            source_bytes,
+        })
+    }
+}
+
+/// Compare the superblock's `total_bytes` with the source length and, when the
+/// volume is cut short, write the boot-log warning. The caller carries the
+/// result to `main.rs`, which records the trust-log event. A source too small
+/// to hold a superblock, or a failed read, reports nothing: `Btrfs::open`
+/// rejects those with its own error.
+pub(crate) fn peek_short_volume<S: BlockSource>(
+    reader: &mut SourceReader<S>,
+    backend: BackendTag,
+) -> Option<ShortVolume> {
+    let source_bytes = reader.byte_len();
+    let field_end = SUPERBLOCK_OFFSET
+        .checked_add(SUPERBLOCK_TOTAL_BYTES_OFFSET)?
+        .checked_add(8)?;
+    if source_bytes < field_end {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    reader
+        .read_at(SUPERBLOCK_OFFSET + SUPERBLOCK_TOTAL_BYTES_OFFSET, &mut raw)
+        .ok()?;
+    let short = ShortVolume::from_sizes(u64::from_le_bytes(raw), source_bytes)?;
+    log::warn!(
+        "btrfs volume is shorter than its filesystem ({backend}): superblock total_bytes={} \
+         but the source holds {} bytes; reads past the cut will fail as corrupt",
+        short.total_bytes,
+        short.source_bytes,
+    );
+    Some(short)
+}
+
+/// The filesystem UUID, at 0x20 of the superblock at 64 KiB.
+fn superblock_uuid<S: BlockSource>(reader: &mut SourceReader<S>) -> Option<Uuid> {
+    let mut bytes = [0u8; 16];
+    lambutter::BlockRead::read_at(reader, 0x1_0020, &mut bytes).ok()?;
+    Some(Uuid(bytes))
+}
+
+/// The one reader of a volume, shared by the backends over its subvolumes: A
+/// UEFI protocol can't be opened twice, and an LV's reader can't be copied.
+struct SharedReader<S: BlockSource>(Rc<RefCell<SourceReader<S>>>);
+
+impl<S: BlockSource> Clone for SharedReader<S> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<S: BlockSource> lambutter::BlockRead for SharedReader<S> {
+    type Error = <SourceReader<S> as lambutter::BlockRead>::Error;
+
+    fn read_at(&mut self, offset_bytes: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.borrow_mut().read_at(offset_bytes, buf)
+    }
+}
+
 /// A mounted btrfs volume. Owns the lambutter reader plus probe-time
 /// identification metadata.
 ///
@@ -82,8 +164,12 @@ pub(crate) const BTRFS_BACKEND_TAG: BackendTag =
 /// than boxing it, so the source type stays in `BtrfsBackend`'s signature —
 /// callers box the whole backend into `Box<dyn FsBackend>`.
 pub(crate) struct BtrfsBackend<S: BlockSource> {
-    fs: Btrfs<SourceReader<S>>,
+    fs: Btrfs<SharedReader<S>>,
+    reader: SharedReader<S>,
+    device_size_bytes: u64,
+    tag: BackendTag,
     fs_uuid: Option<Uuid>,
+    short_volume: Option<ShortVolume>,
 }
 
 impl BtrfsBackend<BlockIoSource> {
@@ -109,57 +195,267 @@ impl<S: BlockSource + 'static> BtrfsBackend<S> {
     /// prober for whole partitions; `None` for sources whose superblock bytes
     /// weren't pre-peeked).
     pub(crate) fn from_source(source: S, fs_uuid: Option<Uuid>) -> Result<Self, FsError> {
-        let reader = SourceReader::new(source);
+        Self::mount(source, fs_uuid, BTRFS_BACKEND_TAG)
+    }
+
+    /// As [`Self::from_source`], under the tag of the layers `source` sits on.
+    pub(crate) fn mount(
+        source: S,
+        fs_uuid: Option<Uuid>,
+        tag: BackendTag,
+    ) -> Result<Self, FsError> {
+        let mut reader = SourceReader::new(source);
         let device_size_bytes = reader.byte_len();
-        let fs = Btrfs::open(reader, device_size_bytes).map_err(translate_lb_error)?;
-        Ok(Self { fs, fs_uuid })
+        let short_volume = peek_short_volume(&mut reader, tag);
+        let fs_uuid = fs_uuid.or_else(|| superblock_uuid(&mut reader));
+        let reader = SharedReader(Rc::new(RefCell::new(reader)));
+        // `open` mounts the default subvolume, as Linux does without `subvol=`. On
+        // a SUSE snapshot layout the default moves to the snapshot a rollback
+        // booted, so this follows rollbacks. An entry that names a subvolume
+        // gets it through `open_subvolume`.
+        let fs = Btrfs::open(reader.clone(), device_size_bytes).map_err(translate_lb_error)?;
+        Ok(Self {
+            fs,
+            reader,
+            device_size_bytes,
+            tag,
+            fs_uuid,
+            short_volume,
+        })
+    }
+
+    /// The shortfall found at mount, for the caller to record in the trust log.
+    pub(crate) fn short_volume(&self) -> Option<ShortVolume> {
+        self.short_volume
     }
 }
 
-impl<S: BlockSource + 'static> BtrfsBackend<S> {
-    /// Resolve `path` to an inode, transparently following any symlinks
-    /// at the final component up to `MAX_SYMLINK_DEPTH` hops.
-    ///
-    /// lambutter v0.1.x deliberately does NOT follow symlinks during path
-    /// resolution — `Btrfs::resolve` returns the inode of the symlink
-    /// itself, and `read_file` errors with `NotARegularFile` on a symlink.
-    /// That matches the crate's design philosophy ("read_link returns raw
-    /// bytes; caller handles resolution") but the FsBackend contract is
-    /// POSIX-like (transparent following). This adapter bridges the two.
-    ///
-    /// Only leaf-component symlinks are followed; intermediate-component
-    /// symlinks in the path (e.g. `/boot/<symlink-dir>/foo`) are NOT
-    /// resolved. The distro `/boot` layouts we target (Tumbleweed, Fedora,
-    /// CachyOS, Garuda) only put symlinks at the kernel-name leaf, so leaf-
-    /// only is sufficient for v0.10.0. Full per-component traversal is a
-    /// future enhancement when a real layout demands it.
-    fn resolve_following(&mut self, path: &Path) -> Result<lambutter::Inode, FsError> {
-        let mut current: PathBuf = Path::try_from_str(path.as_str())?;
-        for _ in 0..=MAX_SYMLINK_DEPTH {
-            let lb = lb_path(&current)?;
-            let inode = self.fs.resolve(lb).map_err(translate_lb_error)?;
-            let md = self.fs.metadata(&inode).map_err(translate_lb_error)?;
-            if !md.is_symlink() {
-                return Ok(inode);
-            }
-            let target_bytes = self.fs.read_link(lb).map_err(translate_lb_error)?;
-            let target_str = core::str::from_utf8(&target_bytes)
-                .map_err(|_| FsError::InvalidPath("non-utf8 symlink target"))?;
-            // Absolute target replaces; relative target joins to parent of
-            // the current path (the symlink lives in its parent's dir).
-            current = if target_str.starts_with('/') {
-                Path::try_from_str(target_str)?
-            } else {
-                current.parent().join(target_str)?
-            };
-        }
-        Err(FsError::Unsupported("symlink_chain_too_deep"))
+/// A path with no symlink left in it, and the inode it names.
+pub(crate) struct Resolved {
+    path: PathBuf,
+    pub(crate) inode: lambutter::Inode,
+}
+
+fn join_components(components: &[String]) -> Result<PathBuf, FsError> {
+    let mut joined = String::new();
+    for component in components {
+        joined.push('/');
+        joined.push_str(component);
     }
+    if joined.is_empty() {
+        joined.push('/');
+    }
+    Path::try_from_str(&joined).map_err(FsError::from)
+}
+
+/// Resolve `path` to an inode, following every symlink in it: directories in
+/// the middle of the path and, when `follow_leaf` is set, the final component
+/// too, up to `MAX_SYMLINK_DEPTH` links in all.
+///
+/// lambutter doesn't follow symlinks during resolution, so this bridges to the
+/// POSIX-like `FsBackend` contract. ostree and bootc boot partitions need the
+/// middle of the path: `/loader` is a link to the generation directory
+/// `/loader.1`, and the BLS entries sit under it.
+///
+/// This and [`list_dir`] are free functions over the reader type because the
+/// plain-partition and LVM backends hold the same `Btrfs<R>` and share them.
+///
+/// The common path has no link in it, and one lambutter `resolve` finds that
+/// out. It can't tell a link in the middle of a path from a missing name, since
+/// both are a directory lookup that finds nothing, so a miss runs the component
+/// walk below, which costs one resolve per component.
+pub(crate) fn resolve_following<R: lambutter::BlockRead>(
+    fs: &mut Btrfs<R>,
+    path: &Path,
+    follow_leaf: bool,
+) -> Result<Resolved, FsError> {
+    match fs.resolve(lb_path(path)?) {
+        Ok(inode) if !follow_leaf => {
+            return Ok(Resolved {
+                path: Path::try_from_str(path.as_str())?,
+                inode,
+            });
+        }
+        Ok(inode) => {
+            let md = fs.metadata(&inode).map_err(translate_lb_error)?;
+            if !md.is_symlink() {
+                return Ok(Resolved {
+                    path: Path::try_from_str(path.as_str())?,
+                    inode,
+                });
+            }
+        }
+        Err(LbErr::NotFound) => {}
+        Err(other) => return Err(translate_lb_error(other)),
+    }
+    walk_components(fs, path, follow_leaf)
+}
+
+/// Resolve one component at a time, replacing a symlink with its target in the
+/// work list. `walked` only ever holds real directory names, so `..` pops the
+/// directory a link led into, not the one the link sits in.
+///
+/// An absolute target restarts from the filesystem root: the mount point of the
+/// volume isn't known here (ostree's `/boot` is its own partition, so a link
+/// written as `/boot/loader.1` can't be honored either way). A target that
+/// climbs above the root is refused, not clamped, so a crafted link can't
+/// quietly land on a different file.
+fn walk_components<R: lambutter::BlockRead>(
+    fs: &mut Btrfs<R>,
+    path: &Path,
+    follow_leaf: bool,
+) -> Result<Resolved, FsError> {
+    let mut pending: Vec<String> = path
+        .as_str()
+        .rsplit('/')
+        .filter(|c| !c.is_empty())
+        .map(String::from)
+        .collect();
+    let mut walked: Vec<String> = Vec::new();
+    let mut links_followed: u8 = 0;
+    while let Some(name) = pending.pop() {
+        match name.as_str() {
+            "." => continue,
+            ".." => {
+                if walked.is_empty() {
+                    return Err(FsError::InvalidPath("above root"));
+                }
+                let here = join_components(&walked)?;
+                let inode = fs.resolve(lb_path(&here)?).map_err(translate_lb_error)?;
+                let md = fs.metadata(&inode).map_err(translate_lb_error)?;
+                if !md.is_dir() {
+                    return Err(FsError::NotDirectory);
+                }
+                walked.pop();
+                continue;
+            }
+            _ => {}
+        }
+        let is_leaf = pending.is_empty();
+        walked.push(name);
+        if is_leaf && !follow_leaf {
+            break;
+        }
+        let here = join_components(&walked)?;
+        let inode = fs.resolve(lb_path(&here)?).map_err(translate_lb_error)?;
+        let md = fs.metadata(&inode).map_err(translate_lb_error)?;
+        if !md.is_symlink() {
+            continue;
+        }
+        links_followed += 1;
+        if links_followed > MAX_SYMLINK_DEPTH {
+            return Err(FsError::Unsupported("symlink_chain_too_deep"));
+        }
+        let target_bytes = fs.read_link(lb_path(&here)?).map_err(translate_lb_error)?;
+        let target = core::str::from_utf8(&target_bytes)
+            .map_err(|_| FsError::InvalidPath("non-utf8 symlink target"))?;
+        walked.pop();
+        if target.starts_with('/') {
+            walked.clear();
+        }
+        pending.extend(
+            target
+                .rsplit('/')
+                .filter(|c| !c.is_empty())
+                .map(String::from),
+        );
+    }
+    let path = join_components(&walked)?;
+    let inode = fs.resolve(lb_path(&path)?).map_err(translate_lb_error)?;
+    Ok(Resolved { path, inode })
+}
+
+/// List the directory `path` names, following links as [`resolve_following`]
+/// does. A name that isn't UTF-8 is left out and logged.
+pub(crate) fn list_dir<R: lambutter::BlockRead>(
+    fs: &mut Btrfs<R>,
+    path: &Path,
+    backend: BackendTag,
+) -> Result<Vec<DirEntry>, FsError> {
+    let dir = resolve_following(fs, path, true)?;
+    let dir_md = fs.metadata(&dir.inode).map_err(translate_lb_error)?;
+    if !dir_md.is_dir() {
+        return Err(FsError::NotDirectory);
+    }
+    // lambutter lists by path and follows no link, so it gets the path with
+    // every link already replaced by what it points at.
+    let entries = fs
+        .read_dir(lb_path(&dir.path)?)
+        .map_err(translate_lb_error)?;
+    let mut out = Vec::with_capacity(entries.len());
+    let mut skipped = 0usize;
+    for entry in entries {
+        // btrfs allows any byte but NUL and `/` in a name. One that isn't UTF-8
+        // can't be a `DirEntry` name or a `Path`, and altering it would make two
+        // names look alike, so the entry is left out and counted. One such name
+        // must not fail the whole directory.
+        let Ok(name) = core::str::from_utf8(&entry.name) else {
+            skipped += 1;
+            continue;
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        // The inode comes from the directory entry itself (lambutter crosses
+        // into a subvolume the entry names), so this metadata is ADVISORY: it
+        // reflects the name-to-inode binding the directory claims, not one
+        // re-resolved by name. Callers must re-resolve via read() or metadata()
+        // before any security decision. A metadata failure on one entry must not
+        // abort the listing (a crafted bad entry could otherwise hide its
+        // siblings), so the entry is surfaced with unknown kind and size.
+        let (kind, size) = match fs.metadata(&entry.inode) {
+            Ok(md) => (translate_metadata(&md).kind, md.size),
+            Err(_) => (FileKind::Other, 0),
+        };
+        out.push(DirEntry {
+            name: String::from(name),
+            kind,
+            size,
+        });
+    }
+    if skipped > 0 {
+        log::warn!(
+            "btrfs_name_not_utf8: skipped {skipped} entr{} of {} ({backend})",
+            if skipped == 1 { "y" } else { "ies" },
+            dir.path.as_str(),
+        );
+    }
+    Ok(out)
 }
 
 impl<S: BlockSource + 'static> FsBackend for BtrfsBackend<S> {
     fn tag(&self) -> BackendTag {
-        BTRFS_BACKEND_TAG
+        self.tag
+    }
+
+    fn subvolume_id(&self) -> Option<u64> {
+        Some(self.fs.subvolume())
+    }
+
+    fn open_subvolume(&mut self, subvolume: &Subvolume) -> Option<Box<dyn FsBackend>> {
+        let reader = self.reader.clone();
+        let size = self.device_size_bytes;
+        let opened = match subvolume {
+            Subvolume::Id(id) => Btrfs::open_subvol_id(reader, size, *id),
+            Subvolume::Path(path) => {
+                Btrfs::open_subvol_path(reader, size, lambutter::Path::new(path.as_bytes())?)
+            }
+        };
+        match opened {
+            Ok(fs) => Some(Box::new(Self {
+                fs,
+                reader: self.reader.clone(),
+                device_size_bytes: size,
+                tag: self.tag,
+                fs_uuid: self.fs_uuid,
+                short_volume: None,
+            })),
+            Err(LbErr::NotFound | LbErr::NotASubvolume) => None,
+            Err(e) => {
+                log::warn!("btrfs subvolume {subvolume:?}: {}", translate_lb_error(e));
+                None
+            }
+        }
     }
 
     fn uuid(&self) -> Option<Uuid> {
@@ -178,8 +474,13 @@ impl<S: BlockSource + 'static> FsBackend for BtrfsBackend<S> {
         // Follow symlinks (e.g. /boot/vmlinuz → /boot/vmlinuz-X-Y →
         // /usr/lib/modules/X-Y/vmlinuz on openSUSE), then full-file read
         // by inode via read_file_at to skip a redundant path resolution.
-        let inode = self.resolve_following(path)?;
+        let inode = resolve_following(&mut self.fs, path, true)?.inode;
         let md = self.fs.metadata(&inode).map_err(translate_lb_error)?;
+        // A directory's size is the length of its names, 0 when it is empty, and a
+        // read of 0 bytes never looks at the kind, so check it before the read.
+        if md.is_dir() {
+            return Err(FsError::IsDirectory);
+        }
         // Clamp the up-front allocation to the read-contract cap: md.size is
         // read straight from the on-disk inode and is attacker-controlled, so a
         // crafted multi-GiB size must not drive an OOM-abort allocation.
@@ -194,7 +495,7 @@ impl<S: BlockSource + 'static> FsBackend for BtrfsBackend<S> {
     }
 
     fn read_at(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
-        let inode = self.resolve_following(path)?;
+        let inode = resolve_following(&mut self.fs, path, true)?.inode;
         let mut buf = alloc::vec![0u8; len];
         let n = self
             .fs
@@ -208,67 +509,25 @@ impl<S: BlockSource + 'static> FsBackend for BtrfsBackend<S> {
         // exists() does NOT follow symlinks at the final component — the
         // FsBackend contract treats "does this path resolve" as "is there
         // an entry here", consistent with `stat`/`lstat` distinction.
-        // Callers that need symlink-follow can call metadata().
-        let p = lb_path(path)?;
-        match self.fs.resolve(p) {
+        // Callers that need symlink-follow can call metadata(). A symlinked
+        // directory earlier in the path is followed, or no ostree entry would
+        // be found.
+        match resolve_following(&mut self.fs, path, false) {
             Ok(_) => Ok(true),
-            Err(LbErr::NotFound) => Ok(false),
-            Err(other) => Err(translate_lb_error(other)),
+            Err(FsError::NotFound) => Ok(false),
+            Err(other) => Err(other),
         }
     }
 
     fn metadata(&mut self, path: &Path) -> Result<Metadata, FsError> {
         // Follow symlinks (POSIX `stat` semantics, not `lstat`).
-        let inode = self.resolve_following(path)?;
+        let inode = resolve_following(&mut self.fs, path, true)?.inode;
         let md = self.fs.metadata(&inode).map_err(translate_lb_error)?;
         Ok(translate_metadata(&md))
     }
 
     fn read_dir(&mut self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
-        // Directory paths are rarely symlinks in our target distros, but
-        // resolve through symlinks for consistency with metadata() and
-        // POSIX `opendir` semantics.
-        let inode = self.resolve_following(path)?;
-        let dir_md = self.fs.metadata(&inode).map_err(translate_lb_error)?;
-        if !dir_md.is_dir() {
-            return Err(FsError::NotDirectory);
-        }
-        // lambutter's read_dir() takes a path, not an inode. We could
-        // re-walk via path here, but the inode we already have is the
-        // canonical post-symlink target, so call read_dir on the resolved
-        // path. For the no-symlink common case this is the same path.
-        let p = lb_path(path)?;
-        let entries = self.fs.read_dir(p).map_err(translate_lb_error)?;
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let name = core::str::from_utf8(&entry.name)
-                .map_err(|_| FsError::InvalidPath("non-utf8 btrfs filename"))?;
-            if name == "." || name == ".." {
-                continue;
-            }
-            // Per-entry metadata to fill DirEntry.size + canonical kind. The
-            // inode comes from the directory entry itself (lambutter crosses
-            // into a subvolume the entry names), so this metadata is
-            // ADVISORY — it reflects the name→inode binding the directory
-            // claims, not one re-resolved by name. Callers must re-resolve via
-            // read()/metadata() before any security decision; DirEntry.size is
-            // a display/hint value only.
-            //
-            // A metadata failure on one entry must NOT abort the whole listing
-            // (an attacker could otherwise craft one bad entry to hide its
-            // siblings). On error, surface the entry with unknown size/kind
-            // rather than dropping the listing.
-            let (kind, size) = match self.fs.metadata(&entry.inode) {
-                Ok(md) => (translate_metadata(&md).kind, md.size),
-                Err(_) => (FileKind::Other, 0),
-            };
-            out.push(DirEntry {
-                name: String::from(name),
-                kind,
-                size,
-            });
-        }
-        Ok(out)
+        list_dir(&mut self.fs, path, self.tag)
     }
 }
 
@@ -299,6 +558,10 @@ pub(crate) fn translate_lb_error(err: LbErr) -> FsError {
     match err {
         LbErr::NotFound => FsError::NotFound,
         LbErr::NotARegularFile => FsError::IsDirectory,
+        // lambutter returns this for read_dir on a file or a symlink. The adapter
+        // follows links and checks the kind first, so it only shows if the path
+        // changed kind under the reader.
+        LbErr::NotADirectory => FsError::NotDirectory,
         LbErr::NotASymlink => FsError::Unsupported("not_a_symlink"),
         LbErr::NotASubvolume => FsError::Unsupported("not_a_subvolume"),
         LbErr::BadSuperblock(reason) => match reason {
@@ -317,6 +580,14 @@ pub(crate) fn translate_lb_error(err: LbErr) -> FsError {
                 backend: BTRFS_BACKEND_TAG,
             },
             SuperblockReason::BadGeometry => FsError::Corrupt("btrfs bad nodesize/sectorsize"),
+            // A reason a later lambutter adds is still a bad superblock.
+            _ => FsError::Corrupt("btrfs_superblock_unknown"),
+        },
+        // EXTENT_TREE_V2 is refused by name: it is an experimental layout no
+        // mkfs.btrfs makes, and "an incompat flag" would hide that.
+        LbErr::UnsupportedFeature("feat_extent_tree_v2") => FsError::UnsupportedFeature {
+            feature: "feat_extent_tree_v2",
+            backend: BTRFS_BACKEND_TAG,
         },
         LbErr::UnsupportedFeature(_) => FsError::UnsupportedFeature {
             feature: "btrfs_incompat_flag",
@@ -342,6 +613,8 @@ pub(crate) fn translate_lb_error(err: LbErr) -> FsError {
         // surfaced through lambutter is, from lamboot's perspective,
         // unreadable on-disk data regardless of root cause.
         LbErr::Io { token, .. } => FsError::Corrupt(token),
+        // An error variant a later lambutter adds (the enum is non-exhaustive).
+        _ => FsError::Unsupported("btrfs_unknown_error"),
     }
 }
 

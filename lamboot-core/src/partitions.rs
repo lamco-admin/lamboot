@@ -21,10 +21,15 @@ use uefi::{
 };
 
 use crate::{
+    block_source::Region,
     boot_types::EntryKind,
     fs::{partition_guid_for, Volume, VolumeIdentity},
     fs_backend::FsBackend as _,
     fs_backend_fat::FatBackend,
+    md_raid_pure::{
+        is_current, is_old_raid1, old_superblock_place, raid1_member, superblock_places, Member,
+        SUPERBLOCK_BYTES,
+    },
 };
 
 /// Well-known GPT partition type GUIDs (UAPI.2 Discoverable Partitions)
@@ -34,7 +39,7 @@ const ROOT_PARTITION_TYPE: Guid = guid!("4f68bce3-e8cd-4db1-96e7-fbcaf984b709");
 #[cfg(target_arch = "aarch64")]
 const ROOT_PARTITION_TYPE: Guid = guid!("b921b045-1df0-41c3-af44-4c6f280d3fae");
 
-const XBOOTLDR_PARTITION_TYPE: Guid = guid!("bc13c2ff-59e6-4262-a352-b275fd6f7172");
+pub(crate) const XBOOTLDR_PARTITION_TYPE: Guid = guid!("bc13c2ff-59e6-4262-a352-b275fd6f7172");
 
 /// EFI System Partition type GUID (UEFI spec). Excluded from the Opaque
 /// return set because the ESP is already mounted via `mount_esp(image)`
@@ -43,7 +48,7 @@ const XBOOTLDR_PARTITION_TYPE: Guid = guid!("bc13c2ff-59e6-4262-a352-b275fd6f717
 /// LamBoot in `open_protocol_exclusive::<BlockIO>` without surfacing an
 /// error. The ESP is never an ext4-backend candidate, so skipping it is
 /// safe and eliminates the hang.
-const ESP_PARTITION_TYPE: Guid = guid!("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
+pub(crate) const ESP_PARTITION_TYPE: Guid = guid!("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
 
 /// Information about a discovered partition
 #[derive(Debug)]
@@ -336,7 +341,9 @@ pub(crate) fn mount_xbootldr(partitions: &[DiscoveredPartition]) -> Option<Volum
                 "Mounted XBOOTLDR partition (firmware FAT) {}",
                 identity.describe()
             );
-            return Some(Volume::from_fat(identity, backend));
+            let mut volume = Volume::from_fat(identity, backend);
+            volume.set_mirror_half(is_md_mirror_half(xbootldr.handle));
+            return Some(volume);
         }
     }
 
@@ -415,17 +422,47 @@ pub(crate) struct FsInfo {
     pub uuid: Option<String>,
 }
 
+/// Whether the firmware has a filesystem on this handle.
+pub(crate) fn firmware_serves(handle: uefi::Handle) -> bool {
+    uefi::boot::find_handles::<SimpleFileSystem>().is_ok_and(|handles| handles.contains(&handle))
+}
+
+/// BlockIO for reading a partition's first sectors. Opening it exclusively
+/// takes the volume away from the firmware's filesystem driver, and whatever
+/// was mounted through it stops reading, so a volume the firmware serves is
+/// only looked at.
+fn open_for_probe(handle: uefi::Handle) -> uefi::Result<uefi::boot::ScopedProtocol<BlockIO>> {
+    use uefi::boot::{OpenProtocolAttributes, OpenProtocolParams};
+
+    if !firmware_serves(handle) {
+        return uefi::boot::open_protocol_exclusive::<BlockIO>(handle);
+    }
+    let params = OpenProtocolParams {
+        handle,
+        agent: uefi::boot::image_handle(),
+        controller: None,
+    };
+    // SAFETY: GetProtocol leaves the interface owned by its driver. It's only
+    // read from, and dropped before anything can unload it.
+    unsafe { uefi::boot::open_protocol::<BlockIO>(params, OpenProtocolAttributes::GetProtocol) }
+}
+
 /// Probe a block device handle for filesystem superblock metadata.
 /// Reads raw sectors via BlockIO protocol to identify ext4/btrfs
 /// and extract UUID and volume label.
 pub(crate) fn probe_superblock(handle: uefi::Handle) -> Option<FsInfo> {
-    let Ok(mut block_io) = uefi::boot::open_protocol_exclusive::<BlockIO>(handle) else {
+    let opened = open_for_probe(handle);
+    let Ok(mut block_io) = opened else {
         return None;
     };
 
     let media = block_io.media();
     let media_id = media.media_id();
     let block_size = media.block_size() as usize;
+    let device_bytes = media
+        .last_block()
+        .saturating_add(1)
+        .saturating_mul(block_size as u64);
 
     if block_size == 0 {
         return None;
@@ -539,46 +576,29 @@ pub(crate) fn probe_superblock(handle: uefi::Handle) -> Option<FsInfo> {
         }
     }
 
-    // Try ZFS: the L0 vdev label's uberblock array spans bytes 128–256 KiB, a
-    // ring of slots each starting with `ub_magic` = 0x0000_0000_00ba_b10c (a u64
-    // in the pool's native byte order). The active uberblock rotates by
-    // `txg % slot_count` and the on-disk txg starts at 4, so slot 0 is usually
-    // empty on a freshly created pool — scan the whole array at the minimum
-    // 1 KiB slot stride (`VDEV_UBERBLOCK_SHIFT` floor) and accept the partition
-    // if any slot carries the magic in either endianness (an x86 pool is
-    // little-endian: `0c b1 ba 00 …`).
-    const ZFS_UBERBLOCK_MAGIC: u64 = 0x0000_0000_00ba_b10c;
-    const ZFS_UB_ARRAY_BYTES: usize = 128 * 1024;
-    const ZFS_UB_MIN_SLOT: usize = 1024;
-    let zfs_lba = 0x20000u64 / block_size as u64;
-    let zfs_sectors = ZFS_UB_ARRAY_BYTES.div_ceil(block_size);
+    // Try ZFS. A member carries four identical vdev labels, two at the start of
+    // the device and two at the end, and each holds a ring of uberblock slots
+    // that start with `ub_magic`. Checking the first label alone would drop a
+    // member whose first label was damaged, though lamzfs reads it from another,
+    // so the rings are tried in turn, L0 first, and the first magic wins. A
+    // partition that isn't ZFS costs up to four 128 KiB reads, all into one
+    // buffer. `lamzfs::peek_pool_id` makes the real decision at import.
+    let zfs_sectors = crate::zfs_label_probe_pure::RING_BYTES.div_ceil(block_size);
     let mut zfs_buf = alloc::vec![0u8; zfs_sectors * block_size];
-    if block_io
-        .read_blocks(media_id, zfs_lba, &mut zfs_buf)
-        .is_ok()
-    {
-        let mut off = 0usize;
-        while off + 8 <= zfs_buf.len() {
-            let m = [
-                zfs_buf[off],
-                zfs_buf[off + 1],
-                zfs_buf[off + 2],
-                zfs_buf[off + 3],
-                zfs_buf[off + 4],
-                zfs_buf[off + 5],
-                zfs_buf[off + 6],
-                zfs_buf[off + 7],
-            ];
-            if u64::from_le_bytes(m) == ZFS_UBERBLOCK_MAGIC
-                || u64::from_be_bytes(m) == ZFS_UBERBLOCK_MAGIC
-            {
-                log::info!("Probed ZFS");
-                return Some(FsInfo {
-                    fs_type: FsType::Zfs,
-                    uuid: None, // the pool GUID is surfaced by the lamzfs import
-                });
-            }
-            off += ZFS_UB_MIN_SLOT;
+    for ring_offset in crate::zfs_label_probe_pure::uberblock_ring_offsets(device_bytes) {
+        let ring_lba = ring_offset / block_size as u64;
+        if block_io
+            .read_blocks(media_id, ring_lba, &mut zfs_buf)
+            .is_err()
+        {
+            continue;
+        }
+        if crate::zfs_label_probe_pure::ring_holds_uberblock(&zfs_buf) {
+            log::info!("Probed ZFS");
+            return Some(FsInfo {
+                fs_type: FsType::Zfs,
+                uuid: None, // the pool GUID is surfaced by the lamzfs import
+            });
         }
     }
 
@@ -591,7 +611,7 @@ pub(crate) fn probe_superblock(handle: uefi::Handle) -> Option<FsInfo> {
 ///
 /// `scan_discoverable_partitions` (above) relies on the `PartitionInfo`
 /// protocol, which most firmware installs on every partition handle but
-/// not all. Observed empty-set in the wild on ASUS G10AJ (pve2):
+/// not all. Observed empty-set in the wild on an ASUS G10AJ:
 /// firmware exposes `BlockIO` for every partition but `PartitionInfo`
 /// for only the ESP, so the GPT-based enumerator returns 0 candidates.
 /// This fallback finds those partitions by walking the `BlockIO`
@@ -615,7 +635,7 @@ pub(crate) fn scan_block_io_partitions_for_lvm() -> Vec<uefi::Handle> {
     // (the SFS driver opens its parent BlockIO BY_DRIVER); an
     // exclusive open of BlockIO on those handles cascades a
     // disconnect of the BY_DRIVER agent, killing the in-flight ESP
-    // mount mid-boot. Observed on pve2 (ASUS G10AJ firmware):
+    // mount mid-boot. Observed on ASUS G10AJ firmware:
     // disconnects produced an empty boot menu with no recovery.
     //
     // The non-disturbing alternative is `open_protocol` with
@@ -654,21 +674,16 @@ pub(crate) fn scan_block_io_partitions_for_lvm() -> Vec<uefi::Handle> {
         // probe_lvm_pv but inlined here so we don't have to
         // round-trip through another open.
         let media_id = media.media_id();
-        let block_size = u64::from(media.block_size());
+        let block_size = media.block_size() as usize;
         if block_size == 0 {
             continue;
         }
-        let lba = 512u64 / block_size;
-        let sectors = 1024usize.div_ceil(block_size as usize);
-        let mut buf = alloc::vec![0u8; sectors * block_size as usize];
-        if block_io.read_blocks(media_id, lba, &mut buf).is_err() {
+        let sectors = crate::lvm_label_probe_pure::LABEL_AREA_BYTES.div_ceil(block_size);
+        let mut buf = alloc::vec![0u8; sectors * block_size];
+        if block_io.read_blocks(media_id, 0, &mut buf).is_err() {
             continue;
         }
-        let offset = 512usize % block_size as usize;
-        if offset + 8 > buf.len() {
-            continue;
-        }
-        if &buf[offset..offset + 8] == b"LABELONE" {
+        if crate::lvm_label_probe_pure::pv_label_sector(&buf).is_some() {
             // Found one. Drop the GetProtocol handle (synchronous)
             // before returning so the caller can subsequently
             // open_protocol_exclusive::<BlockIO> on this same handle
@@ -686,7 +701,7 @@ pub(crate) fn scan_block_io_partitions_for_lvm() -> Vec<uefi::Handle> {
 /// returning each drive's `BlockIO` handle paired with its volume label
 /// (boot-from-ISO scenario d). Mirrors `scan_block_io_partitions_for_lvm`'s
 /// non-exclusive walk: an exclusive `BlockIO` open would cascade a BY_DRIVER
-/// disconnect of the firmware FS driver mid-boot (observed on pve2), so this
+/// disconnect of the firmware FS driver mid-boot (observed on an ASUS G10AJ), so this
 /// opens with `GetProtocol`.
 ///
 /// Optical media is distinguished from other removable devices by its **2048-
@@ -758,17 +773,17 @@ fn parse_pvd_label(raw: &[u8]) -> alloc::string::String {
     s.trim_end().into()
 }
 
-/// Probe a partition for an LVM2 Physical Volume label. LVM2 places the
-/// 8-byte ASCII signature `LABELONE` at the start of sector 1 (byte
-/// offset 512) of a PV. This is a cheap O(1-block-read) check that runs
-/// alongside the filesystem-superblock probe.
+/// Probe a partition for an LVM2 Physical Volume label. LVM2 puts the 8-byte
+/// ASCII signature `LABELONE` at the start of one of the first four 512-byte
+/// sectors of a PV, and `lamlvm` accepts any of them. This is a cheap
+/// one-read check that runs alongside the filesystem-superblock probe.
 ///
 /// Returns `true` if the signature is present. Does NOT parse the rest
 /// of the PV header / VG metadata — that work happens in
 /// `fs_backend_lvm::LvmExt4Backend::open` only when a caller commits to
 /// mounting LVs from this partition.
-pub(crate) fn probe_lvm_pv(handle: uefi::Handle) -> bool {
-    let Ok(mut block_io) = uefi::boot::open_protocol_exclusive::<BlockIO>(handle) else {
+pub(crate) fn probe_lvm_pv(region: Region) -> bool {
+    let Ok(mut block_io) = open_for_probe(region.handle) else {
         return false;
     };
     let media = block_io.media();
@@ -777,20 +792,125 @@ pub(crate) fn probe_lvm_pv(handle: uefi::Handle) -> bool {
     if block_size == 0 {
         return false;
     }
-    // Sector 1 contains the label header. With the smallest practical
-    // block_size (512) we need LBA 1; with larger block sizes the label
-    // is still at byte 512 within LBA 0.
-    let lba = 512u64 / block_size as u64;
-    let sectors = 1024usize.div_ceil(block_size);
+    let start = region.part.map_or(0, |(start, _)| start);
+    if !start.is_multiple_of(block_size as u64) {
+        return false;
+    }
+    let sectors = crate::lvm_label_probe_pure::LABEL_AREA_BYTES.div_ceil(block_size);
     let mut buf = alloc::vec![0u8; sectors * block_size];
-    if block_io.read_blocks(media_id, lba, &mut buf).is_err() {
+    if block_io
+        .read_blocks(media_id, start / block_size as u64, &mut buf)
+        .is_err()
+    {
         return false;
     }
-    let offset = 512usize % block_size;
-    if offset + 8 > buf.len() {
-        return false;
+    crate::lvm_label_probe_pure::pv_label_sector(&buf).is_some()
+}
+
+/// A member of an md mirror whose data doesn't start with the partition.
+pub(crate) struct MdMirrorHalf {
+    pub region: Region,
+    pub unique_guid: Guid,
+    pub array: [u8; 16],
+}
+
+/// Takes the md RAID1 members out of `partitions` that can't be mounted as they
+/// are: Those whose filesystem starts further in, which are returned if they're
+/// current, and those that dropped out of their array, whose data is old. These
+/// come second, for the log.
+pub(crate) fn take_md_mirror_halves(
+    partitions: &mut Vec<DiscoveredPartition>,
+) -> (Vec<MdMirrorHalf>, Vec<(Guid, Member)>) {
+    let members: Vec<Option<Member>> = partitions
+        .iter()
+        .map(|part| probe_md_member(part.handle))
+        .collect();
+    let found: Vec<Member> = members.iter().flatten().copied().collect();
+    let mut halves = Vec::new();
+    let mut left_out = Vec::new();
+    let mut members = members.into_iter();
+    partitions.retain(|part| {
+        let Some(member) = members.next().flatten() else {
+            return true;
+        };
+        let current = is_current(&member, &found);
+        if member.data_start == 0 {
+            // Alone it's the best there is, whatever its superblock says.
+            let has_better = found
+                .iter()
+                .any(|other| other.array == member.array && is_current(other, &found));
+            if current || !has_better {
+                return true;
+            }
+        }
+        if current {
+            halves.push(MdMirrorHalf {
+                region: Region {
+                    handle: part.handle,
+                    part: Some((member.data_start, member.data_len)),
+                },
+                unique_guid: part.unique_guid,
+                array: member.array,
+            });
+        } else {
+            left_out.push((part.unique_guid, member));
+        }
+        false
+    });
+    (halves, left_out)
+}
+
+fn probe_md_member(handle: uefi::Handle) -> Option<Member> {
+    let mut superblocks = SuperblockReader::open(handle)?;
+    let bytes = superblocks.bytes;
+    superblock_places(bytes)
+        .into_iter()
+        .find_map(|place| raid1_member(superblocks.read(place)?, place, bytes))
+}
+
+/// Whether the partition is one half of an md mirror, of any metadata format.
+pub(crate) fn is_md_mirror_half(handle: uefi::Handle) -> bool {
+    let old_format = || {
+        let mut superblocks = SuperblockReader::open(handle)?;
+        let place = old_superblock_place(superblocks.bytes)?;
+        superblocks.read(place).map(is_old_raid1)
+    };
+    probe_md_member(handle).is_some() || old_format() == Some(true)
+}
+
+struct SuperblockReader {
+    block_io: uefi::boot::ScopedProtocol<BlockIO>,
+    media_id: u32,
+    block_size: u64,
+    bytes: u64,
+    buf: Vec<u8>,
+}
+
+impl SuperblockReader {
+    fn open(handle: uefi::Handle) -> Option<Self> {
+        let block_io = open_for_probe(handle).ok()?;
+        let media = block_io.media();
+        let media_id = media.media_id();
+        let block_size = u64::from(media.block_size());
+        if block_size == 0 || !(SUPERBLOCK_BYTES as u64).is_multiple_of(block_size) {
+            return None;
+        }
+        let blocks = media.last_block().saturating_add(1);
+        Some(Self {
+            block_io,
+            media_id,
+            block_size,
+            bytes: blocks.saturating_mul(block_size),
+            buf: alloc::vec![0u8; SUPERBLOCK_BYTES],
+        })
     }
-    &buf[offset..offset + 8] == b"LABELONE"
+
+    fn read(&mut self, place: u64) -> Option<&[u8]> {
+        self.block_io
+            .read_blocks(self.media_id, place / self.block_size, &mut self.buf)
+            .ok()?;
+        Some(&self.buf)
+    }
 }
 
 /// Parse an ext4 superblock from a byte slice starting at the superblock

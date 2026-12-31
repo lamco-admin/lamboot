@@ -31,7 +31,7 @@ _lamboot_inspect() {
                     ;;
                 -e|--event)
                     COMPREPLY=($(compgen -W "\
-boot_start volume_mounted shimlock_acquired shimlock_absent \
+boot_start volume_mounted volume_shorter_than_filesystem shimlock_acquired shimlock_absent \
 shim_retain_requested policy_loaded policy_invalid watchdog_disabled \
 secure_boot_required_unmet entries_discovered \
 entry_selected kernel_bytes_read image_verified kernel_measured \

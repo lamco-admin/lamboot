@@ -33,6 +33,8 @@ import pathlib
 import re
 from typing import Iterable, Iterator, Optional, Union
 
+from . import vocabulary as vocab
+
 # ---------------------------------------------------------------------------
 # Event identifiers — authoritative per SPEC-NATIVE-TRUST-CHAIN §6.1
 # ---------------------------------------------------------------------------
@@ -48,6 +50,7 @@ class Event(str, enum.Enum):
 
     BOOT_START = "boot_start"
     VOLUME_MOUNTED = "volume_mounted"
+    VOLUME_SHORTER_THAN_FILESYSTEM = "volume_shorter_than_filesystem"
     SHIMLOCK_ACQUIRED = "shimlock_acquired"
     SHIMLOCK_ABSENT = "shimlock_absent"
     SHIM_RETAIN_REQUESTED = "shim_retain_requested"
@@ -71,28 +74,9 @@ class Event(str, enum.Enum):
     TPM_ABSENT = "tpm_absent"
 
 
-# Permitted tokens in the `verified_via` field per §6.3.
-# Order: most-preferred to least-preferred degradation.
-VERIFIED_VIA_TOKENS = (
-    "shim_mok",
-    "shim_vendor",
-    "firmware_db_fallback",
-    "shim_sbat_rejected",
-    "shim_not_enrolled",
-    "shim_absent_after_driver_load",
-    "firmware_db_rejected",
-    "degraded_trust_sb_off",
-    "security_override",
-    "rejected",
-    "sb_disabled",
-    # Written by the loader since the native PE loader and chainloading
-    # arrived, and missing here: every boot that started a tool or another
-    # boot loader was reported as a log that "may be truncated or altered".
-    "native_pe_loader",
-    "firmware_loadimage",
-    "shim_rejected",
-    "degraded_trust_sb_direct",
-)
+# Permitted tokens in the `verified_via` field (SPEC-NATIVE-TRUST-CHAIN §6.3):
+# what core writes plus the names the spec reserves, both from trust_events.json.
+VERIFIED_VIA_TOKENS = vocab.VERIFIED_VIA
 
 
 class VerifiedVia(str, enum.Enum):
@@ -137,6 +121,11 @@ class TrustEvent:
     # Populated by the parser, not by the log source.
     source_line: int = 0
 
+    @property
+    def canonical(self) -> str:
+        """The event's current name: ``driver_loaded`` reads as ``legacy_driver_loaded``."""
+        return vocab.canonical(self.event)
+
     def is_success(self) -> bool:
         """True if the event represents a successful outcome.
 
@@ -145,12 +134,7 @@ class TrustEvent:
         kernel_load_failed, shim_sbat_rejected, firmware_db_rejected —
         is NOT success.
         """
-        if self.event in (
-            Event.IMAGE_LOAD_FAILED,
-            Event.KERNEL_LOAD_FAILED,
-            Event.POLICY_INVALID,
-            Event.DRIVER_REJECTED,
-        ):
+        if vocab.judge(self.event, self.note) == "fail":
             return False
         # SKIPPED (Secure Boot off) and DEFERRED (on without shim; firmware
         # decides at LoadImage) are what image_verified carries when LamBoot
@@ -183,6 +167,8 @@ class TrustEvent:
         """
         if self.is_failure():
             return "fail"
+        if vocab.judge(self.event, self.note) == "warn":
+            return "warn"
         if self.verified_via in (
             "degraded_trust_sb_off",
             "security_override",
@@ -261,8 +247,8 @@ class ParseResult:
         )
 
     def by_event(self, event: Union[Event, str]) -> "list[TrustEvent]":
-        key = event.value if isinstance(event, Event) else event
-        return [e for e in self.events if e.event == key]
+        key = vocab.canonical(event.value if isinstance(event, Event) else event)
+        return [e for e in self.events if e.canonical == key]
 
     def find_verified_load(self) -> Optional[TrustEvent]:
         """Return the last image_verified event, if any."""

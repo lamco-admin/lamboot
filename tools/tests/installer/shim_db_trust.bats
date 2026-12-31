@@ -7,8 +7,8 @@
 # firmware refused it at boot, and LamBoot's entry stopped booting.
 #
 # flexibility: a shim with a signature db's CAs issued is used, whichever CA
-#   (2011, 2023, both, an owner's own); when db can't be asked (no openssl,
-#   no mokutil, nothing listed, --root) the installer does what it did before;
+#   (2011, 2023, both, an owner's own); without mokutil the db variable is read;
+#   when db can't be asked (no openssl, nothing listed, --root) the installer does what it did before;
 #   a db dump past 64 KB is read in full under the installer's pipefail.
 # security: a shim db doesn't trust is never copied. Another shim the
 #   distribution provides that db trusts is used instead, or the shim LamBoot
@@ -94,10 +94,15 @@ setup_file() {
         "/C=US/ST=IL/O=Lamco Development/OU=LamBoot/CN=LamBoot release build"
     build_shim "${FX}/lamboot-signed.efi" lamboot "${FX}/lamboot.p7"
     build_shim "${FX}/lamboot-owner.efi" lamboot-owner "${FX}/owner.p7"
+    build_shim "${FX}/lamboot-next.efi" lamboot-next "${FX}/lamboot.p7"
+    # The release's two certificates have one name (make_sig's CN), so a loader has the same line twice.
+    build_shim "${FX}/lamboot-twice.efi" lamboot-twice "${FX}/lamboot.p7" "${FX}/lamboot.p7"
+    build_shim "${FX}/lamboot-both.efi" lamboot-both "${FX}/lamboot.p7" "${FX}/owner.p7"
+    build_shim "${FX}/lamboot-both-turned.efi" lamboot-both-turned "${FX}/owner.p7" "${FX}/lamboot.p7"
 }
 
-# What mokutil 0.7.2 prints per key for --db, trimmed (VM 120 and an aibox
-# machine with the 2023 CAs, 2026-10). Each Issuer line names who signed that
+# What mokutil 0.7.2 prints per key for --db, trimmed (two
+# machines, one with the 2023 CAs, 2026-10). Each Issuer line names who signed that
 # db certificate, which db itself needn't hold.
 DB_2011='[key 1]
 SHA1 Fingerprint: 58:0a:6f:4c:c4:e4:b6:69:b9:eb:dc:1b:2b:3e:08:7b:80:d0:67:8d
@@ -141,6 +146,8 @@ setup() {
     SECURE_BOOT=1
     PARTIAL_FAILURE=0
     SHIM_SOURCE=""
+    LAMBOOT_EFIVARS_DIR="${BATS_TEST_TMPDIR}/efivars"
+    mkdir -p "$LAMBOOT_EFIVARS_DIR"
     MANIFEST_ENTRIES=()
     OPT_SET_DEFAULT=1
     OPT_SET_DEFAULT_EXPLICIT=0
@@ -329,7 +336,45 @@ db_not_asked() { if db_asked; then return 1; fi; }
     [ "$PARTIAL_FAILURE" -eq 0 ]
 }
 
-@test "flex: without mokutil the check is skipped and the shim is copied as before" {
+# db_variable CERT...: The db variable as efivarfs gives it: attributes, a SHA-256
+# list, which holds no certificate, and one X.509 list for each CERT.
+db_variable() {
+    local cert der="${BATS_TEST_TMPDIR}/db.der" n
+    {
+        printf '\047\0\0\0'
+        printf '\046\026\304\301\114\120\222\100\254\251\101\371\066\223\103\050'
+        le32 76; le32 0; le32 48; zeros 48
+        for cert in "$@"; do
+            openssl x509 -in "$cert" -outform DER -out "$der"
+            n=$(( $(stat -c %s "$der") + 16 ))
+            printf '\241\131\300\245\344\224\247\112\207\265\253\025\134\053\360\162'
+            le32 $(( n + 28 )); le32 0; le32 "$n"; zeros 16; cat "$der"
+        done
+    } > "${LAMBOOT_EFIVARS_DIR}/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+}
+
+@test "flex: without mokutil db is read from its variable" {
+    rm -f "${MOCK_BIN}/mokutil"
+    restrict_tools_excluding mokutil
+    db_variable "${FX}/ca2011/ca.crt" "${FX}/owner/ca.crt"
+    lb firmware_db_cas
+    [ "$output" = $'Microsoft Corporation UEFI CA 2011\nHomelab Secure Boot CA' ]
+    distro_shim shim-2023.efi
+    chain
+    [ ! -e "${LB}/shimx64.efi" ]
+}
+
+@test "sec: a db variable cut short gives what could be read and never hangs" {
+    rm -f "${MOCK_BIN}/mokutil"
+    restrict_tools_excluding mokutil
+    db_variable "${FX}/ca2011/ca.crt" "${FX}/owner/ca.crt"
+    f="${LAMBOOT_EFIVARS_DIR}/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+    head -c $(( $(stat -c %s "$f") - 10 )) "$f" > "${f}.cut"; mv "${f}.cut" "$f"
+    lb firmware_db_cas
+    [ "$output" = "Microsoft Corporation UEFI CA 2011" ]
+}
+
+@test "flex: with no mokutil and no variable the check is skipped and the shim is copied as before" {
     rm -f "${MOCK_BIN}/mokutil"
     restrict_tools_excluding mokutil
     distro_shim shim-2023.efi
@@ -554,13 +599,13 @@ update_over() {
     [[ $out != *"isn't made the default"* ]]
 }
 
-@test "flex: with sbctl installed, the re-sign warning names sbctl's hook and sign-all" {
+@test "flex: with sbctl installed, the re-sign warning names its command" {
     MOCK_DB="$DB_OWNER"
     mock_rc sbctl MOCK_SBCTL_RC
     update_over lamboot-owner.efi
     chain_out
     [ "$OPT_SET_DEFAULT" -eq 1 ]
-    [[ $out == *"its pacman hook signs it again once this transaction ends; after an update run by hand, run sbctl sign-all before the next boot."* ]]
+    [[ $out == *"Sign it again before the next boot (with sbctl: sbctl sign -s ${LB}/lambootx64.efi)."* ]]
 }
 
 @test "sec: replacing a copy db didn't trust either still holds the default back" {
@@ -601,6 +646,83 @@ update_over() {
     [ "$OPT_SET_DEFAULT" -eq 1 ]
     [[ $out == *"isn't signed by it yet"* ]]
     [[ $out != *"no genuine shim"* ]]
+}
+
+@test "flex: the same with efibootmgr 18, which prints the loader path bare" {
+    MOCK_DB="$DB_OWNER"
+    lamboot_entry '\EFI\LamBoot\lambootx64.efi'
+    MOCK_EFIBOOT=$(printf '%s' "$MOCK_EFIBOOT" | awk '{ gsub(/File\(/, ""); sub(/\.efi\)/, ".efi"); print }')
+    [[ "$MOCK_EFIBOOT" == *')/\EFI\LamBoot\lambootx64.efi'* ]]
+    update_over lamboot-owner.efi
+    chain_out
+    [ "$PARTIAL_FAILURE" -eq 0 ]
+    [[ $out != *"no genuine shim"* ]]
+}
+
+@test "flex: an owner's direct entry with no shim has nothing to do with MOK" {
+    MOCK_DB="$DB_OWNER"
+    lamboot_entry '\EFI\LamBoot\lambootx64.efi'
+    no_shim_in_use
+    OPT_UPDATE=1 OPT_NO_PROMPT=1 OPT_SIGNED=1 OPT_NO_MOK=0
+    lb refuse_unattended_update_shim_would_reject
+    [ "$status" -eq 0 ]
+    : > "$MOKUTIL_LOG"
+    install_mok_enrollment < /dev/null > /dev/null 2>&1
+    [ ! -s "$MOKUTIL_LOG" ]
+}
+
+# sbctl with its keys made and enrolled, as a new owner has it.
+sbctl_keys() {
+    printf '#!/usr/bin/env bash\n[ "$1" != status ] || echo '"'"'{"installed": true}'"'"'\n' > "${MOCK_BIN}/sbctl"
+    chmod +x "${MOCK_BIN}/sbctl"
+}
+
+@test "flex: a new owner with sbctl's keys is told to sign, and nothing about shim or MOK" {
+    MOCK_DB="$DB_OWNER"
+    sbctl_keys
+    signed_lamboot
+    chain_out
+    [ "$OPT_SET_DEFAULT" -eq 0 ]
+    [ "$PARTIAL_FAILURE" -eq 1 ]
+    [ "$DIRECT_ENTRY_REFUSED" -eq 1 ]
+    [[ $out == *"sbctl sign -s ${LB}/lambootx64.efi"* ]]
+    [[ $out != *"genuine shim"* && $out != *"shim-signed"* && $out != *"--no-shim"* ]]
+    : > "$MOKUTIL_LOG"
+    OPT_SIGNED=1 OPT_NO_MOK=0
+    install_mok_enrollment < /dev/null > /dev/null 2>&1
+    [ ! -s "$MOKUTIL_LOG" ]
+}
+
+@test "sec: with a shim, an entry that starts it, or under --root, MOK is still asked for" {
+    no_shim_in_use
+    OPT_ROOT="${BATS_TEST_TMPDIR}/target"
+    ! no_shim_in_use
+    OPT_ROOT=""
+    lamboot_entry '\EFI\LamBoot\shimx64.efi'
+    ! no_shim_in_use
+    lamboot_entry '\EFI\LamBoot\lambootx64.efi'
+    distro_shim shim-2011.efi
+    ! no_shim_in_use
+}
+
+@test "sec: sbctl signs a loader it doesn't track only when its key is one db holds" {
+    MOCK_DB="$DB_OWNER"
+    export FX SBCTL_SIGNS=lamboot-owner.efi
+    cat > "${MOCK_BIN}/sbctl" <<'EOS'
+#!/usr/bin/env bash
+case "$1" in
+    status) echo '{"installed": true, "secure_boot": true}' ;;
+    sign) cp "${FX}/${SBCTL_SIGNS}" "$3" ;;
+esac
+EOS
+    chmod +x "${MOCK_BIN}/sbctl"
+    update_over lamboot-owner.efi
+    sbctl_replaces_signature "${FX}/lamboot-signed.efi"
+    ! sbctl_replaces_signature "${FX}/lamboot-owner.efi"
+    SBCTL_SIGNS=lamboot-signed.efi
+    ! sbctl_replaces_signature "${FX}/lamboot-signed.efi"
+    SBCTL_SIGNS=lamboot-owner.efi PREV_LAMBOOT_DB_TRUSTED=0
+    ! sbctl_replaces_signature "${FX}/lamboot-signed.efi"
 }
 
 @test "sec: with no shim, a LamBoot db doesn't trust is still a partial install" {
@@ -781,4 +903,88 @@ hooks_out() {
     [ ! -e "${SYSTEMD_UNIT_DIR}/${SHIM_REFRESH_PATH_UNIT}" ]
     [ ! -e "${SYSTEMD_UNIT_DIR}/${SHIM_REFRESH_SERVICE}" ]
     [ ! -L "${ROOT}/etc/systemd/system/paths.target.wants/${SHIM_REFRESH_PATH_UNIT}" ]
+}
+
+# ===========================================================================
+# The order while LamBoot's key is only requested
+# ===========================================================================
+
+# pending_env: LamBoot and the distribution's shim on one ESP, a request staged.
+pending_env() {
+    lamboot_entry '\EFI\LamBoot\shimx64.efi'
+    MOCK_EFIBOOT="${MOCK_EFIBOOT/BootOrder: 0001,0002/BootOrder: 0003,0002,0001}"$'\n'"Boot0003* PXE"
+    export NEW_ORDER="${BATS_TEST_TMPDIR}/order"
+    printf '#!/usr/bin/env bash\n[ "$1" = --bootorder ] && { echo "$2" > "$NEW_ORDER"; exit 0; }\n[ "$1" = --bootnext ] && { echo "$2" > "${NEW_ORDER}.next"; exit 0; }\nprintf "%%s\\n" "$MOCK_EFIBOOT"\n' > "${MOCK_BIN}/efibootmgr"
+    mkdir -p "${ESP}/EFI/debian"
+    cp "${FX}/shim-2011.efi" "${ESP}/EFI/debian/shimx64.efi"
+    : > "${ESP}/EFI/debian/mmx64.efi"
+    mounted_source() { echo /dev/sda1; }
+    lsblk() { echo 26ee4f6c-be7b-4356-8a62-a1e2c9e3eebd; }
+    EXISTING_BLS=(x.conf)
+    MOK_REQUEST_OPEN=1
+    LAMBOOT_EFIVARS_DIR="${BATS_TEST_TMPDIR}/efivars"
+    mkdir -p "$LAMBOOT_EFIVARS_DIR"
+}
+order_and_next() { cat "$NEW_ORDER"; cat "${NEW_ORDER}.next" 2>/dev/null || echo none; }
+
+@test "flex: while the key is requested, LamBoot is first and only the next start goes through the distribution's shim" {
+    pending_env
+    set_default_entry 0001 > /dev/null 2>&1
+    [ "$(order_and_next)" = $'0001,0003,0002\n0002' ]
+    # As installers call it.
+    rm "$NEW_ORDER" "${NEW_ORDER}.next"
+    parse_options --replace
+    set_default_entry 0001 > /dev/null 2>&1
+    [ "$(order_and_next)" = $'0001,0003,0002\n0002' ]
+}
+
+@test "sec: no start goes through that shim if it can't show the request, or without a request" {
+    pending_env
+    rm "${ESP}/EFI/debian/mmx64.efi"
+    set_default_entry 0001 > /dev/null 2>&1
+    [ "$(order_and_next)" = $'0001,0003,0002\nnone' ]
+    : > "${ESP}/EFI/debian/mmx64.efi"
+    MOK_REQUEST_OPEN=0
+    set_default_entry 0001 > /dev/null 2>&1
+    [ "$(order_and_next)" = $'0001,0003,0002\nnone' ]
+}
+
+@test "flex: the closing line doesn't call it a success when the firmware won't start LamBoot" {
+    DIRECT_ENTRY_REFUSED=1
+    out=$(say_install_result 0)
+    [[ "$out" == *"won't start it until it's signed"* && "$out" != *successfully* ]]
+    DIRECT_ENTRY_REFUSED=0
+    out=$(say_install_result 0)
+    [[ "$out" == *"installed successfully"* ]]
+    out=$(say_install_result 2)
+    [[ "$out" == *"2 issue(s)"* && "$out" != *successfully* ]]
+}
+
+# --- a package upgrade and the signatures of the loader it finds ------------
+
+@test "flex: a package upgrade replaces a loader whose every signature the new one has" {
+    PACKAGE_UPGRADE=1
+    lb keeps_signed_loader "${FX}/lamboot-signed.efi" "${FX}/lamboot-next.efi"
+    [ "$status" -ne 0 ]
+    # 0.16.5 had one signature, 0.17.0 and later have two.
+    lb keeps_signed_loader "${FX}/lamboot-signed.efi" "${FX}/lamboot-twice.efi"
+    [ "$status" -ne 0 ]
+    lb keeps_signed_loader "${FX}/lamboot-signed.efi" "${FX}/lamboot-both.efi"
+    [ "$status" -ne 0 ]
+    lb keeps_signed_loader "${FX}/lamboot-both.efi" "${FX}/lamboot-both-turned.efi"
+    [ "$status" -ne 0 ]
+    lb keeps_signed_loader "${FX}/shim-unsigned.efi" "${FX}/lamboot-signed.efi"
+    [ "$status" -ne 0 ]
+}
+
+@test "sec: a package upgrade keeps a loader with a signature the new one lacks" {
+    PACKAGE_UPGRADE=1
+    lb keeps_signed_loader "${FX}/lamboot-owner.efi" "${FX}/lamboot-signed.efi"
+    [ "$status" -eq 0 ]
+    lb keeps_signed_loader "${FX}/lamboot-both.efi" "${FX}/lamboot-signed.efi"
+    [ "$status" -eq 0 ]
+    lb keeps_signed_loader "${FX}/lamboot-twice.efi" "${FX}/lamboot-next.efi"
+    [ "$status" -eq 0 ]
+    lb keeps_signed_loader "${FX}/lamboot-signed.efi" "${FX}/shim-unsigned.efi"
+    [ "$status" -eq 0 ]
 }

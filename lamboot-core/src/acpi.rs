@@ -113,6 +113,28 @@ pub(crate) fn parse_iommu_tables() -> IommuInfo {
     info
 }
 
+/// The FADT's 8-byte "Hypervisor Vendor Identity", present from ACPI 6.0.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn fadt_hypervisor_vendor() -> Option<String> {
+    const FIELD: core::ops::Range<usize> = 268..276;
+    let tables = parse_rsdp(find_acpi_rsdp()?)?;
+    let fadt = tables.into_iter().find(|&table| {
+        // SAFETY: each pointer is an ACPI table header from the XSDT, which
+        // starts with a 4-byte signature.
+        unsafe { core::slice::from_raw_parts(table, 4) == b"FACP" }
+    })?;
+    // SAFETY: an SDT header is 36 bytes, with its length at offset 4.
+    let header = unsafe { core::slice::from_raw_parts(fadt, 8) };
+    let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if !(FIELD.end..=MAX_ACPI_TABLE_LEN).contains(&length) {
+        return None;
+    }
+    // SAFETY: the firmware says the table is `length` bytes, checked above to
+    // reach past the field and to be a plausible size.
+    let table = unsafe { core::slice::from_raw_parts(fadt, length) };
+    Some(String::from_utf8_lossy(&table[FIELD]).into_owned())
+}
+
 /// Find ACPI RSDP address from EFI Configuration Table.
 fn find_acpi_rsdp() -> Option<*const c_void> {
     uefi::system::with_config_table(|entries| {

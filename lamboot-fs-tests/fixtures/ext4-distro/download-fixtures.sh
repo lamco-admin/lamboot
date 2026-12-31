@@ -1,8 +1,7 @@
 #!/bin/bash
 # download-fixtures.sh — fetch SDS-2 distro ext4 fixtures from hosting
 #
-# Mirror of the tools-dev pattern
-# (lamboot-tools-dev/tests/fixtures/download-fixtures.sh). Fetches the
+# Fetches the
 # `*.raw.zst` files listed in `fixtures.sha256` from one of:
 #
 #   FIXTURES_SSH_HOST=<host>   — scp from /var/lib/lamboot-fixtures/ext4-distro/

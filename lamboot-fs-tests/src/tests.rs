@@ -195,6 +195,13 @@ fn path_rejects_relative() {
 }
 
 #[test]
+fn path_rejects_nul() {
+    assert_eq!(PathBuf::from_str("/vmlinuz\0x"), Err(PathError::Nul));
+    let root = PathBuf::from_str("/boot").unwrap();
+    assert_eq!(root.join("a\0"), Err(PathError::Nul));
+}
+
+#[test]
 fn path_rejects_above_root() {
     assert_eq!(PathBuf::from_str("/../x"), Err(PathError::AboveRoot));
 }

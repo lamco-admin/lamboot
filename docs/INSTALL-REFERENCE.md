@@ -1,6 +1,6 @@
 # lamboot-install Command Reference
 
-**Applies to:** lamboot-install as shipped with LamBoot v0.17.0
+**Applies to:** lamboot-install as shipped with LamBoot v0.18.0
 **Installer protocol:** v1 (see `--protocol-version`, `--capabilities`)
 
 `lamboot-install` installs, updates, or removes the LamBoot UEFI
@@ -19,7 +19,7 @@ This document is the authoritative reference for the command-line
 surface. For task walkthroughs see the [User Guide](USER-GUIDE.md) and
 [Secure Boot Deployment Guide](SECURE-BOOT-DEPLOYMENT.md); for the
 machine-readable contract consumed by distro installers see
-`--capabilities` and the installer-protocol spec.
+`--capabilities`.
 
 ---
 
@@ -35,6 +35,7 @@ There is no positional command. The operation is selected by flags:
 |---|---|---|
 | Install (default) | *(no operation flag)* | Fresh install or re-install |
 | Update | `--update` | Preserve config; refresh binary + entries |
+| Package upgrade | `--package-upgrade` | What a package's upgrade script calls; see "Updates from a package upgrade" |
 | Remove | `--remove` | Reads the install manifest |
 | Refresh (hook) | `--refresh` | BLS regen only; called by kernel hooks |
 | Repair BLS | `--repair-bls` | Force-rebuild ESP BLS entries |
@@ -54,10 +55,11 @@ Grouped by purpose. Every long option the parser accepts is listed.
 | Flag | Effect |
 |---|---|
 | *(none)* | Install (or re-install) LamBoot |
-| `--update` | Update an existing install; preserve `policy.toml`; skip unchanged files (exit `3` if nothing changed) |
-| `--remove` | Remove LamBoot using `.install-manifest`. Deletes every UEFI entry labelled LamBoot, restores the BootOrder recorded at install (leaving out entries deleted since and keeping entries created since), removes the services, hooks, the first-boot unit and its state, the entries the kernel hook wrote, and the `layout=bls` line the installer added, and withdraws a pending MOK import that holds only LamBoot's certificate |
+| `--update` | Update an existing install, with the options it was installed with; preserve `policy.toml`; skip unchanged files (exit `3` if nothing changed). Installs nothing where there's no LamBoot (exit `7`) |
+| `--package-upgrade` | Update LamBoot where this system installed it; always exits `0` |
+| `--remove` | Remove LamBoot using `.install-manifest`. Deletes every UEFI entry labelled LamBoot, restores the BootOrder recorded at install (leaving out entries deleted since and keeping entries created since), removes the services, hooks, the first-boot unit and its state, the entries LamBoot's installer and kernel hook wrote (any version's), the Timeshift restore hook, and the `layout=bls` line the installer added, and withdraws a pending MOK import that holds only LamBoot's certificate. It warns when no other boot loader for Linux is left |
 | `--refresh` | Hook-callback mode: ensure every `/boot/vmlinuz-*` has an ESP BLS entry, then exit. **Additive** — never modifies existing entries. Not for direct operator use |
-| `--repair-bls` | Force-rebuild ESP BLS entries: re-derive cmdline, overwrite all, prune removed kernels. Implies `--proxmox-host` + `--refresh` |
+| `--repair-bls` | Repair LamBoot's entries (see [Boot entry repair](#boot-entry-repair)), then force-rebuild ESP BLS entries: re-derive cmdline, overwrite all, prune removed kernels. Implies `--proxmox-host` + `--refresh` |
 | `--refresh-shim` | Hook-callback mode (0.17.0): copy the distribution's shim over LamBoot's copy when it has changed, after the firmware db check, then exit. Changes nothing else. Not for direct operator use; see [Shim refresh](#shim-refresh) |
 
 ### Target / ESP
@@ -65,6 +67,7 @@ Grouped by purpose. Every long option the parser accepts is listed.
 | Flag | Effect |
 |---|---|
 | `--esp PATH` | Override ESP auto-detection with an explicit mount point |
+| `--force-foreign-esp` | Write to a FAT partition that isn't typed as an EFI System Partition, for removable media or another machine's disk. `--force` alone doesn't allow it |
 | `--root PATH` | Operate against a chroot/target root (distro-installer use). NVRAM ops defer to first boot; `--fallback` auto-enables (see below). `--root=PATH` also accepted |
 
 ### Boot entry / default
@@ -74,6 +77,7 @@ Grouped by purpose. Every long option the parser accepts is listed.
 | `--set-default` / `--make-default` | Make LamBoot the default (first in `BootOrder`). This is already the install default; retained for explicit scripts |
 | `--no-make-default` | Do **not** promote LamBoot. Prior default stays first; LamBoot is appended **last** in `BootOrder`. No BootOrder guard is installed, and an `--update` with this flag removes an earlier one. The choice is recorded in `/etc/lamboot/no-make-default`, so later updates, including the ones kernel hooks run, keep it until `--make-default` |
 | `--no-efi-entry` | Do not create a UEFI boot entry (file copy only) |
+| `--kernel-cmdline LINE` | The command line for the boot entries, instead of the target's `/etc/kernel/cmdline` or mounts. `root=` is added from the target when `LINE` has none |
 | `--fallback` | Also install at `\EFI\BOOT\BOOT{X64,AA64}.EFI` (removable-media path). Auto-enabled under `--root` |
 | `--no-fallback` | Suppress the `--root` fallback auto-enable. Resulting install has no firmware-visible path on first boot unless arranged externally |
 | `--replace` | Replace an existing bootloader (backup + make-default). Implies `--set-default` |
@@ -87,7 +91,7 @@ Grouped by purpose. Every long option the parser accepts is listed.
 | `--no-mok` | Skip the MOK-enrollment prompt. Shim is still deployed; trust relies on a pre-enrolled MokList |
 | `--kernel-firmware-db-signed` | Assert the kernel is signed by a cert in firmware DB. Unblocks `--no-shim` under SB. Rare |
 
-### Filesystem drivers (SDS-6 policy)
+### Filesystem drivers
 
 | Flag | Effect |
 |---|---|
@@ -100,7 +104,7 @@ Grouped by purpose. Every long option the parser accepts is listed.
 > `btrfs_*`, and `xfs_*`/`zfs_*` when the binary has those readers).
 > They're never loaded at boot, and loading any UEFI FS driver makes
 > shim 15.8 uninstall ShimLock. Once no driver is left it also removes
-> the licence files earlier releases installed beside them. A driver
+> the license files earlier releases installed beside them. A driver
 > for a filesystem LamBoot can't read (f2fs, ntfs, iso9660) stays, and
 > one an earlier release installed stays in the install manifest so
 > `--remove` still cleans it up. Use `--with-drivers-legacy=all` on
@@ -121,6 +125,23 @@ and copies of `lamboot-install` that an earlier hand install left under
 Interface ones, `ShimRetainProtocol`) are left alone. Files in `EFI/LamBoot`
 that the installer didn't put there are left and named in a warning.
 
+An enrolled signing key (MOK) stays, because taking it off needs a restart and
+an answer in MokManager. `--remove` says so and prints the command.
+
+### Firmware that Linux can't add a boot entry to
+
+With U-Boot, and any firmware whose EFI variables are read-only under Linux, an
+installation without these flags is refused before anything is written:
+
+```bash
+sudo lamboot-install --fallback --no-efi-entry
+```
+
+Add `--replace-fallback` when another loader is at `\EFI\BOOT` already, as the
+message says. `--remove` puts that one back. A good start is reported there
+with a file, `EFI/LamBoot/reports/good-start`, which LamBoot deletes at the next
+start. That needs the ESP at `/boot/efi`, `/efi` or `/boot`.
+
 ### Proxmox VE host modes
 
 See [Proxmox host install](#proxmox-ve-host-install) below for the path
@@ -128,8 +149,8 @@ framework.
 
 | Flag | Effect |
 |---|---|
-| `--proxmox-host` | Coexist install (PATH C). LamBoot deploys alongside Proxmox shim+GRUB; a chainload menuentry is added to `/etc/grub.d/40_custom`; GRUB stays default. No BLS generation, no kernel hooks, no NVRAM displacement |
-| `--replace-grub` | PATH A subset. Adds BLS-entry generation + `/etc/kernel/cmdline` derivation from `/etc/default/grub` + the `00-lamboot-cmdline-sync` kernel hook. Implies `--proxmox-host` |
+| `--proxmox-host` | Coexist install (PATH C). LamBoot deploys alongside Proxmox shim+GRUB; a chainload menuentry is added to `/etc/grub.d/40_custom`; GRUB stays default, and `--make-default` is refused. No BLS generation, no kernel hooks, no NVRAM displacement |
+| `--replace-grub` | PATH A subset. Adds BLS-entry generation + `/etc/kernel/cmdline` derivation from `/etc/default/grub` + the `00-lamboot-cmdline-sync` kernel hook. GRUB stays the default unless `--make-default` is given too. Implies `--proxmox-host` |
 
 ### Installer protocol (v1) — for distro installers
 
@@ -155,13 +176,49 @@ framework.
 |---|---|
 | `--dry-run` | Show what would happen without doing it |
 | `--force` | Skip safety checks |
+| `--allow-downgrade` | Replace a newer installed LamBoot with this older release. Without it, a `lamboot-install` older than the installed loader refuses before writing anything and exits `4`. The installed version is read from the `LAMBOOT_VERSION=` marker in the loader image on the ESP, and from the manifest's `# Version:` line only when the loader has no marker. The new version is the marker in the loader being installed, or the installer's own when that has none. `--force` allows it too |
 | `--no-bls` | Do not generate BLS entries (use existing ones) |
+| `--allow-bios-boot` | Install on a BIOS-booted system, for a disk that will boot through UEFI. Lifts only that refusal |
 | `--quiet` | Minimal output (mutually exclusive with `--verbose`) |
 | `--verbose` | Detailed output |
 | `--version` | Print `lamboot-install <version>` and exit |
 | `--help`, `-h` | Print usage and exit |
 
 ---
+
+## Updates from a package upgrade
+
+Upgrading the LamBoot package updates LamBoot on the ESP by running
+`lamboot-install --package-upgrade`. It acts only when all of this is true:
+
+- `/etc/lamboot/no-update-on-upgrade` doesn't exist.
+- This is the running system: Not a chroot, container, image build or
+  transaction.
+- The ESP is mounted, and this system installed the LamBoot on it.
+
+It keeps the options the installation was made with, leaves `BootOrder` as it
+is, and creates no boot entry where there never was one. A boot entry that has
+vanished is written again at the end of `BootOrder`. A failure is one warning
+with the command to run, and the upgrade goes on.
+
+On image-based systems (openSUSE MicroOS and Aeon, Fedora Atomic) the package
+can't write the ESP. To update at the next boot:
+
+```sh
+sudo systemctl enable lamboot-update.service
+```
+
+On Fedora Atomic, layer the package with `rpm-ostree install`, restart, and run
+`sudo lamboot-install`. Its services go to `/etc`, since `/usr` is read-only.
+LamBoot lists the boot entries ostree writes. If you roll back to a system from
+before LamBoot was installed and update from there, run
+`sudo lamboot-install --update` once: That system's `/etc` has none of them.
+
+**Signed loaders.** A signed loader is never replaced by an unsigned one. Where
+sbctl's file database names the loader (`sbctl sign -s`), the new loader is
+signed with sbctl first and then put in place; when signing fails, the old one
+stays. A loader signed with another key stays too, and
+`lamboot-install --update --force` replaces it.
 
 ## Mutual exclusions
 
@@ -188,11 +245,13 @@ historical meaning; 4–7 were added for installer integration.
 | 0 | `EXIT_OK` | Success |
 | 1 | `EXIT_ERROR` | Fatal error — installation failed |
 | 2 | `EXIT_PARTIAL` | Partial success — some steps completed, some failed (e.g. deferred NVRAM under `--root`) |
-| 3 | `EXIT_NOOP` | Nothing to do — already up to date (`--update`) |
+| 3 | `EXIT_NOOP` | Nothing to do — already up to date (`--update` only: no file on the ESP or under the root, and no boot entry, changed, and no step failed). The pacman hook and the openSUSE scripts report it as success |
 | 4 | `EXIT_UNSAFE` | Refused on safety grounds; `--force` may override |
 | 5 | `EXIT_ABORT` | Operator declined a prompt |
 | 6 | `EXIT_NOT_APPLICABLE` | Operation does not apply to this system |
 | 7 | `EXIT_PREREQUISITE_MISSING` | A required tool (e.g. efibootmgr) is absent, or an unattended update was refused because shim doesn't trust LamBoot's certificate yet (see "Unattended runs under Secure Boot") |
+| 8 | `EXIT_BUSY` | Another `lamboot-install` is writing to the ESP (it holds the lock file `lamboot-install.lock` in `/run/lock`, under `--root` if given). Nothing was written; run again when it finishes |
+| 9 | `EXIT_KERNELS_UNREADABLE` | LamBoot can't read the kernels in `/boot` (inside LUKS, on software RAID other than RAID1, an unsupported filesystem or volume layout) and no readable copy exists. Nothing was written. See [Kernels LamBoot can't read](TROUBLESHOOTING-GUIDE.md#lamboot-install-says-lamboot-cant-read-the-kernels) |
 
 ---
 
@@ -201,19 +260,26 @@ historical meaning; 4–7 were added for installer integration.
 A standard install runs these phases in order. Proxmox-host and
 `--root` modes insert or skip phases as noted.
 
+With `--root`, the entries' `root=` comes from what's mounted at `PATH`. With
+nothing mounted there, as in an image build from a directory tree, it comes from
+the target's `/etc/kernel/cmdline`, its `/etc/fstab` or `--kernel-cmdline`, and
+never from the machine that runs the install. With none of these the run stops
+with exit 4 before anything is written.
+
 | Phase | Name | What it does |
 |---|---|---|
-| 1 | Detect environment | Arch, ESP mount, distro, existing install, ESP free space (≥ 2 MB); warn when the ESP parent disk differs from the OS root disk under a hypervisor (v0.16.2) — on Proxmox/QEMU OVMF a named NVRAM entry on a non-boot-indexed disk is pruned on reboot; the warning names the actionable `qm set --boot` (or `--fallback`) fix and emits an `esp_on_separate_disk` trust event |
-| 2 | Assess drivers | Determine whether a legacy FS driver is needed for `/boot` per the SDS-6 policy |
+| 1 | Detect environment | Arch, ESP mount, distro, existing install, ESP detection; warn when the ESP parent disk differs from the OS root disk under a hypervisor (v0.16.2) — on Proxmox/QEMU OVMF a named NVRAM entry on a non-boot-indexed disk is pruned on reboot; the warning names the actionable `qm set --boot` (or `--fallback`) fix and emits an `esp_on_separate_disk` trust event |
+| 2 | Assess drivers | Determine whether a legacy FS driver is needed for `/boot` |
 | 3 | Discover entries | Inventory existing BLS entries + installed kernels in `/boot` |
+| 3a | Check the kernels can be read | From what's mounted at `/boot` and the layers under it; exit 9 before anything is written when nothing could start |
 | 3b | Backup & migrate | Back up a prior bootloader / migrate state when relevant |
-| 4 | Install files | Deploy binary (canonical name; signed variant under `--signed`), any driver in the source tree, modules, `policy.toml` (no-clobber → `policy.toml.new`). Atomic writes; tracked in `.install-manifest` |
+| 4 | Install files | Deploy binary (canonical name; signed variant under `--signed`), any driver in the source tree, modules, `policy.toml` (an edited one stays, with `policy.toml.new` beside it). Atomic writes; tracked in `.install-manifest` |
 | 4b | Proxmox GRUB integration | *(Proxmox-host)* add the `40_custom` chainload menuentry; write `/etc/kernel/cmdline` on PATH A |
 | 4c | Chroot initramfs fixup | *(`--root` on mkinitcpio distros)* add `lvm2` / `sd-encrypt` HOOKS as needed, regenerate initramfs |
 | 5 | Generate BLS | Write per-kernel BLS `.conf` to the ESP `loader/entries/`; gap-fill only what is missing. Entries an older LamBoot kernel hook wrote without a `sort-key` (hooks up to v0.11.20) get one, so they no longer sort below older kernels; nothing else in them changes, and their manifest hash is refreshed (0.17.0) |
 | 5b | Proxmox BLS backfill | *(PATH A)* retire the legacy root-fs `/boot/loader/entries` scheme |
 | 6 | UEFI boot entry | Create the `Boot####` entry; set/preserve `BootOrder` per `--*-default`; deferred to first boot under `--root` |
-| 7 | Systemd integration | Install + enable `lamboot-mark-success.service`; install the `90-lamboot.install` kernel-install plugin and Debian/Ubuntu hooks; where LamBoot is the default, install the BootOrder guard: On Debian-family systems the apt hook and debconf `grub2/update_nvram=false`, and wherever systemd is present `lamboot-bootorder-guard.service` (0.17.0, see [BootOrder guard](#bootorder-guard)); where LamBoot's entry starts its shim copy, the shim refresh hook (0.17.0, see [Shim refresh](#shim-refresh)); when SELinux is enabled, `restorecon` the installed files + payload dir so a hand-deployed (through-`/tmp`) install isn't left `user_tmp_t` and blocked from first-boot service exec on enforcing RHEL (v0.16.3; idempotent no-op on rpm/non-SELinux) |
+| 7 | Systemd integration | Install + enable `lamboot-mark-success.service` (which also runs `lamboot-kernel-hook start-check`, see [After a restore](USER-GUIDE.md#btrfs-snapshots)); where Timeshift is installed, `/etc/timeshift/restore-hooks.d/50-lamboot`; install the `90-lamboot.install` kernel-install plugin and Debian/Ubuntu hooks; where LamBoot is the default, install the BootOrder guard: On Debian-family systems the apt hook and debconf `grub2/update_nvram=false`, and wherever systemd is present `lamboot-bootorder-guard.service` (0.17.0, see [BootOrder guard](#bootorder-guard)); where LamBoot's entry starts its shim copy, the shim refresh hook (0.17.0, see [Shim refresh](#shim-refresh)); when SELinux is enabled, `restorecon` the installed files + payload dir so a hand-deployed (through-`/tmp`) install isn't left `user_tmp_t` and blocked from first-boot service exec on enforcing RHEL (v0.16.3; idempotent no-op on rpm/non-SELinux) |
 | 7b | Proxmox hooks | *(Proxmox-host)* marker file, observability units, cmdline-sync hook (PATH A) |
 | 8 | Verify | Binary present, UEFI entry present, every BLS entry's kernel + initrd resolve, coverage + hook checks |
 | 8b | Proxmox drift check | *(Proxmox-host)* compare cmdline against `/etc/default/grub` |
@@ -221,7 +287,7 @@ A standard install runs these phases in order. Proxmox-host and
 
 Under Secure Boot, Phase 4 also deploys the shim and places LamBoot at
 shim's chainload-target name(s) — `grubx64.efi` plus the shim-embedded
-name (e.g. SUSE `grub.efi`). See SPEC-LAMBOOT-INSTALL §1.2.
+name (e.g. SUSE `grub.efi`).
 
 Before it copies the shim, the installer checks that firmware db holds a
 CA the shim is signed by (0.17.0). Since 2026-06-27 Microsoft signs shims
@@ -295,7 +361,9 @@ next boot shim shows the blue MokManager screen, where the key is enrolled
 with that password. Calamares passes the password its user chose for the new
 account. The password is kept in memory only and never written to a log or a
 JSON event. Under `--root` the option is ignored, since the first-boot script
-does the import on the target.
+does the import on the target. That script makes up a password, shows it on the
+console and to everyone logged in, and asks up to three times if the MokManager
+screen is missed. At the start after the enrollment it makes LamBoot the default.
 
 On a fresh install the ESP has no shim yet, because the distribution's GRUB
 step, which puts it there, is the step such an installer replaces. From 0.17.1
@@ -304,7 +372,8 @@ the installer then takes shim and MokManager from shim-signed's files under
 
 ### MokManager
 
-Shim starts MokManager (`mmx64.efi`) from its own directory. LamBoot's entry
+Shim starts MokManager (`mmx64.efi`, `MokManager.efi` on openSUSE) from its own
+directory. LamBoot's entry
 starts LamBoot's copy of shim, so from 0.17.0 the installer copies MokManager
 beside it and keeps the two together on a shim refresh, so a MOK enrollment
 completes from LamBoot's own boot entry. `lamboot-install --update` adds
@@ -479,7 +548,7 @@ chain LamBoot owns:
 |---|---|---|---|---|
 | C (coexist) | `--proxmox-host` | Opt-in via GRUB menu | GRUB → LamBoot (chainload) | `--remove` strips the menuentry |
 | A (replace-grub) | `--replace-grub` | Owns BLS entries + cmdline | GRUB chainloads LamBoot; LamBoot reads `/boot` via lvm2-view+ext4-view | `--remove` |
-| B (proxmox-boot-tool) | *(runtime-detected via `--refresh`)* | ESP-mirror entries | proxmox-boot-tool → LamBoot | n/a |
+| B (proxmox-boot-tool) | none: Found by itself on a ZFS or btrfs root | Lists the entries `proxmox-boot-tool` writes, or writes them where that tool uses GRUB (Secure Boot) | Proxmox's loader stays the default; LamBoot has its own firmware entry | `--remove` |
 
 PATH C is the safe first deployment on any Proxmox host. Escalate to
 PATH A only after C boots cleanly. The `dpkg-divert` of `grubx64.efi`
@@ -507,21 +576,135 @@ Under `--root`, a vfat mountpoint at `<root>/boot` is accepted as the
 ESP even before an `EFI/` directory exists (fresh-install flow), and
 the directory is created.
 
-The detected ESP must have at least 2 MB free.
+Before phase 3b and phase 4 write anything, the installer works out how much room the run needs (the files it will copy, each rounded up to the ESP's cluster size, plus the copy of the old loader it keeps as `lambootx64.efi.previous`, plus 64 KiB for the manifest and entries) and refuses if the ESP has less. A file already on the ESP with the same SHA-256 needs no room. `--force` goes ahead anyway and says so. `--remove` doesn't check.
 
 ---
 
+### Software RAID mirrors
+
+`/boot`, the root filesystem, a volume group and the ESP can each be on an md
+RAID1, as Fedora's and Debian's installers set it up. LamBoot reads one half of
+the mirror and assembles nothing. A half that dropped out of the array and has
+old data is left out, so a disk that was away for a while doesn't bring back an
+old kernel.
+
+With the ESP on a mirror, its metadata must be at the end of the partition
+(version 1.0 or 0.90), because the firmware reads each half as a plain
+filesystem. LamBoot then does two things differently:
+
+- **One firmware entry for each disk:** `lamboot-install` adds
+  `LamBoot (mirror)` right behind `LamBoot`, so the machine still starts when the
+  first disk fails. After replacing a disk, let the array finish, then run
+  `lamboot-install --update`, which gives the new disk its entry.
+- **No writes from the boot loader:** Before Linux runs, a write would reach one
+  half only and make the two differ. So there's no `boot.log`, `boot.json` or
+  `boot-trust.log`, no random seed for the kernel, and an entry's tries (`+3` in
+  its file name) aren't counted down. Crash protection still works, because its
+  counter is in the firmware's variables.
+
+## Initramfs and boot entries
+
+The installer and the kernel hook don't write an entry for a kernel that needs
+an initramfs when none is beside it. A kernel needs one when an initramfs
+generator builds for it (an mkinitcpio preset for that kernel, initramfs-tools,
+dracut, mkinitfs or booster) or the command line names the root by filesystem
+UUID, label, device mapper or LUKS. A kernel that exists only inside a UKI gets
+no `.conf` entry: The UKI is its entry. To say that a kernel starts without an
+initramfs (built in, say), list its version or flavor, one a line, in
+`/etc/lamboot/no-initrd`; `*` means every kernel.
+
+### Kernel names
+
+There's one entry per installed kernel, `<token>-<version>.conf`, titled
+`<name> (<version>)`. `<token>` is `/etc/kernel/entry-token`, or else
+`os-release`'s `IMAGE_ID` or `ID`, and is the entry's `sort-key` too.
+`<version>` is the kernel's own version. Where `/boot/vmlinuz-*` is named after
+a package (the Arch family's `vmlinuz-linux-cachyos-lts`) or a series
+(Manjaro's `vmlinuz-6.12-x86_64`), the version is read from the image, or from
+`/usr/lib/modules/<version>/pkgbase`. The entry names that image, the microcode
+images beside it and its initramfs. The installer, the kernel hook and the
+pacman hook write the same entry.
+
+An image whose version has no modules installed, on a system that has other
+kernels' modules, is a left-over copy: It gets no entry, and `--update` takes
+away LamBoot's entry for it.
+
+### openSUSE with GRUB
+
+With `LOADER_TYPE="lamboot"` the kernel packages call LamBoot's scripts in
+`/usr/lib/bootloader/lamboot`. With `LOADER_TYPE="grub2-efi"`, installing or
+removing a kernel runs `grub2-mkconfig` and nothing else. The installer writes
+`/etc/grub.d/99_lamboot` there, which runs `lamboot-kernel-hook sync`: It
+writes the missing entries, with the command line of the newest entry (or
+`/etc/kernel/cmdline`), and removes LamBoot's entries for kernels that are
+gone. It adds nothing to `grub.cfg` and never fails `grub2-mkconfig`. A
+`grub2-mkconfig` run by hand does the same.
+
+With either, where the root is a Snapper snapshot with `/boot` inside it, the
+default on btrfs, the entries are in `/boot/loader/entries` there and not on the ESP, so
+`snapper rollback` takes them back with their kernels. Rolling back to a
+snapshot from before the entries moved there leaves no LamBoot kernel entry, and
+LamBoot starts openSUSE's GRUB; run `lamboot-install --update` once you're in.
+With GRUB as the loader type on openSUSE, and on Debian-based systems with GRUB
+set up, a change to `GRUB_CMDLINE_LINUX` or `GRUB_CMDLINE_LINUX_DEFAULT` reaches
+LamBoot's entries at the next `grub2-mkconfig` (YaST runs it) or `update-grub`,
+through `/etc/grub.d/99_lamboot`: What was taken out of the two is taken out of
+the `options` lines, and what was added is added. Other options in an entry stay.
+While `/etc/kernel/cmdline` exists, it decides and GRUB's change isn't taken
+over: Write it there and run `lamboot-install --update --force`.
+
+**Limine's layout** (CachyOS with `limine-mkinitcpio-hook`): The kernels are
+`/boot/<machine-id>/<package>/vmlinuz` with `initramfs` beside them, and the
+`/boot/vmlinuz-<package>` copies from the installation are never written again.
+While the hook is installed, its copies are the ones listed, `limine_history`
+isn't, and entries on the left-over copies are replaced. Microcode is passed as
+Limine passes it: Each `initrd=` of its command line becomes an `initrd` line.
+In a chroot or with `--root`, the command line comes from `/etc/default/limine`
+and `limine-entry-tool`'s other configuration, unless `/etc/kernel/cmdline`
+exists.
+
+Of two flavors of one release, the loader takes the one with the suffix as the
+newer (`7.3.9-1-cachyos-bore` over `7.3.9-1-cachyos`, Arch's `zen` over
+`arch`). Choose the one to start in the menu or with `default_pattern` if that
+isn't the one wanted.
+
+## Boot entry repair
+
+`--update` and `--repair-bls` look at the entries LamBoot wrote: Those whose
+first line says `# Written by lamboot-install` or `# Written by
+lamboot-kernel-hook`, and unmarked ones from earlier releases that have exactly
+LamBoot's lines, the name `<token>-<version>.conf` and this machine's ID.
+Everything else is left alone.
+
+| Found | Done |
+|---|---|
+| No initrd, the kernel needs one, the initramfs is there | The line is added |
+| The same, with only a UKI carrying the kernel | The entry is removed |
+| The same, with neither | Reported, not changed |
+| A kernel hook entry holding only root, `rw`, subvolume and LUKS options, while `/etc/kernel/cmdline` or the running system has more | The options are replaced |
+| `--update`: An entry whose kernel is gone | Removed |
+| `--update`: An older version's entry for an image a package overwrites (`vmlinuz-linux`), or one up to 0.17 titled with the package's name, once the current entry exists | Removed |
+
+A copy of each changed or removed entry goes to `EFI/LamBoot/entry-backup/`.
+An entry whose hash differs from the manifest's is reported and left. The
+command line isn't changed from a chroot without `/etc/kernel/cmdline`, from a
+rescue or recovery boot, or when it names another root. `--dry-run` only says
+what would be done.
+
 ## Configuration preservation
 
-**On `--update`:** `policy.toml` is never overwritten — new defaults
-land at `policy.toml.new` for reference. Other files are updated by
+**On `--update`:** A `policy.toml` that was never edited since LamBoot
+wrote it is replaced with the new version's. An edited one is never
+overwritten: The new defaults are written to `policy.toml.new` for
+reference. Other files are updated by
 SHA-256 comparison; unchanged files are skipped (exit `3` if nothing
 changed).
 
 **On `--remove`:** every file in `.install-manifest` is removed, the
 UEFI entry is deleted, services are disabled, empty ESP directories are
 pruned. BLS entries and forensic logs are removed unless
-`--keep-entries` / `--keep-logs` are given.
+`--keep-entries` / `--keep-logs` are given. A `policy.toml` you changed
+stays and is named; `--force` deletes it too.
 
 ---
 
@@ -536,8 +719,8 @@ pruned. BLS entries and forensic logs are removed unless
 | systemctl *(optional)* | Service enable/disable; skipped if absent |
 | file *(optional)* | Arch kernel-version detection; skipped if absent |
 
-Tested on Fedora 43, Debian 13, Ubuntu 24.04, Arch Linux, openSUSE
-Tumbleweed, Alpine (with `apk add bash`). Not supported on non-Linux
+Tested on the systems the [User Guide](USER-GUIDE.md#requirements) names, and
+with earlier releases on Alpine (with `apk add bash`). Not supported on non-Linux
 systems, RHEL/CentOS 6 (bash 3.x), or environments without util-linux.
 
 ---

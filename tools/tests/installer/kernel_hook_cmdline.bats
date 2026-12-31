@@ -57,11 +57,11 @@ EOF
     [ "$output" = "root=UUID=${ROOT_UUID} rw" ]
 }
 
-@test "in a chroot, a btrfs root keeps the subvolume it's mounted from" {
+@test "in a chroot, a btrfs root keeps the subvolume it's mounted from, by path" {
     in_foreign_root() { return 0; }
     MOCK_ROOT_MOUNT="/dev/vda2 ${ROOT_UUID} btrfs rw,noatime,compress=zstd:3,ssd,space_cache=v2,subvolid=256,subvol=/@"
     lb get_kernel_cmdline
-    [ "$output" = "root=UUID=${ROOT_UUID} rw rootflags=subvolid=256" ]
+    [ "$output" = "root=UUID=${ROOT_UUID} rw rootflags=subvol=@" ]
 }
 
 @test "in a chroot, a root on LUKS names its volume" {

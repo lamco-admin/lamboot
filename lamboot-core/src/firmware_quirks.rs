@@ -8,7 +8,7 @@
 //! list of known quirks, and enable only the workarounds needed for the
 //! current hardware.
 //!
-//! Discovered during pve2 / ASUS G10AJ debugging session (2026-05-26).
+//! Discovered while debugging an ASUS G10AJ (2026-05-26).
 //! Three firmware-coupling bugs surfaced on that one piece of 2014
 //! workstation hardware that do not appear on QEMU/OVMF, modern
 //! Supermicro/Dell, or any other system tested.
@@ -65,7 +65,7 @@ struct KnownQuirky {
 }
 
 const KNOWN_QUIRKY_SYSTEMS: &[KnownQuirky] = &[KnownQuirky {
-    // pve2 — 2014 workstation, original OEM firmware.
+    // ASUS G10AJ: 2014 workstation, original OEM firmware.
     //
     // shim_verify_unusable was REMOVED on 2026-05-27 after the
     // diagnostics_force_shim_verify probe proved shim::Verify completes

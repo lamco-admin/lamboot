@@ -8,14 +8,18 @@ use alloc::{
 use core::cmp::Ordering;
 
 use crate::{
-    bls,
+    bli_pure, bls,
     bls_parse::BlsEntry,
     boot_types::{BootEntry, EntryKind, Icon, IsoSource},
+    default_pick_pure::KernelFacts,
+    discovery_pure::{distinct_titles, TitleFacts},
     fs::Volume,
     fs_types::FileKind,
     policy::Policy,
     trust_log::{TrustEvent, TrustLog},
-    uki,
+    uki, uki_entries_pure,
+    uki_entries_pure::{HostFacts, PlannedEntry},
+    uki_extras_pure,
 };
 
 /// Discover all bootable entries across all mounted volumes.
@@ -53,6 +57,7 @@ pub(crate) fn discover_all_entries(
     policy: &Policy,
     trust_log: &mut TrustLog,
     self_image_sha256: Option<[u8; 32]>,
+    uki_host: HostFacts,
 ) -> DiscoveryResult {
     let mut entries = Vec::new();
 
@@ -66,6 +71,12 @@ pub(crate) fn discover_all_entries(
     for (volume_index, volume) in volumes.iter_mut().enumerate() {
         let bls_entries = bls::scan_volume_for_bls(volume, volume_index, policy, trust_log);
         all_bls.extend(bls_entries);
+        all_bls.extend(bls::scan_root_subvolumes(
+            volume,
+            volume_index,
+            policy,
+            trust_log,
+        ));
     }
 
     // Phase 1.5: parsed-entry dedup. Spec §5 (v1.1 amendment):
@@ -104,7 +115,14 @@ pub(crate) fn discover_all_entries(
         log::info!("BLS cohort split detected — {}", split.notice);
     }
     for bls_entry in all_bls {
-        entries.push(bls_entry.to_boot_entry());
+        entries.push(match &bls_entry.uki {
+            Some(path) => conf_uki_entry(
+                &bls_entry,
+                path,
+                &mut volumes[bls_entry.source_volume_index],
+            ),
+            None => bls_entry.to_boot_entry(),
+        });
     }
 
     // Phase 1.7: boot-from-ISO discovery (SPEC-BOOT-FROM-ISO §5). OFF by default
@@ -147,19 +165,168 @@ pub(crate) fn discover_all_entries(
             entries.extend(new_entries);
         };
         push_esp(discover_windows(esp, policy));
-        push_esp(discover_linux_uki(esp, policy));
+    }
+
+    if !volumes.is_empty() {
+        let mut searched = alloc::vec![0];
+        searched.extend(crate::esp_loaders::xbootldr_volumes(volumes));
+        entries.extend(discover_linux_uki(volumes, &searched, policy, uki_host));
+
+        let esp = &mut volumes[0];
+        let esp_tag = esp.backend_tag();
+        let mut push_esp = |mut new_entries: Vec<BootEntry>| {
+            for e in &mut new_entries {
+                e.source_volume_index = 0;
+                e.source_backend_tag = esp_tag;
+            }
+            entries.extend(new_entries);
+        };
         push_esp(discover_systemd_boot_dir_style(esp, policy));
         push_esp(discover_other_loaders(esp, policy, self_image_sha256));
         push_esp(discover_tools(esp, policy));
     }
 
+    absorb_named_ukis(&mut entries);
+
     // Deduplicate: same filename BLS-vs-UKI collisions, etc. SDS-5 spec
     // §5 (amendment: parsed-entry equality, not SHA-256 content).
     dedup_entries(&mut entries);
 
+    // Listed last, so a distribution's GRUB never starts by itself while
+    // there's anything else.
+    if let Some(esp) = volumes.first_mut() {
+        let vendors = discover_vendor_loaders(esp, policy, uki_host.secure_boot, &entries);
+        entries.extend(vendors);
+    }
+    crate::esp_loaders::add_loaders(&mut entries, volumes, policy, uki_host.secure_boot);
+
+    // UAPI.1: an entry with no boot-counting tries left sorts after all
+    // others, so the first entry, which is the default, is a healthy one when
+    // there is one. The sort is stable, so everything else keeps its order.
+    entries.sort_by_key(BootEntry::uki_tries_exhausted);
+
+    for entry in &mut entries {
+        entry.listed = listed_id(entry);
+    }
+    let facts: Vec<TitleFacts> = entries.iter().map(title_facts).collect();
+    for (entry, title) in entries.iter_mut().zip(distinct_titles(&facts)) {
+        entry.name = title;
+    }
+
     DiscoveryResult {
         entries,
         cohort_split,
+    }
+}
+
+/// The entry of a `.conf` file whose `uki` names a UKI on the same volume.
+fn conf_uki_entry(bls: &BlsEntry, path: &str, volume: &mut Volume) -> BootEntry {
+    let metadata = uki::read_uki_metadata(volume, path);
+    let mut conf =
+        uki_entries_pure::conf_uki(bls.profile, &bls.combined_options(), metadata.as_ref());
+    conf.extra.clone_from(&bls.extra);
+    conf.addon_problem = uki_extras_pure::addon_problem(
+        &conf.extra,
+        metadata.as_ref().and_then(|m| m.stub_version),
+        |addon| volume.read_at_str(addon, 0, 2).is_ok(),
+    );
+    let mut entry = bls.to_boot_entry();
+    entry.needs_addon = conf.addon_problem.is_some();
+    let meta = metadata.as_ref();
+    entry.kernel = KernelFacts::from_bls_uki(
+        bls,
+        meta.and_then(|m| m.kernel_version.as_deref()),
+        meta.and_then(|m| m.cmdline.as_deref()),
+        meta.and_then(|m| m.os_id.as_deref()),
+    );
+    if conf.confirm.is_some() {
+        entry.name.push_str(" [asks to confirm]");
+    }
+    entry.kind = EntryKind::Uki {
+        path: String::from(path),
+        profile: None,
+        aliases: Vec::new(),
+        conf: Some(conf),
+        tries_left: None,
+        tries_done: None,
+    };
+    entry
+}
+
+/// A UKI that a `.conf` entry starts isn't listed a second time for being
+/// found in `\EFI\Linux`. The entry that stays answers to the names of the one
+/// that goes, so a default stored before the `uki` key was read still works.
+fn absorb_named_ukis(entries: &mut Vec<BootEntry>) {
+    let target = |entry: &BootEntry| match &entry.kind {
+        EntryKind::Uki {
+            path,
+            conf: Some(conf),
+            ..
+        } if conf.broken.is_none() && !entry.needs_addon => Some((
+            entry.source_volume_index,
+            path.replace('/', "\\").to_lowercase(),
+            conf.selector.unwrap_or(0),
+        )),
+        _ => None,
+    };
+    let named: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| target(e).map(|t| (i, t)))
+        .collect();
+    let mut gone = Vec::new();
+    let mut taken: Vec<(usize, Vec<String>)> = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let EntryKind::Uki {
+            path,
+            profile,
+            aliases,
+            conf: None,
+            ..
+        } = &entry.kind
+        else {
+            continue;
+        };
+        let found = (
+            entry.source_volume_index,
+            path.replace('/', "\\").to_lowercase(),
+            profile.as_ref().map_or(0, |p| p.selector),
+        );
+        if let Some((keeper, _)) = named.iter().find(|(_, t)| *t == found) {
+            let mut names = aliases.clone();
+            names.push(entry.id.clone());
+            taken.push((*keeper, names));
+            gone.push(i);
+        }
+    }
+    for (keeper, names) in taken {
+        if let EntryKind::Uki { aliases, .. } = &mut entries[keeper].kind {
+            aliases.extend(names);
+        }
+    }
+    for i in gone.into_iter().rev() {
+        entries.remove(i);
+    }
+}
+
+fn title_facts(entry: &BootEntry) -> TitleFacts {
+    let kernel = entry.kernel.as_ref();
+    TitleFacts {
+        title: entry.name.clone(),
+        version: kernel.and_then(|k| k.version.clone()),
+        machine_id: kernel.and_then(|k| k.machine_id.clone()),
+        id: entry.listed.clone(),
+    }
+}
+
+/// The identifier the Boot Loader Interface knows an entry by.
+fn listed_id(entry: &BootEntry) -> String {
+    if let Some(filename) = &entry.bls_filename {
+        return bli_pure::conf_id(filename);
+    }
+    match &entry.kind {
+        EntryKind::Uki { path, profile, .. } => bli_pure::uki_entry_id(path, profile.as_ref()),
+        _ => bli_pure::auto_id(&entry.id),
     }
 }
 
@@ -189,10 +356,13 @@ fn discover_iso_files(volume: &mut Volume) -> Vec<BootEntry> {
             entries.push(BootEntry {
                 id: format!("iso-{}", de.name),
                 name: format!("ISO: {}", de.name),
+                listed: String::new(),
+                needs_addon: false,
                 kind: EntryKind::Iso {
                     source: IsoSource::File { iso_path },
                 },
                 icon: Icon::Linux,
+                kernel: None,
                 bls_filename: None,
                 preflight: None,
                 source_volume_index: 0,
@@ -222,10 +392,13 @@ fn discover_optical(trust_log: &mut TrustLog) -> Vec<BootEntry> {
         entries.push(BootEntry {
             id: format!("optical-{}", label.to_lowercase()),
             name: format!("Optical: {shown}"),
+            listed: String::new(),
+            needs_addon: false,
             kind: EntryKind::Iso {
                 source: IsoSource::Optical { handle, label },
             },
             icon: Icon::Linux,
+            kernel: None,
             bls_filename: None,
             preflight: None,
             source_volume_index: 0,
@@ -302,9 +475,17 @@ fn dedup_entries(entries: &mut Vec<BootEntry>) {
     entries.retain(|entry| {
         let is_bls = entry.id.starts_with("bls-");
         let key = match &entry.kind {
-            EntryKind::Chainload { path } | EntryKind::Uki { path, .. } => {
-                extract_filename_lower(path)
-            }
+            // Settled by `absorb_named_ukis`, on the whole path.
+            EntryKind::Uki { conf: Some(_), .. } => return true,
+            EntryKind::Chainload { path } => extract_filename_lower(path),
+            // Profiles of one UKI are the same file; only the default profile
+            // stands for the file itself.
+            EntryKind::Uki { path, profile, .. } => match profile {
+                Some(profile) if !profile.is_default => {
+                    format!("{}@{}", extract_filename_lower(path), profile.selector)
+                }
+                _ => extract_filename_lower(path),
+            },
             EntryKind::LinuxLegacy {
                 ref kernel_path, ..
             } => extract_filename_lower(kernel_path),
@@ -392,16 +573,10 @@ pub(crate) fn detect_cohort_split(bls_entries: &[BlsEntry]) -> Option<CohortSpli
 
     for g in groups.values() {
         if g.with_sort_key > 0 && g.without_sort_key > 0 {
-            let highest_in_without = g.highest_version_in_without.unwrap_or("?");
-            let notice = alloc::format!(
-                "cohort split: {} entries with sort-key, {} without; newest in sort-key-less is {} \
-                 — set bls_ignore_sort_key=true or default_pattern in policy.toml to override",
-                g.with_sort_key,
-                g.without_sort_key,
-                highest_in_without,
-            );
             return Some(CohortSplit {
-                notice,
+                // Short enough for an 800-pixel screen; the trust log has the numbers.
+                notice: "The menu is in two groups: Some entries have no sort-key. See \
+                         bls_ignore_sort_key in policy.toml",
                 with_sort_key: g.with_sort_key,
                 without_sort_key: g.without_sort_key,
                 highest_version_without: g
@@ -418,7 +593,7 @@ pub(crate) fn detect_cohort_split(bls_entries: &[BlsEntry]) -> Option<CohortSpli
 /// readable line suitable for the menu footer; the rest carries
 /// structured data for trust-log emission or future heuristics.
 pub(crate) struct CohortSplit {
-    pub notice: String,
+    pub notice: &'static str,
     pub with_sort_key: usize,
     pub without_sort_key: usize,
     pub highest_version_without: Option<String>,
@@ -434,16 +609,19 @@ struct CohortGroup<'a> {
 /// Discover Windows Boot Manager
 fn discover_windows(esp: &mut Volume, policy: &Policy) -> Vec<BootEntry> {
     let mut entries = Vec::new();
-    let windows_path = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+    let windows_path = crate::boot_next_pure::WINDOWS_BOOT_MANAGER;
     if esp.exists_str(windows_path) && policy.allowed(windows_path) {
         log::info!("Found Windows Boot Manager");
         entries.push(BootEntry {
             id: String::from("windows"),
             name: String::from("Windows Boot Manager"),
+            listed: String::new(),
+            needs_addon: false,
             kind: EntryKind::Chainload {
                 path: String::from(windows_path),
             },
             icon: Icon::Windows,
+            kernel: None,
             bls_filename: None,
             preflight: None,
             source_volume_index: 0,
@@ -453,22 +631,37 @@ fn discover_windows(esp: &mut Volume, policy: &Policy) -> Vec<BootEntry> {
     entries
 }
 
-/// Discover Linux Unified Kernel Images (UKI)
-/// Discover Linux Unified Kernel Images (UKI) with PE section parsing.
-/// Extracts .osrel (OS name/version), .cmdline (embedded command line),
-/// and .uname (kernel version) for rich menu entries.
-fn discover_linux_uki(esp: &mut Volume, policy: &Policy) -> Vec<BootEntry> {
-    let mut entries = Vec::new();
-    let uki_paths = esp.glob("/EFI/Linux/*.efi");
+/// Discover Linux Unified Kernel Images (UKI) with PE section parsing, on the
+/// ESP and on XBOOTLDR: `searched` are their indices into `volumes`. Their
+/// entries are named, sorted and given ids as one set, as systemd-boot does.
+/// Extracts .osrel (OS name/version), .uname (kernel version) and the
+/// profiles for rich menu entries. A UKI with two or more profiles gets one
+/// entry per profile that its `CONDITION_*` keys leave visible. The load
+/// options are not read here: `boot_uki` takes them from the bytes it verifies.
+fn discover_linux_uki(
+    volumes: &mut [Volume],
+    searched: &[usize],
+    policy: &Policy,
+    host: HostFacts,
+) -> Vec<BootEntry> {
+    let mut planned: Vec<PlannedEntry> = Vec::new();
+    let mut paths: Vec<(String, String, usize)> = Vec::new();
+    let mut facts: Vec<KernelFacts> = Vec::new();
+    let mut uki_paths: Vec<(usize, String)> = Vec::new();
+    for &index in searched {
+        let found = volumes[index].glob("/EFI/Linux/*.efi");
+        uki_paths.extend(found.into_iter().map(|path| (index, path)));
+    }
+    uki_paths.sort_by(|a, b| uki_entries_pure::position_order(&a.1, &b.1));
 
-    for path in uki_paths {
-        if !policy.allowed(&path) {
-            continue;
-        }
-
+    for (position, (index, path)) in uki_paths
+        .into_iter()
+        .filter(|(_, path)| policy.allowed(path))
+        .enumerate()
+    {
         // Parse PE section headers with targeted seeks (avoids loading
         // the entire UKI binary, which can be 60-100MB on Fedora)
-        let metadata = uki::read_uki_metadata(esp, &path);
+        let metadata = uki::read_uki_metadata(&mut volumes[index], &path);
 
         // Build display name from parsed metadata or fall back to filename
         let name = match &metadata {
@@ -479,56 +672,106 @@ fn discover_linux_uki(esp: &mut Volume, policy: &Policy) -> Vec<BootEntry> {
                     None => String::from(os),
                 }
             }
-            _ => {
-                let fname = extract_filename(&path).unwrap_or_else(|| String::from("Linux"));
-                format!("Linux ({fname})")
-            }
+            _ => uki_entries_pure::fallback_name(&path),
         };
 
-        // Use embedded cmdline or empty (NOT hardcoded "quiet splash")
-        let options = metadata
-            .as_ref()
-            .and_then(|m| m.cmdline.clone())
-            .unwrap_or_default();
-
         log::info!("Found Linux UKI: {path} -> {name}");
+        if let Some(cmdline) = metadata.as_ref().and_then(|m| m.cmdline.as_deref()) {
+            log::debug!("UKI embedded command line (profile @0): {cmdline}");
+        }
+        if let Some(m) = metadata.as_ref().filter(|m| m.profile_count > 0) {
+            log::info!(
+                "UKI has {} profiles: {}",
+                m.profile_count,
+                m.profile_summary()
+            );
+        }
 
-        entries.push(BootEntry {
-            id: format!("uki-{}", entries.len()),
-            name,
-            kind: EntryKind::Uki {
-                path: path.clone(),
-                options,
-            },
-            icon: Icon::Linux,
-            bls_filename: None,
-            preflight: None,
-            source_volume_index: 0,
-            source_backend_tag: "",
-        });
+        let stem = bli_pure::uki_stem(&path);
+        let plan = uki_entries_pure::plan_uki(stem, position, &name, metadata.as_ref(), host);
+        for note in &plan.notes {
+            log::info!("{note}");
+        }
+        if plan.entries.is_empty() {
+            log::warn!("No profile of {path} is visible on this machine, so it has no entry");
+        }
+        let sort_key = uki_sort_version(&name, &format!("uki-{position}"));
+        for entry in plan.entries {
+            facts.push(KernelFacts::from_uki(
+                stem,
+                metadata.as_ref().and_then(|m| m.kernel_version.as_deref()),
+                metadata.as_ref().and_then(|m| m.cmdline.as_deref()),
+                metadata.as_ref().and_then(|m| m.os_id.as_deref()),
+                entry.profile.as_ref().is_some_and(|p| !p.is_default),
+                entry.tries_left,
+            ));
+            planned.push(entry);
+            paths.push((path.clone(), sort_key.clone(), index));
+        }
     }
 
-    // Sort UKIs by kernel version (newest first) using existing UAPI.10 comparison
-    entries.sort_by(|a, b| {
-        let av = extract_uki_version(a);
-        let bv = extract_uki_version(b);
-        bls::version_compare(&av, &bv).reverse()
-    });
+    uki_entries_pure::settle_ids(&mut planned);
 
-    entries
+    // Sort UKIs by kernel version (newest first) using existing UAPI.10
+    // comparison, those with no boot-counting tries left last. The sort is
+    // stable, so one UKI's profiles stay together in the order the plan gave
+    // them.
+    let mut entries: Vec<(String, BootEntry)> = planned
+        .into_iter()
+        .zip(paths)
+        .zip(facts)
+        .map(|((plan, (path, key, index)), kernel)| {
+            log::info!(
+                "UKI entry {} ({}) uuid {}",
+                plan.id,
+                plan.name,
+                plan.uuid.as_deref().unwrap_or("-")
+            );
+            let entry = BootEntry {
+                id: plan.id,
+                name: plan.name,
+                listed: String::new(),
+                needs_addon: false,
+                kind: EntryKind::Uki {
+                    path,
+                    profile: plan.profile,
+                    aliases: plan.aliases,
+                    conf: None,
+                    tries_left: plan.tries_left,
+                    tries_done: plan.tries_done,
+                },
+                icon: Icon::Linux,
+                kernel: Some(kernel),
+                bls_filename: None,
+                preflight: None,
+                source_volume_index: index,
+                source_backend_tag: volumes[index].backend_tag(),
+            };
+            (key, entry)
+        })
+        .collect();
+    entries.sort_by(|(a_key, a), (b_key, b)| {
+        let tries = |entry: &BootEntry| match entry.kind {
+            EntryKind::Uki { tries_left, .. } => tries_left,
+            _ => None,
+        };
+        uki_entries_pure::menu_order(a_key, tries(a), b_key, tries(b))
+    });
+    entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
-/// Extract a version string from a UKI BootEntry name for sorting.
-/// Looks for the version in parentheses: "Fedora Linux 43 (6.12.0-200...)" → "6.12.0-200..."
-fn extract_uki_version(entry: &BootEntry) -> String {
-    if let Some(start) = entry.name.rfind('(') {
-        if let Some(end) = entry.name.rfind(')') {
+/// The version a UKI sorts by, from the parenthesized part of its name:
+/// "Fedora Linux 43 (6.12.0-200...)" gives "6.12.0-200...". A profile title
+/// can hold parentheses, so this takes the UKI's name without the title.
+fn uki_sort_version(name: &str, id: &str) -> String {
+    if let Some(start) = name.rfind('(') {
+        if let Some(end) = name.rfind(')') {
             if start < end {
-                return String::from(&entry.name[start + 1..end]);
+                return String::from(&name[start + 1..end]);
             }
         }
     }
-    entry.id.clone()
+    String::from(id)
 }
 
 // `discover_linux_legacy` removed in SDS-5 per spec §8.1.
@@ -567,9 +810,10 @@ fn fallback_leads_back_here(esp: &mut Volume) -> bool {
     let Some(own_hash) = read_hash(esp, &own) else {
         return false;
     };
-    ["/EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/grubx64.efi"]
+    let files = crate::discovery_pure::NATIVE_LOADER_FILES;
+    [files.removable_fallback, files.fallback_shim_next]
         .iter()
-        .any(|candidate| read_hash(esp, candidate) == Some(own_hash))
+        .any(|candidate| read_hash(esp, &candidate.replace('\\', "/")) == Some(own_hash))
 }
 
 fn discover_other_loaders(
@@ -579,14 +823,11 @@ fn discover_other_loaders(
 ) -> Vec<BootEntry> {
     let mut entries = Vec::new();
 
+    let files = crate::discovery_pure::NATIVE_LOADER_FILES;
     let loaders = [
-        ("\\EFI\\grub\\grubx64.efi", "grub", "GRUB Bootloader"),
-        (
-            "\\EFI\\refind\\refind_x64.efi",
-            "refind",
-            "rEFInd Boot Manager",
-        ),
-        ("\\EFI\\BOOT\\BOOTX64.EFI", "fallback", "EFI Fallback"),
+        (files.grub, "grub", "GRUB Bootloader"),
+        (files.refind, "refind", "rEFInd Boot Manager"),
+        (files.removable_fallback, "fallback", "EFI Fallback"),
     ];
 
     for (path, id, name) in &loaders {
@@ -596,7 +837,7 @@ fn discover_other_loaders(
         // Self-loop guard for the BOOTX64.EFI fallback synthetic.
         // Only meaningful for that one path; GRUB/rEFInd are different
         // binaries by definition.
-        if *path == "\\EFI\\BOOT\\BOOTX64.EFI" {
+        if *path == files.removable_fallback {
             // Primary guard: did we boot FROM the removable fallback path? If so,
             // offering it back re-invokes LamBoot itself. This is the effective
             // check — the hash guard below compares the on-disk BOOTX64.EFI to
@@ -606,7 +847,7 @@ fn discover_other_loaders(
             if crate::boot_entry::booted_via_removable_fallback() {
                 log::debug!(
                     "discover_other_loaders: skipping EFI Fallback synthetic — \
-                     booted via removable fallback path \\EFI\\BOOT\\BOOTX64.EFI (self-loop guard)"
+                     booted via removable fallback path {path} (self-loop guard)"
                 );
                 continue;
             }
@@ -625,7 +866,8 @@ fn discover_other_loaders(
                 continue;
             }
             if let Some(self_hash) = self_image_sha256 {
-                if let Ok(bootx_path) = crate::fs_types::PathBuf::from_str("/EFI/BOOT/BOOTX64.EFI")
+                if let Ok(bootx_path) =
+                    crate::fs_types::PathBuf::from_str(&files.removable_fallback.replace('\\', "/"))
                 {
                     if let Ok(bytes) = esp.read(bootx_path.as_path()) {
                         let bootx_hash = crate::pe_loader_pure::sha256_of(&bytes);
@@ -643,14 +885,98 @@ fn discover_other_loaders(
         entries.push(BootEntry {
             id: String::from(*id),
             name: String::from(*name),
+            listed: String::new(),
+            needs_addon: false,
             kind: EntryKind::Chainload {
                 path: String::from(*path),
             },
             icon: Icon::Efi,
+            kernel: None,
             bls_filename: None,
             preflight: None,
             source_volume_index: 0,
             source_backend_tag: "",
+        });
+    }
+    entries
+}
+
+/// One chainload entry for the GRUB in each `\EFI\<vendor>\`. A GRUB that is
+/// this LamBoot (a shim's next stage in that directory) or a copy of the
+/// removable fallback is offered already or leads back here.
+fn discover_vendor_loaders(
+    esp: &mut Volume,
+    policy: &Policy,
+    secure_boot: bool,
+    listed: &[BootEntry],
+) -> Vec<BootEntry> {
+    use crate::discovery_pure::{
+        forward_to_backslash, same_esp_path, vendor_loader, vendor_title, NATIVE_LOADER_FILES,
+    };
+
+    let own = crate::boot_entry::running_image_file_path();
+    let others: Vec<Vec<u8>> = [own.as_deref(), Some(NATIVE_LOADER_FILES.removable_fallback)]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| {
+            let path = crate::fs_types::PathBuf::from_str(&path.replace('\\', "/")).ok()?;
+            esp.read(path.as_path()).ok()
+        })
+        .collect();
+
+    let mut entries = Vec::new();
+    let Ok(dirs) = esp.read_dir_str("\\EFI") else {
+        return entries;
+    };
+    for dir in dirs {
+        let Ok(path) = crate::fs_types::PathBuf::from_str(&format!("/EFI/{dir}")) else {
+            continue;
+        };
+        let Ok(listing) = esp.read_dir(path.as_path()) else {
+            continue;
+        };
+        let names: Vec<&str> = listing
+            .iter()
+            .filter(|f| !matches!(f.kind, FileKind::Directory))
+            .map(|f| f.name.as_str())
+            .collect();
+        let Some((start, grub)) = vendor_loader(NATIVE_LOADER_FILES, &dir, &names, secure_boot)
+        else {
+            continue;
+        };
+        let start = forward_to_backslash(&format!("/EFI/{dir}/{start}"));
+        let grub_path = forward_to_backslash(&format!("/EFI/{dir}/{grub}"));
+        let allowed = policy.allowed(&start) && policy.allowed(&grub_path);
+        let already = listed.iter().any(|e| {
+            matches!(&e.kind, EntryKind::Chainload { path }
+                if same_esp_path(path, &start) || same_esp_path(path, &grub_path))
+        });
+        if !allowed || already {
+            continue;
+        }
+        let size = listing.iter().find(|f| f.name == grub).map(|f| f.size);
+        if others.iter().any(|o| Some(o.len() as u64) == size) {
+            let Ok(file) = crate::fs_types::PathBuf::from_str(&format!("/EFI/{dir}/{grub}")) else {
+                continue;
+            };
+            if esp.read(file.as_path()).is_ok_and(|b| others.contains(&b)) {
+                continue;
+            }
+        }
+        let name = vendor_title(&dir);
+        log::info!("Found {name} at {start}");
+        entries.push(BootEntry {
+            id: format!("grub-{}", dir.to_ascii_lowercase()),
+            name,
+            listed: String::new(),
+            needs_addon: false,
+            kind: EntryKind::Chainload { path: start },
+            icon: Icon::Efi,
+            kernel: None,
+            bls_filename: None,
+            preflight: None,
+            source_volume_index: 0,
+            source_backend_tag: esp.backend_tag(),
         });
     }
     entries
@@ -758,12 +1084,20 @@ fn discover_systemd_boot_dir_style(esp: &mut Volume, policy: &Policy) -> Vec<Boo
         entries.push(BootEntry {
             id,
             name: display_name.clone(),
+            listed: String::new(),
+            needs_addon: false,
             kind: EntryKind::LinuxLegacy {
                 kernel_path: kernel_efi,
                 initrd_paths,
                 options: cmdline.clone(),
+                found_in: None,
+                pinned: None,
             },
             icon: Icon::Linux,
+            kernel: Some(KernelFacts::from_loader_dir(
+                &format!("sdboot-{}", entry.name),
+                &cmdline,
+            )),
             bls_filename: None,
             preflight: None,
             source_volume_index: 0,
@@ -779,15 +1113,22 @@ fn discover_systemd_boot_dir_style(esp: &mut Volume, policy: &Policy) -> Vec<Boo
             } else {
                 Vec::new()
             };
+            let previous =
+                KernelFacts::from_loader_dir(&format!("sdboot-{}-previous", entry.name), &cmdline);
             entries.push(BootEntry {
                 id: format!("sdboot-{}-previous", entry.name),
                 name: format!("{display_name} (previous kernel)"),
+                listed: String::new(),
+                needs_addon: false,
                 kind: EntryKind::LinuxLegacy {
                     kernel_path: prev_kernel_efi,
                     initrd_paths: prev_initrd,
                     options: cmdline,
+                    found_in: None,
+                    pinned: None,
                 },
                 icon: Icon::Linux,
+                kernel: Some(previous),
                 bls_filename: None,
                 preflight: None,
                 source_volume_index: 0,
@@ -847,8 +1188,11 @@ fn discover_tools(esp: &mut Volume, policy: &Policy) -> Vec<BootEntry> {
         entries.push(BootEntry {
             id: format!("tool-{filename}"),
             name: display_name,
+            listed: String::new(),
+            needs_addon: false,
             kind: EntryKind::Chainload { path },
             icon: Icon::Tools,
+            kernel: None,
             bls_filename: None,
             preflight: None,
             source_volume_index: 0,

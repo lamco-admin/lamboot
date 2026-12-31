@@ -1,0 +1,6 @@
+# type	path	size	sha256 (files) or target (symlinks)
+f	/big.dat	300000	5576a58a474142a55f619be58eea2c14d7d7937cb99d5ef600a704fcde5ddbd8
+l	/link.txt	0	readme.txt
+f	/readme.txt	16	99b1a3e70808526de04859224ac5cd34f983a4a5c8ca55d615ef29485a9aa39b
+d	/sub	0	-
+f	/sub/inner.txt	12	414f8e9fd34ff68f66cbdab5ec63a5e738aa107f3454fa7edb51f49528abf9c6

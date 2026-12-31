@@ -1,0 +1,6 @@
+# type	path	size	sha256 (files) or target (symlinks)
+# Rooted at the default subvolume (/@, id 257).
+d	/etc	-	-
+f	/etc/os-release	-	9db2937085cfed64564d0f186e60142bc16a4582eb743f3b6a72573dde2aeaac
+d	/var	-	-
+f	/var/log.txt	-	64770b03b63c9262eb0eced6a4d9716af1e66947fb6fc0158e2a7b821a1536db

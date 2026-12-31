@@ -19,6 +19,10 @@
 # \EFI\BOOT\BOOTX64.EFI.
 #
 # What it does, and nothing else:
+#   - A missed MOK enrollment: While lamboot-install's enrollment request has
+#     gone without the certificate being trusted, LamBoot isn't moved to the
+#     front, and if the firmware had to fall past it to another loader, that
+#     loader is put first so later starts don't stop at shim's error.
 #   - BootOrder: finds the existing Boot#### entry labelled exactly as
 #     lamboot-install labelled it, and does nothing if there is none (it never
 #     creates one) or if it's already first. Otherwise it moves it to the front,
@@ -45,6 +49,8 @@ set -u
 
 GUARD_CONF="${LAMBOOT_GUARD_CONF:-/etc/lamboot/bootorder-guard.conf}"
 GUARD_EFIVARS="${LAMBOOT_GUARD_EFIVARS:-/sys/firmware/efi/efivars}"
+GUARD_PENDING="${LAMBOOT_GUARD_PENDING:-/var/lib/lamboot/enrollment-pending.der}"
+GUARD_NOTICE="${LAMBOOT_GUARD_NOTICE:-/run/motd.d/lamboot}"
 GUARD_TAG="lamboot-bootorder-guard"
 GUARD_DRY_RUN=0
 
@@ -75,19 +81,48 @@ guard_conf_value() {
     printf '%s' "${line#*=}"
 }
 
-# Print the bootnum of the entry whose description is exactly LABEL. Matches
-# lamboot-install's find_lamboot_entry: the description ends at the first TAB
-# or end of line, and the active flag is `*` or a space. An active entry wins
-# over an inactive one with the same label, so a stale disabled duplicate isn't
-# the one promoted while the real entry stays behind GRUB.
+# Does this `efibootmgr -v` line load one of LOADERS (ESP-relative paths) from
+# the partition PARTUUID? An empty PARTUUID, and an entry that isn't on a GPT
+# partition, leave the partition unchecked.
+guard_entry_loads() {
+    local line=${1,,} partuuid=${2,,} loaders=$3 rel want
+    line=${line//\//\\}
+    if [ -n "$partuuid" ] && [[ "$line" == *",gpt,"* ]] && [[ "$line" != *",gpt,${partuuid},"* ]]; then
+        return 1
+    fi
+    [ -n "$loaders" ] || return 0
+    for rel in $loaders; do
+        want="\\${rel//\//\\}"
+        want=${want,,}
+        # The path ends here: At a ")" from File(...), at the line's end or at
+        # the entry's optional data.
+        [[ "$line" == *"$want" || "$line" == *"$want"[!a-z0-9._-]* ]] && return 0
+    done
+    return 1
+}
+
+# Print the bootnum of the entry whose description is exactly LABEL and which
+# loads one of LOADERS from PARTUUID: Another disk's or an older install's
+# entry can carry the same label. The description is matched as
+# lamboot-install's find_lamboot_entry matches it (it ends at the first TAB or
+# end of line; the active flag is `*` or a space), and an active entry wins over
+# an inactive one.
 guard_find_entry() {
-    local label="$1" re tab list hit
+    local label="$1" loaders="$2" partuuid="$3" re tab list line hit="" inactive="" num flag
     tab=$(printf '\t')
-    re='^Boot\([0-9A-Fa-f]\{4\}\)\([* ]\) '"$label"' *\('"$tab"'.*\)\{0,1\}$'
-    list=$(efibootmgr 2>/dev/null) || return 0
-    hit=$(printf '%s\n' "$list" | sed -n "s/${re}/\1\2/p" | grep '\*$' | head -1)
-    [ -n "$hit" ] || hit=$(printf '%s\n' "$list" | sed -n "s/${re}/\1\2/p" | head -1)
-    printf '%s\n' "${hit:0:4}"
+    re="^Boot([0-9A-Fa-f]{4})([* ]) ${label} *(${tab}.*)?$"
+    list=$(efibootmgr -v 2>/dev/null) || return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ $re ]] || continue
+        num=${BASH_REMATCH[1]} flag=${BASH_REMATCH[2]}
+        guard_entry_loads "$line" "$partuuid" "$loaders" || continue
+        if [ "$flag" = '*' ]; then
+            hit=$num
+            break
+        fi
+        [ -n "$inactive" ] || inactive=$num
+    done <<< "$list"
+    printf '%s\n' "${hit:-$inactive}"
 }
 
 guard_boot_order() {
@@ -164,7 +199,9 @@ guard_restore_fallback() {
     tmp="${esp}/${rel}.lamboot-tmp"
     if mkdir -p "$(dirname "${esp}/${rel}")" 2>/dev/null \
        && cp -- "${esp}/${src}" "$tmp" 2>/dev/null \
+       && { sync -f -- "$tmp" 2>/dev/null || sync; } \
        && mv -f -- "$tmp" "${esp}/${rel}" 2>/dev/null \
+       && { sync -f -- "${esp}/${rel}" 2>/dev/null || sync; } \
        && [ "$(guard_sha256 "${esp}/${rel}")" = "$want" ]; then
         guard_log "${rel} had been replaced (was ${was}); restored LamBoot's copy from ${src}"
     else
@@ -185,20 +222,90 @@ guard_reordered() {
     printf '%s' "$out"
 }
 
+# lamboot-install leaves a copy of the certificate it asked MokManager to
+# enroll. Returns 0 when that request is gone and shim still doesn't trust the
+# certificate (the prompt was missed or declined), so LamBoot can't start.
+# Once the certificate is enrolled the copy is removed. While the request is
+# still waiting, or mokutil can't tell, nothing differs from any other day.
+guard_enrollment_missed() {
+    [ -f "$GUARD_PENDING" ] || return 1
+    command -v mokutil >/dev/null 2>&1 || return 1
+    local state waiting
+    state=$(mokutil --test-key "$GUARD_PENDING" 2>&1)
+    case "$state" in
+        *"already enrolled"*)
+            (( GUARD_DRY_RUN )) || rm -f -- "$GUARD_PENDING" "${GUARD_PENDING%/*}/enrollment-password"
+            return 1 ;;
+        *"is not enrolled"*) ;;
+        *) return 1 ;;
+    esac
+    waiting=$(mokutil --list-new 2>/dev/null) || return 1
+    case "$waiting" in
+        *"[key "*) return 1 ;;
+    esac
+    return 0
+}
+
+# The journal alone would leave it unseen. /run is empty again at the next start.
+guard_notice() {
+    [ -d /run ] && mkdir -p "${GUARD_NOTICE%/*}" 2>/dev/null || return 0
+    local first=""
+    command -v lamboot-install >/dev/null 2>&1 || first="install the lamboot package, then "
+    printf '%s\n' "LamBoot isn't in use: Its Secure Boot key wasn't enrolled at the last start." \
+        "To be asked again: ${first}sudo lamboot-install --update, and restart." > "$GUARD_NOTICE" 2>/dev/null || true
+}
+
+# The firmware fell past LamBoot (BootCurrent is another entry) while its
+# certificate isn't trusted: Put what did start first. LamBoot stays second.
+guard_step_back() {
+    local label="$1" bootnum="$2" order="$3" current new_order
+    guard_log "shim doesn't trust LamBoot's certificate and no enrollment is waiting; ${label} isn't made the default. To enroll it, run lamboot-install --update, restart and confirm at the MokManager screen"
+    current=$(efibootmgr 2>/dev/null | grep '^BootCurrent:' | cut -d: -f2 | tr -d ' ')
+    [ -n "$current" ] && [ "$current" != "$bootnum" ] || return 0
+    (( GUARD_DRY_RUN )) || guard_notice
+    # A disc or USB entry can be ahead of both, and stays there.
+    case ",${order}," in
+        *",${bootnum},"*"${current},"*) ;;
+        *) return 0 ;;
+    esac
+    new_order=",${order},"
+    new_order=${new_order/",${current},"/,}
+    new_order=${new_order/",${bootnum},"/",${current},${bootnum},"}
+    new_order=${new_order#,}
+    new_order=${new_order%,}
+    if (( GUARD_DRY_RUN )); then
+        guard_log "would put Boot${current} ahead of ${label}: BootOrder ${order} -> ${new_order}"
+    elif efibootmgr --bootorder "$new_order" --quiet >/dev/null 2>&1; then
+        guard_log "put Boot${current}, which started this system, ahead of ${label}: BootOrder ${order} -> ${new_order}"
+    else
+        guard_log "efibootmgr couldn't write BootOrder ${new_order}"
+    fi
+    return 0
+}
+
 # Move the LamBoot entry back to the front of BootOrder if it isn't first.
 guard_restore_bootorder() {
     local label="$1" esp="$2" manifest="$3" loaders="$4" esp_mounted="$5"
     [ -d "$GUARD_EFIVARS" ] || return 0
     command -v efibootmgr >/dev/null 2>&1 || return 0
 
-    local bootnum order
-    bootnum=$(guard_find_entry "$label")
+    local bootnum order partuuid=""
+    if (( esp_mounted )) && command -v findmnt >/dev/null 2>&1; then
+        partuuid=$(findmnt -rno PARTUUID --mountpoint "$esp" 2>/dev/null | tail -n1)
+    fi
+    bootnum=$(guard_find_entry "$label" "$loaders" "$partuuid")
     [ -n "$bootnum" ] || return 0
     order=$(guard_boot_order)
     # An empty read (efibootmgr failing between the two calls, or no BootOrder
     # at all) would make LamBoot the only entry and drop every other one.
     if [ -z "$order" ]; then
         guard_log "couldn't read BootOrder; leaving it alone"
+        return 0
+    fi
+    local enrolled_now=0
+    [ ! -f "$GUARD_PENDING" ] || enrolled_now=1
+    if guard_enrollment_missed; then
+        guard_step_back "$label" "$bootnum" "$order"
         return 0
     fi
     # Fast path for the usual case: nothing moved, so stay silent.
@@ -219,6 +326,11 @@ guard_restore_bootorder() {
         return 0
     fi
     if efibootmgr --bootorder "$new_order" --quiet >/dev/null 2>&1; then
+        # The missed check above took the pending copy away: The key is enrolled.
+        if (( enrolled_now )) && [ ! -f "$GUARD_PENDING" ]; then
+            guard_log "${label}'s key is enrolled; Boot${bootnum} is the default now: BootOrder ${order} -> ${new_order}"
+            return 0
+        fi
         guard_log "Boot${order%%,*}${first_label:+ (${first_label})} had been moved ahead of ${label}; restored Boot${bootnum} to first: BootOrder ${order:-empty} -> ${new_order}"
     else
         guard_log "efibootmgr couldn't write BootOrder ${new_order}; ${label} isn't the default"

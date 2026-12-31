@@ -11,8 +11,7 @@
 //! The variables LamBoot publishes here are volatile, as the interface
 //! defines them, so they describe only the boot in progress and never linger
 //! into a boot by another loader. `LoaderInfo`, `LoaderEntrySelected` and
-//! `LoaderBootCountPath`, which LamBoot has always written, keep their
-//! existing attributes (`health.rs`, `bls.rs`).
+//! `LoaderBootCountPath` are volatile too; `health.rs` writes them.
 
 use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -23,9 +22,9 @@ use uefi::{
     CStr16,
 };
 
-use crate::bli_pure::{self, TimeoutRequest};
+use crate::bli_pure::{self, PickedBy, SetAside, TimeoutRequest};
 
-const LOADER_VENDOR: &VariableVendor =
+pub(crate) const LOADER_VENDOR: &VariableVendor =
     &VariableVendor(guid!("4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"));
 
 const VOLATILE: VariableAttributes =
@@ -40,6 +39,12 @@ pub(crate) struct OsRequests {
     pub default_entry: Option<String>,
     pub timeout: Option<TimeoutRequest>,
     pub timeout_one_shot: Option<TimeoutRequest>,
+    /// `LoaderEntryLastBooted`, which `@saved` stands for
+    pub last_booted: Option<String>,
+    /// `LoaderConfigConsoleMode`: the text console mode number
+    pub console_mode: Option<usize>,
+    /// `LoaderEntrySysFail`, read only after a system failure
+    pub system_failure_entry: Option<String>,
 }
 
 impl OsRequests {
@@ -52,8 +57,16 @@ impl OsRequests {
     }
 }
 
-/// Read the OS's requests, removing the one-shot ones.
-pub(crate) fn take_os_requests() -> OsRequests {
+/// Read the OS's requests, removing the one-shot ones. After a failed
+/// firmware update, `LoaderSysFailReason` says so and the entry the OS set
+/// aside for that case is asked for too.
+pub(crate) fn take_os_requests(update_failed: bool) -> OsRequests {
+    if update_failed {
+        set_volatile(
+            cstr16!("LoaderSysFailReason"),
+            &bli_pure::utf16_nul(crate::sysfail_pure::FIRMWARE_UPDATE_REASON),
+        );
+    }
     // One-shot requests are removed once read, even when unreadable or empty,
     // so a malformed one can't sit in NVRAM for every later boot. With no
     // variable there, the delete fails harmlessly.
@@ -69,16 +82,40 @@ pub(crate) fn take_os_requests() -> OsRequests {
         timeout: read_string(cstr16!("LoaderConfigTimeout"))
             .and_then(|s| bli_pure::parse_timeout(&s)),
         timeout_one_shot,
+        last_booted: read_string(cstr16!("LoaderEntryLastBooted")),
+        console_mode: read_string(cstr16!("LoaderConfigConsoleMode"))
+            .and_then(|s| s.trim().parse().ok()),
+        system_failure_entry: update_failed
+            .then(|| read_string(cstr16!("LoaderEntrySysFail")))
+            .flatten(),
     }
 }
 
-/// The interface's identifier for an entry (`bli_pure::bli_id`).
-pub(crate) fn entry_id(entry: &crate::boot_types::BootEntry) -> String {
-    let uki = match &entry.kind {
-        crate::boot_types::EntryKind::Uki { path, .. } => Some(bli_pure::uki_stem(path)),
-        _ => None,
-    };
-    bli_pure::bli_id(&entry.id, uki)
+/// Keep `LoaderEntryLastBooted` for `@saved` (`bli_pure::last_booted`).
+pub(crate) fn remember_booted(req: &OsRequests, booted: &str) {
+    let name = cstr16!("LoaderEntryLastBooted");
+    // Read again: an entry that failed to start may have been recorded.
+    let saved = read_string(name);
+    match bli_pure::last_booted(
+        req.one_shot_entry.as_deref(),
+        req.preferred_entry.as_deref(),
+        req.default_entry.as_deref(),
+        saved.as_deref(),
+        booted,
+    ) {
+        bli_pure::LastBooted::Keep => {}
+        bli_pure::LastBooted::Store => {
+            let _ = runtime::set_variable(
+                name,
+                LOADER_VENDOR,
+                VariableAttributes::NON_VOLATILE | VOLATILE,
+                &bli_pure::utf16_nul(booted),
+            );
+        }
+        bli_pure::LastBooted::Remove => {
+            let _ = runtime::delete_variable(name, LOADER_VENDOR);
+        }
+    }
 }
 
 /// Apply the OS's requests to the policy for this boot: the requested entry
@@ -95,24 +132,78 @@ pub(crate) fn apply_os_requests(
     use crate::trust_log::TrustEvent;
 
     let own: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    let aliases: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| match &e.kind {
+            crate::boot_types::EntryKind::Uki { aliases, .. } => aliases.clone(),
+            _ => Vec::new(),
+        })
+        .collect();
     let exhausted: Vec<bool> = entries
         .iter()
         .map(|e| {
             e.bls_filename
                 .as_deref()
                 .is_some_and(bli_pure::boot_count_exhausted)
+                || e.uki_tries_exhausted()
         })
         .collect();
-    let asked = req.one_shot_entry.is_some()
+    let asked = req.system_failure_entry.is_some()
+        || req.one_shot_entry.is_some()
         || req.preferred_entry.is_some()
         || req.default_entry.is_some();
+    let resolve = |request: &Option<String>| match request.as_deref() {
+        Some(name) if name.eq_ignore_ascii_case(bli_pure::SAVED_ENTRY) => req.last_booted.clone(),
+        other => other.map(String::from),
+    };
+    let refused: Vec<bool> = entries.iter().map(|e| e.needs_addon).collect();
+    // A request that names only a refused entry falls through to the next one,
+    // and in the end to the normal choice; the log says why.
+    for (by, request) in [
+        (PickedBy::SystemFailure, &req.system_failure_entry),
+        (PickedBy::OneShot, &req.one_shot_entry),
+        (PickedBy::Preferred, &req.preferred_entry),
+        (PickedBy::Default, &req.default_entry),
+    ] {
+        let name = resolve(request);
+        let named = |refused: &[bool]| {
+            let name = name.as_deref();
+            let aside = SetAside {
+                refused,
+                ..SetAside::default()
+            };
+            let requests = bli_pure::Requests {
+                one_shot: name,
+                ..bli_pure::Requests::default()
+            };
+            bli_pure::pick_entry(ids, &own, &aliases, aside, requests)
+        };
+        if let (Some((idx, _)), None) = (named(&[]), named(&refused)) {
+            trust_log.record(
+                TrustEvent::new("bli_entry_request_refused")
+                    .with_path(&ids[idx])
+                    .with_note(&format!("variable={} reason=needs_addon", by.variable())),
+            );
+        }
+    }
+    let system_failure = resolve(&req.system_failure_entry);
+    let one_shot = resolve(&req.one_shot_entry);
+    let preferred = resolve(&req.preferred_entry);
+    let default = resolve(&req.default_entry);
     match bli_pure::pick_entry(
         ids,
         &own,
-        &exhausted,
-        req.one_shot_entry.as_deref(),
-        req.preferred_entry.as_deref(),
-        req.default_entry.as_deref(),
+        &aliases,
+        SetAside {
+            exhausted: &exhausted,
+            refused: &refused,
+        },
+        bli_pure::Requests {
+            system_failure: system_failure.as_deref(),
+            one_shot: one_shot.as_deref(),
+            preferred: preferred.as_deref(),
+            default: default.as_deref(),
+        },
     ) {
         Some((idx, by)) => {
             policy.default_entry = Some(entries[idx].id.clone());
@@ -130,7 +221,8 @@ pub(crate) fn apply_os_requests(
         None if asked => {
             trust_log.record(
                 TrustEvent::new("bli_entry_request_unmatched").with_note(&format!(
-                    "one_shot={} preferred={} default={}",
+                    "sysfail={} one_shot={} preferred={} default={}",
+                    req.system_failure_entry.as_deref().unwrap_or("-"),
                     req.one_shot_entry.as_deref().unwrap_or("-"),
                     req.preferred_entry.as_deref().unwrap_or("-"),
                     req.default_entry.as_deref().unwrap_or("-"),
@@ -154,6 +246,24 @@ pub(crate) fn apply_os_requests(
     policy
 }
 
+/// Measure SMBIOS into PCR 1 and say so in `LoaderPcrSMBIOS`, unless an
+/// earlier loader already did: extending PCR 1 twice would change its value.
+/// `systemd-stub` looks for the variable too. Returns whether it's measured.
+pub(crate) fn measure_smbios(tpm: &crate::tpm::TpmContext) -> bool {
+    let name = cstr16!("LoaderPcrSMBIOS");
+    if read_string(name).is_some() {
+        return true;
+    }
+    let Some(table) = crate::smbios::structure_table() else {
+        return false;
+    };
+    let measured = tpm.measure_smbios(table);
+    if measured {
+        set_volatile(name, &bli_pure::utf16_nul("1"));
+    }
+    measured
+}
+
 /// `LoaderEntries`: every entry identifier, in menu order.
 pub(crate) fn publish_entries(ids: &[String]) {
     if ids.is_empty() {
@@ -166,10 +276,21 @@ pub(crate) fn publish_entries(ids: &[String]) {
 }
 
 /// The variables that describe LamBoot and the machine for this boot.
-pub(crate) fn publish_boot_info(esp_partition_guid: Option<uefi::Guid>, tpm_active_banks: u32) {
+pub(crate) fn publish_boot_info(
+    esp_partition_guid: Option<uefi::Guid>,
+    tpm_active_banks: u32,
+    smbios_measured: bool,
+) {
+    let layout = crate::firmware_report::keyboard_language();
+    if let Some(ref language) = layout {
+        set_volatile(
+            cstr16!("LoaderKeyboardLayout"),
+            &bli_pure::utf16_nul(language),
+        );
+    }
     set_volatile(
         cstr16!("LoaderFeatures"),
-        &bli_pure::LAMBOOT_FEATURES.to_le_bytes(),
+        &bli_pure::features(layout.is_some(), smbios_measured).to_le_bytes(),
     );
     if let Some(guid) = esp_partition_guid {
         // systemd mounts this ESP at /boot (when empty) and gpt-auto

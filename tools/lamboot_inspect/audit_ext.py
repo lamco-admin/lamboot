@@ -25,8 +25,10 @@ from typing import Optional
 
 from . import diagnose as diag
 from . import envelope as env_mod
+from . import pathstate
 from . import registry as registry_mod
 from . import trust_log as tl
+from .dump import write_private_file
 
 HISTORY_REL = "loader/lamboot/history"
 # Where lamboot-trust-rotate moves older boots once the log on the ESP is long.
@@ -34,9 +36,28 @@ ARCHIVE_DIR = pathlib.Path("/var/log/lamboot")
 
 
 def _esp_root(resolve_default) -> "Optional[pathlib.Path]":
-    p = resolve_default("trust_log", None)
-    # ESP/loader/boot-trust.log -> ESP
-    return p.parent.parent if p else None
+    from . import artefacts
+
+    return artefacts.find_esp().root
+
+
+def _blocked(args, resolve_default, explicit: Optional[str] = None) -> "Optional[int]":
+    """Exit 7 when the trust log is there and this user can't read it, else None."""
+    from . import artefacts
+    from .cli import _requires_root
+
+    loc = artefacts.locate("trust_log", explicit)
+    if loc.state != "unreadable" or resolve_default("trust_log", explicit) != loc.path:
+        return None
+    key = "esp" if loc.esp_blocked else "trust_log"
+    return _requires_root(args, [artefacts.finding_unreadable(key, loc.path)])
+
+
+def _requires_root_for(args, path: pathlib.Path) -> int:
+    from . import artefacts
+    from .cli import _requires_root
+
+    return _requires_root(args, [artefacts.finding_unreadable("trust_log", path)])
 
 
 def _verdict(result: tl.ParseResult) -> str:
@@ -58,7 +79,7 @@ def _history_logs(resolve_default, explicit: Optional[str]) -> "list[pathlib.Pat
     if base is None:
         esp = _esp_root(resolve_default)
         base = (esp / HISTORY_REL) if esp else None
-    if base is None or not base.is_dir():
+    if base is None or not pathstate.probe_dir(base):
         return []
     return sorted(base.glob("boot-trust.*.log"))
 
@@ -68,6 +89,10 @@ def _history_logs(resolve_default, explicit: Optional[str]) -> "list[pathlib.Pat
 def run_history(args, resolve_default, emit, io_error) -> int:
     from .cli import EXIT_OK
 
+    if not getattr(args, "path", None):
+        blocked = _blocked(args, resolve_default)
+        if blocked is not None:
+            return blocked
     logs = _history_logs(resolve_default, getattr(args, "path", None))
     if getattr(args, "limit", None):
         logs = logs[-args.limit:]
@@ -83,9 +108,9 @@ def run_history(args, resolve_default, emit, io_error) -> int:
     # first, and then in the trust log itself. Not when a directory was named
     # with -p, which asks for that directory and nothing else.
     if not rows and not getattr(args, "path", None):
-        sources = sorted(_archive_dir().glob("boot-trust.*.log")) if _archive_dir().is_dir() else []
+        sources = sorted(_archive_dir().glob("boot-trust.*.log")) if pathstate.probe_dir(_archive_dir()) else []
         main_log = resolve_default("trust_log", None)
-        if main_log is not None and main_log.exists():
+        if main_log is not None and pathstate.probe(main_log):
             sources.append(main_log)
         for src in sources:
             try:
@@ -131,6 +156,10 @@ def _loaded(result: tl.ParseResult) -> "Optional[tl.TrustEvent]":
 def run_diff(args, resolve_default, emit, io_error) -> int:
     from .cli import EXIT_OK, EXIT_PARTIAL
 
+    if not (getattr(args, "from_", None) and getattr(args, "to", None)):
+        blocked = _blocked(args, resolve_default)
+        if blocked is not None:
+            return blocked
     cur = resolve_default("trust_log", None)
     history = _history_logs(resolve_default, None)
 
@@ -140,9 +169,12 @@ def run_diff(args, resolve_default, emit, io_error) -> int:
     else:
         from_path = history[-1] if history else None
 
-    if from_path is None or not pathlib.Path(from_path).exists():
+    for named in (from_path, to_path):
+        if named is not None and pathstate.probe(pathlib.Path(named)) is None:
+            return _requires_root_for(args, pathlib.Path(named))
+    if from_path is None or not pathstate.probe(pathlib.Path(from_path)):
         return io_error(args, "no baseline boot to diff against (need retained history or --from)")
-    if to_path is None or not to_path.exists():
+    if to_path is None or not pathstate.probe(to_path):
         return io_error(args, f"comparison boot not found ({to_path})")
 
     a = tl.parse(from_path)
@@ -209,10 +241,18 @@ _PCR = re.compile(r"pcr=(\d+)")
 def run_attest(args, resolve_default, emit, io_error) -> int:
     from .cli import EXIT_OK
 
+    blocked = _blocked(args, resolve_default, getattr(args, "path", None))
+    if blocked is not None:
+        return blocked
     path = resolve_default("trust_log", getattr(args, "path", None))
-    if path is None or not path.exists():
+    if path is not None and pathstate.probe(path) is None:
+        return _requires_root_for(args, path)
+    if path is None or not pathstate.probe(path):
         return io_error(args, f"trust log not found (tried {path or 'ESP auto-detect'})")
-    r = tl.parse(path)
+    try:
+        r = tl.parse(path).last_boot()
+    except OSError as e:
+        return io_error(args, f"cannot read trust log {path}: {e}")
     loaded = _loaded(r)
     bs = r.by_event("boot_start")
     measured = []
@@ -234,7 +274,7 @@ def run_attest(args, resolve_default, emit, io_error) -> int:
 
     if getattr(args, "out", None):
         try:
-            pathlib.Path(args.out).write_text(json.dumps(attestation, indent=2) + "\n")
+            write_private_file(pathlib.Path(args.out), (json.dumps(attestation, indent=2) + "\n").encode(), replace=True)
         except OSError as e:
             return io_error(args, f"cannot write {args.out}: {e}")
 
@@ -262,8 +302,8 @@ for _sc in (
               "--limit N:Show at most N past boots"),
         examples=("lamboot-inspect history", "lamboot-inspect history --limit 5 --json"),
         notes="Read-only. Each retained boot gets a clean/warnings/problems verdict via the diagnose rules.",
-        see_also=("diff", "diagnose"), doc_url="https://github.com/lamco-admin/lamboot-tools",
-        maturity="draft"),
+        see_also=("diff", "diagnose"), doc_url=registry_mod.DOC_URL,
+        maturity="experimental"),
     registry_mod.Subcommand(
         name="diff", category="Diagnostics",
         summary="Compare two boots and flag regressions (trust, kernel, preflight)",
@@ -272,8 +312,8 @@ for _sc in (
               "--to BOOT:Comparison boot log (default: current boot-trust.log)"),
         examples=("lamboot-inspect diff", "lamboot-inspect diff --json"),
         notes="Flags: verified_via downgrade (e.g. shim_mok -> degraded_trust_sb_off), changed kernel sha256, new preflight issues. Read-only.",
-        see_also=("history", "diagnose"), doc_url="https://github.com/lamco-admin/lamboot-tools",
-        maturity="draft"),
+        see_also=("history", "diagnose"), doc_url=registry_mod.DOC_URL,
+        maturity="experimental"),
     registry_mod.Subcommand(
         name="attest", category="Diagnostics",
         summary="Surface measured-boot state and export a boot attestation",
@@ -281,7 +321,7 @@ for _sc in (
         args=("--out FILE:Write the attestation document (boot identity + sha + PCRs) to FILE",),
         examples=("lamboot-inspect attest", "lamboot-inspect attest --out /tmp/boot.attest.json"),
         notes="Reads kernel_measured/cmdline_measured PCR events; reports measured boot unavailable on TPM-less systems. Read-only.",
-        see_also=("diagnose", "verify"), doc_url="https://github.com/lamco-admin/lamboot-tools",
-        maturity="draft"),
+        see_also=("diagnose", "verify"), doc_url=registry_mod.DOC_URL,
+        maturity="experimental"),
 ):
     registry_mod.register(_sc)

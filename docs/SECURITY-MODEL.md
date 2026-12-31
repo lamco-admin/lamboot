@@ -1,22 +1,15 @@
 # LamBoot Security Model
 
 **Audience:** system administrators, security engineers, auditors evaluating LamBoot's threat model.
-**Version:** 0.17.0 (native FS readers shipped in v0.16.0)
-**Last updated:** 2026-10-19
-
-> **Authoritative reference:** The formal trust-chain spec is
-> [`docs/specs/SPEC-NATIVE-TRUST-CHAIN.md`](specs/SPEC-NATIVE-TRUST-CHAIN.md)
-> (SDS-4). That document governs every security claim LamBoot makes
-> publicly. When a statement here differs from the SDS, the SDS wins.
-> Any user-facing security claim must appear in SDS-4's §8.1
-> permitted-claims appendix first, backed by a code path.
+**Version:** 0.18.0
+**Last updated:** 2026-12-30
 
 This document is LamBoot's honest, plain-language statement of what its security features protect against and what they don't. We write it this way because most bootloaders don't — and we think the Linux boot security ecosystem has accumulated enough unstated gaps that users deserve a clear map.
 
 ## The native boot path (shipped since v0.9.0)
 
-The native boot path (SDS-2 ext4/ext2 backend + SDS-3 native PE loader +
-SDS-4 trust chain) resolves the older shim-15.8 `ShimLock`-uninstall
+The native boot path (LamBoot's own file system readers and PE loader)
+resolves the older shim-15.8 `ShimLock`-uninstall
 failure by structurally bypassing it: LamBoot calls `ShimLock::Verify`
 once on the kernel bytes, then loads the kernel via its own PE loader.
 `BS->LoadImage` is never invoked for the kernel. Since v0.16.1 that PE
@@ -32,7 +25,7 @@ ext4 and ext2 `/boot` under Secure Boot with shim+MOK.
 
 Under the default policy on Fedora ext4 `/boot` with shim in the
 chain, the `image_verified` + `image_loaded_native` event pair carries
-the same SHA-256 (SDS-4 §6.4 invariant, checked at load time: On a
+the same SHA-256 (checked at load time: On a
 mismatch LamBoot records `image_load_failed` and returns to the menu
 without running the image). An auditor reading the trust log can confirm the kernel
 byte stream that was verified is the byte stream that ran.
@@ -109,7 +102,7 @@ These gaps are inherited from the Linux SB ecosystem. LamBoot doesn't close them
 
 ### 3.1 Kernel binary swap
 
-On traditional BLS deployments where the BLS config points to `/boot/vmlinuz-X.Y` on a root partition, an attacker with offline disk access can swap the kernel. On the native path, LamBoot reads the kernel bytes via its own filesystem backend and runs `ShimLock::Verify` on them before loading — the verdict is recorded as `image_verified` with the bytes' SHA-256, and `image_loaded_native` carries the same digest (the SDS-4 §6.4 invariant). A swap is therefore detectable in the trust log. But ShimLock has documented issues with some Canonical-signed Ubuntu kernels (PE-gap handling differences), and even when it accepts them, SBAT revocation isn't enforceable because Linux kernels don't carry `.sbat` sections.
+On traditional BLS deployments where the BLS config points to `/boot/vmlinuz-X.Y` on a root partition, an attacker with offline disk access can swap the kernel. On the native path, LamBoot reads the kernel bytes via its own filesystem backend and runs `ShimLock::Verify` on them before loading — the verdict is recorded as `image_verified` with the bytes' SHA-256, and `image_loaded_native` carries the same digest. A swap is therefore detectable in the trust log. But ShimLock has documented issues with some Canonical-signed Ubuntu kernels (PE-gap handling differences), and even when it accepts them, SBAT revocation isn't enforceable because Linux kernels don't carry `.sbat` sections.
 
 GRUB "solves" this by skipping kernel verification entirely. LamBoot doesn't silently skip — it attempts verification and surfaces the outcome in the trust log. In practice this means a Canonical-signed Ubuntu kernel may fail to verify under LamBoot where GRUB would silently load it. We think the honest, recorded outcome is better than silent acceptance, but we acknowledge the UX friction.
 
@@ -150,7 +143,9 @@ UEFI Secure Boot starts at DXE. SEC and PEI phases execute before any SB check. 
 
 ### 3.4 Kernel command-line injection
 
-BLS entries and most bootloaders allow editing the kernel command line at the menu (GRUB's `e`, sd-boot's cmdline editing). This bypasses the signed cmdline that UKIs provide. LamBoot does NOT allow command-line editing in the menu — it uses the BLS `options` field as-is. This is a quiet hardening vs GRUB default behavior.
+A BLS entry is an unsigned file, so whoever can write to the ESP can give a signed kernel any command line. A UKI's own line is covered by its signature.
+
+Most bootloaders also let a person at the keyboard edit the line. LamBoot has such an editor (`e` in the menu) since 0.18, but by default only with Secure Boot off; `[menu] editor = "off"` removes it, and `"always"` offers it under Secure Boot too, except for UKIs. An edited line is measured into PCR 12 and recorded as `cmdline_edited`. The [Security Guide](SECURITY-GUIDE.md#the-command-line-editor) says when that matters.
 
 ### 3.5 Kernel-module compromise
 
@@ -165,7 +160,7 @@ Once Linux is running, kernel modules can be loaded. Modules are signed separate
 | **1: SB disabled** | None | Nothing — runs anything | User-chosen trust model |
 | **2: Firmware db (manual enrollment)** | User's key in firmware db | LamBoot + drivers + UKIs via firmware SB | Kernel handoff gaps per §3.1-3.4 |
 | **3: Shim + MOK** | Microsoft-signed shim + user-enrolled MOK | LamBoot via shim chain, drivers via Path F, UKIs via ShimLock | Same §3 gaps + ShimLock edge cases for some distro kernels |
-| **4: Custom OVMF VARS (Proxmox zero-touch)** | User's key pre-enrolled in firmware db of VM | LamBoot + drivers + UKIs via firmware SB | Same §3 gaps; need Canonical/distro CA also in VARS for BLS distro kernels |
+| **4: Custom OVMF VARS (Proxmox zero-touch)** | User's key pre-enrolled in firmware db of VM | LamBoot + drivers + UKIs via firmware SB | Same §3 gaps. A distribution's kernel is verified by shim against the guest's own shim and MOK keys, so shim stays in the chain |
 
 UKIs in all configs: full signature coverage of kernel + initrd + cmdline.
 
@@ -173,10 +168,10 @@ UKIs in all configs: full signature coverage of kernel + initrd + cmdline.
 
 ## 5. Trust-evidence log
 
-LamBoot writes `\loader\boot-trust.log` on the ESP recording every trust decision. Format: JSON Lines, UTF-8. One event per line. Sample:
+LamBoot writes `\loader\boot-trust.log` on the ESP recording every trust decision. On a few machines whose firmware needs it, the file is `\EFI\LamBoot\reports\trust.log` instead, and on an ESP that's a RAID1 mirror there's none. Format: JSON Lines, UTF-8. One event per line. Sample:
 
 ```json
-{"seq":0,"event":"boot_start","note":"version=0.16.5 arch=x86_64 sb=ActiveWithShim crash_counter=0"}
+{"seq":0,"event":"boot_start","note":"version=0.18.0 arch=x86_64 sb=ActiveWithShim crash_counter=0"}
 {"seq":1,"event":"image_verified","path":"\\vmlinuz-6.12.90","sha256":"5af22ccd…","verified_via":"shim_mok","status":"SUCCESS"}
 {"seq":2,"event":"image_loaded_native","path":"\\vmlinuz-6.12.90","sha256":"5af22ccd…","verified_via":"shim_mok","status":"SUCCESS","note":"backend=ext4-view loader=native_pe_loader wx=applied"}
 ```
@@ -207,14 +202,14 @@ The log is appended to and holds every boot, each beginning with a `boot_start` 
 | Field | Meaning |
 |---|---|
 | `seq` | Monotonic sequence within a boot |
-| `event` | `boot_start` / `image_verified` / `image_loaded_native` / `legacy_loadimage_used` / `boot_attempt` / `driver_loaded` / `driver_rejected` (and others) |
+| `event` | `boot_start` / `image_verified` / `image_loaded_native` / `legacy_loadimage_used` / `boot_attempt` / `legacy_driver_loaded` / `legacy_driver_rejected` (and others) |
 | `path` | File path, or menu entry name for `boot_attempt` |
 | `size` | Bytes (0 when not applicable) |
 | `sha256` | Hex digest (empty when not captured) |
-| `verified_via` | `shim_mok` / `degraded_trust_sb_direct` / `degraded_trust_sb_off` / `shim_rejected` / `native_pe_loader` / `firmware_loadimage` (the stable SDS-4 vocabulary) |
-| `status` | On `image_verified`: `SUCCESS` **only** when a signature was actually validated (shim+MOK accepted); `SKIPPED` when Secure Boot is off (nothing to verify); `DEFERRED` when SB is on without shim and the firmware `db` check runs later on the firmware LoadImage path; `REJECTED` when ShimLock refused. Elsewhere: the EFI_STATUS name. A consumer keying on `status=SUCCESS` therefore sees only genuinely-verified loads, not degraded ones. |
+| `verified_via` | `shim_mok` / `firmware_db_fallback` / `degraded_trust_sb_direct` / `degraded_trust_sb_off` / `shim_rejected` / `native_pe_loader` / `firmware_loadimage` (stable). Driver events use `security_override` or `rejected` |
+| `status` | On `image_verified`: `SUCCESS` **only** when a signature was actually validated (shim+MOK accepted); `SKIPPED` when Secure Boot is off (nothing to verify); `DEFERRED` with `shim_mok` when shim 16 verifies a UKI as it loads it, and `DEFERRED` when SB is on without shim and the firmware `db` check runs later on the firmware LoadImage path; `REJECTED` when ShimLock refused. Elsewhere: the EFI_STATUS name. A consumer keying on `status=SUCCESS` therefore sees only genuinely-verified loads, not degraded ones. |
 | `note` | Free-form context |
-| `kernel_measured` / `cmdline_measured` | Emitted only when the TPM PCR was actually extended. If no TPM is present (or a TCG2 call fails) a `kernel_measurement_skipped` / `cmdline_measurement_skipped` event is recorded instead, so the log never implies a measurement that did not happen. A UKI's command line is never measured by LamBoot (`reason=uki_stub_measures_its_cmdline`): Its stub measures it. |
+| `kernel_measured` / `cmdline_measured` | Emitted only when the TPM PCR was actually extended. If no TPM is present (or a TCG2 call fails) a `kernel_measurement_skipped` / `cmdline_measurement_skipped` event is recorded instead, so the log never implies a measurement that did not happen. LamBoot measures a UKI's load options only when it passes some (`source=edited_line`, `entry_options` or `profile_selector`). Otherwise it records `reason=nothing_passed source=uki_cmdline_section`: The stub uses the image's `.cmdline`. |
 
 ---
 
@@ -222,7 +217,7 @@ The log is appended to and holds every boot, each beginning with a `boot_start` 
 
 See `SECURITY.md` at the repo root for CVE reporting procedures.
 
-If you believe you've found a bootloader-level vulnerability in LamBoot, contact [office@lamco.io](mailto:office@lamco.io) with GPG-encrypted details. We aim to acknowledge within 48 hours and coordinate disclosure.
+If you believe you've found a bootloader-level vulnerability in LamBoot, report it privately as `SECURITY.md` describes ([office@lamco.io](mailto:office@lamco.io)). We aim to acknowledge within 48 hours and coordinate disclosure.
 
 For issues in the underlying ecosystem (shim, GRUB, kernel, firmware), please report upstream to those projects — LamBoot can't fix them and we'd rather see them fixed for everyone.
 
@@ -233,7 +228,7 @@ For issues in the underlying ecosystem (shim, GRUB, kernel, firmware), please re
 | Gap | Closure path | Target |
 |---|---|---|
 | Native PE loader bypassing the ShimLock-uninstall failure | Own PE loader + once-per-boot `ShimLock::Verify` | ✅ shipped v0.9.0 |
-| Per-event trust evidence with matching verify/load SHA-256 | SDS-4 trust chain on `\loader\boot-trust.log` | ✅ shipped v0.9.0 |
+| Per-event trust evidence with matching verify/load SHA-256 | The trust log on `\loader\boot-trust.log` | ✅ shipped v0.9.0 |
 | Non-crypto-signed trust log | Signed JSON event stream | not yet scheduled |
 | BLS kernel not SBAT-verifiable | Ecosystem: wait for kernel `.sbat` or push UKIs | Ongoing |
 | initrd unsigned in BLS | UKI adoption by distros | Ongoing |

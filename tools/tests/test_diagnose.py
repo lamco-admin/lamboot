@@ -70,8 +70,11 @@ def test_json_schema_flag_exits_ok():
     assert json.loads(r.stdout)["title"] == "lamboot-tools JSON envelope"
 
 
-def test_dump_registry_is_bash_compatible():
-    r = run("--dump-registry")
+def test_dump_registry_is_json_and_records_is_bash_compatible():
+    j = run("--dump-registry")
+    assert j.returncode == 0
+    assert json.loads(j.stdout)["tool"] == "lamboot-inspect"
+    r = run("--dump-registry=records")
     assert r.returncode == 0
     assert "TOOL_NAME=lamboot-inspect" in r.stdout
     assert "---REGISTRY-BEGIN---" in r.stdout

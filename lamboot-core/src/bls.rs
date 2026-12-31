@@ -14,7 +14,7 @@
 //!     menu-system `BootEntry`, preserving `source_volume_index` and
 //!     `source_backend_tag` for downstream use.
 //!   * `decrement_boot_count` — renames the `.conf` file on FAT
-//!     (`entry+3-0.conf` → `entry+2-1.conf`) via `EspWriter`. Skips
+//!     (`entry+3.conf` → `entry+2-1.conf`) via `EspWriter`. Skips
 //!     silently on non-FAT backends; SDS-5 PR-3 wires the
 //!     `boot_counter_skipped_ro` event.
 
@@ -27,11 +27,13 @@ use alloc::{format, string::String, vec::Vec};
 pub(crate) use crate::bls_parse::{version_compare, BlsEntry};
 use crate::{
     bls_parse::{
-        bls_sort_compare, count_digits_in_filename, has_extension_ignore_case,
-        is_native_architecture,
+        bls_sort_compare, bump_boot_counter, has_extension_ignore_case, is_native_architecture,
     },
     boot_types::{BootEntry, EntryKind, Icon},
+    btrfs_root_pure::{Subvolume, ROOT_SUBVOLUME_NAMES},
+    default_pick_pure::KernelFacts,
     fs::Volume,
+    lvm_label_probe_pure::root_logical_volume,
     policy::Policy,
     trust_log::{TrustEvent, TrustLog},
 };
@@ -56,28 +58,24 @@ pub(crate) fn to_boot_entry(entry: &BlsEntry) -> BootEntry {
             kernel_path: linux_path.clone(),
             initrd_paths: entry.cleaned_initrd(),
             options: entry.combined_options(),
+            found_in: entry.found_in.clone(),
+            pinned: None,
         }
     } else {
-        // Should not reach here due to parse-time validation.
-        return BootEntry {
-            id: entry.id.clone(),
-            name,
-            kind: EntryKind::Chainload {
-                path: String::new(),
-            },
-            icon: Icon::Linux,
-            bls_filename: None,
-            preflight: None,
-            source_volume_index: entry.source_volume_index,
-            source_backend_tag: entry.source_backend_tag,
-        };
+        // A `uki` entry: discovery puts the kind in once it has read the image.
+        EntryKind::Chainload {
+            path: String::new(),
+        }
     };
 
     BootEntry {
         id: format!("bls-{}", entry.id),
         name,
+        listed: String::new(),
+        needs_addon: entry.needs_addon(),
         kind,
         icon: Icon::Linux,
+        kernel: KernelFacts::from_bls(entry),
         bls_filename: Some(entry.filename.clone()),
         preflight: None,
         source_volume_index: entry.source_volume_index,
@@ -103,7 +101,53 @@ pub(crate) fn scan_volume_for_bls(
     policy: &Policy,
     trust_log: &mut TrustLog,
 ) -> Vec<BlsEntry> {
-    let entries_dir = "/loader/entries";
+    scan_directory(volume, "/loader/entries", volume_index, policy, trust_log)
+}
+
+/// The entries a btrfs root keeps in its own `/boot/loader/entries`: In the
+/// default subvolume and in those distributions install the root into. Only
+/// kernels are taken from them, as nothing else is read from a subvolume.
+pub(crate) fn scan_root_subvolumes(
+    volume: &mut Volume,
+    volume_index: usize,
+    policy: &Policy,
+    trust_log: &mut TrustLog,
+) -> Vec<BlsEntry> {
+    const DIRECTORY: &str = "/boot/loader/entries";
+    let Some(default) = volume.subvolume_id() else {
+        return Vec::new();
+    };
+    let mut entries = scan_directory(volume, DIRECTORY, volume_index, policy, trust_log);
+    for name in ROOT_SUBVOLUME_NAMES {
+        let Some(subvolume) = Subvolume::from_path(name) else {
+            continue;
+        };
+        let Some(view) = volume.view(&subvolume) else {
+            continue;
+        };
+        if view.subvolume_id() == Some(default) {
+            continue;
+        }
+        let found = scan_directory(view, DIRECTORY, volume_index, policy, trust_log);
+        entries.extend(found.into_iter().map(|mut entry| {
+            entry.found_in = Some(subvolume.clone());
+            entry
+        }));
+    }
+    entries.retain(|entry| entry.linux.is_some());
+    entries
+}
+
+/// Each name costs a parse of the volume group's metadata.
+const MAX_NAMED_VOLUMES: usize = 8;
+
+fn scan_directory(
+    volume: &mut Volume,
+    entries_dir: &str,
+    volume_index: usize,
+    policy: &Policy,
+    trust_log: &mut TrustLog,
+) -> Vec<BlsEntry> {
     let backend_tag = volume.backend_tag();
 
     // `/loader/entries/` not present on this volume — silent: most
@@ -158,7 +202,7 @@ pub(crate) fn scan_volume_for_bls(
                 }
 
                 // Check policy allowlist/denylist.
-                if let Some(ref linux_path) = entry.linux {
+                if let Some(linux_path) = entry.linux.as_ref().or(entry.uki.as_ref()) {
                     if !policy.allowed(linux_path) {
                         continue;
                     }
@@ -184,13 +228,20 @@ pub(crate) fn scan_volume_for_bls(
 
                 entries.push(entry);
             }
+            None if BlsEntry::is_remote_only(&content) => {
+                trust_log.record(
+                    TrustEvent::new("bls_entry_unsupported")
+                        .with_path(&path)
+                        .with_note("key=uki-url"),
+                );
+            }
             None => {
                 trust_log.record(
                     TrustEvent::new("bls_entry_invalid")
                         .with_path(&path)
                         .with_note(&format!(
                             "volume_index={volume_index} backend={backend_tag} \
-                             parse=missing_linux_or_efi"
+                             parse=no_single_linux_efi_or_uki"
                         )),
                 );
             }
@@ -225,42 +276,45 @@ impl BlsEntry {
     }
 }
 
-/// Decrement the boot counter for a BLS entry.
-/// Renames the .conf file on the FAT filesystem: +3 → +2-1, +2-1 → +1-2, etc.
-/// Returns the new filename and sets the LoaderBootCountPath EFI variable.
+/// Take one try off a UKI's file name (`x+3.efi` to `x+2-1.efi`, per UAPI.1)
+/// and publish the new path in `LoaderBootCountPath` for systemd-bless-boot.
+/// Returns the UKI's new path. The rename is a `SetInfo` on the file, not a
+/// copy: a UKI is tens of megabytes. A volume that refuses it, or a file
+/// marked read-only (systemd-boot's "don't count this entry"), leaves the
+/// file as it was and the boot goes on.
+pub(crate) fn decrement_uki_boot_count(esp: &mut crate::fs::Volume, path: &str) -> Option<String> {
+    let name_at = path.rfind(['/', '\\'])? + 1;
+    let (dir, filename) = path.split_at(name_at);
+    let Ok(dir_path) = crate::fs_backend::PathBuf::from_str(dir.trim_end_matches(['/', '\\']))
+    else {
+        log::warn!("decrement_uki_boot_count: directory path canonicalization failed");
+        return None;
+    };
+    let Some(mut writer) = crate::fs_writer::EspWriter::new(esp) else {
+        log::warn!("decrement_uki_boot_count skipped: the volume is not FAT");
+        return None;
+    };
+    let new_filename = bump_boot_counter(filename, |old, new| {
+        writer
+            .rename_in_place(dir_path.as_path(), old, new)
+            .inspect_err(|e| log::warn!("Failed to rename {old} → {new}: {e}"))
+    })?;
+    log::info!("Boot count: {filename} → {new_filename}");
+    let new_path = format!("{dir}{new_filename}");
+    let _ = crate::health::set_boot_count_path(&new_path.replace('/', "\\"));
+    Some(new_path)
+}
+
+/// Take one try off a BLS entry's file name (`+3` to `+2-1`, per UAPI.1) and
+/// publish the new path in `LoaderBootCountPath` for systemd-bless-boot.
+/// A rename the volume refuses leaves the entry as it was and the boot goes on.
 pub(crate) fn decrement_boot_count(
     esp: &mut crate::fs::Volume,
     entry: &BlsEntry,
 ) -> Option<String> {
-    let tries_left = entry.tries_left?;
-    if tries_left == 0 {
-        return None; // Already bad, nothing to decrement.
-    }
+    entry.tries_left.filter(|&left| left > 0)?;
 
-    let tries_done = entry.tries_done.unwrap_or(0);
-    let new_left = tries_left - 1;
-    let new_done = tries_done.saturating_add(1);
-
-    // Preserve digit width for padding (e.g., +03 stays 2 digits).
-    let left_width = count_digits_in_filename(&entry.filename, '+');
-    let done_width = count_digits_in_filename(&entry.filename, '-');
-
-    let new_suffix = if done_width > 0 {
-        format!(
-            "+{:0>width_l$}-{:0>width_d$}",
-            new_left,
-            new_done,
-            width_l = left_width.max(1),
-            width_d = done_width.max(1)
-        )
-    } else {
-        format!("+{:0>width$}", new_left, width = left_width.max(1))
-    };
-
-    let new_filename = format!("{}{}.conf", entry.id, new_suffix);
-
-    let entries_dir_str = "/loader/entries";
-    let Ok(entries_dir) = crate::fs_backend::PathBuf::from_str(entries_dir_str) else {
+    let Ok(entries_dir) = crate::fs_backend::PathBuf::from_str("/loader/entries") else {
         log::warn!("decrement_boot_count: entries_dir path canonicalization failed");
         return None;
     };
@@ -271,24 +325,44 @@ pub(crate) fn decrement_boot_count(
         );
         return None;
     };
-    match writer.rename(entries_dir.as_path(), &entry.filename, &new_filename) {
-        Ok(()) => {
-            log::info!("Boot count: {} → {}", entry.filename, new_filename);
-            // Set LoaderBootCountPath for systemd-bless-boot compatibility.
-            // Keep the backslash form since the variable is consumed by
-            // systemd-bless-boot, which expects UEFI-style paths.
-            let boot_count_path = format!("\\loader\\entries\\{new_filename}");
-            let _ = crate::health::set_boot_count_path(&boot_count_path);
-            Some(new_filename)
+    let new_filename = bump_boot_counter(&entry.filename, |old, new| {
+        writer
+            .rename_in_place(entries_dir.as_path(), old, new)
+            .inspect_err(|e| log::warn!("Failed to rename {old} → {new}: {e}"))
+    })?;
+    log::info!("Boot count: {} → {}", entry.filename, new_filename);
+    // The variable is read by systemd-bless-boot, which expects UEFI-style paths.
+    let boot_count_path = format!("\\loader\\entries\\{new_filename}");
+    let _ = crate::health::set_boot_count_path(&boot_count_path);
+    Some(new_filename)
+}
+
+/// The logical volumes the entries on `volume` name by path as their root, so
+/// that volumes of any name are opened. Only the ESP is asked: A volume is never
+/// opened because of something written on another volume, which on a
+/// hypervisor host can be a guest's disk.
+pub(crate) fn root_logical_volumes(volume: &mut Volume) -> Vec<(String, String)> {
+    let mut named = Vec::new();
+    let Ok(filenames) = volume.read_dir_str("/loader/entries") else {
+        return named;
+    };
+    for filename in &filenames {
+        if named.len() == MAX_NAMED_VOLUMES {
+            break;
         }
-        Err(e) => {
-            log::warn!(
-                "Failed to rename {} → {}: {}",
-                entry.filename,
-                new_filename,
-                e
-            );
-            None
+        if !has_extension_ignore_case(filename, "conf") || filename.starts_with('.') {
+            continue;
+        }
+        let root = volume
+            .read_to_string_str(&format!("/loader/entries/{filename}"))
+            .ok()
+            .and_then(|content| BlsEntry::parse(filename, &content))
+            .and_then(|entry| root_logical_volume(&entry.combined_options()));
+        if let Some(root) = root {
+            if !named.contains(&root) {
+                named.push(root);
+            }
         }
     }
+    named
 }

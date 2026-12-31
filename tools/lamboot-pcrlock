@@ -1,0 +1,993 @@
+#!/bin/bash
+# lamboot-pcrlock: Write systemd-pcrlock component files for LamBoot's measurements.
+#
+# LamBoot extends PCR 4 (its own image, the kernel), PCR 5 (policy.toml,
+# modules/manifest.toml, the selected BLS entry) and PCR 12 (the command
+# line of a BLS kernel, and whatever it passes a UKI). systemd-pcrlock drops a PCR from a policy when the event log holds
+# events no component describes, so without these files a policy built on a
+# LamBoot machine covers none of the three. This tool writes the files.
+#
+# Usage:
+#   lamboot-pcrlock [OPTIONS] generate        rebuild every component
+#   lamboot-pcrlock [OPTIONS] add ENTRY       describe one BLS entry
+#   lamboot-pcrlock [OPTIONS] remove ENTRY    retire one BLS entry's variants
+#   lamboot-pcrlock [OPTIONS] status          what's described and what's not
+#   lamboot-pcrlock [OPTIONS] make-policy     refresh an existing policy only
+#   lamboot-pcrlock [OPTIONS] clean           remove every file this tool owns
+#
+# Options: --root DIR, --esp DIR, --dry-run, --json, --quiet, --no-policy,
+#          --now (remove: drop the variants at once), --protocol-version
+#
+# Exit codes follow the installer protocol: 0 ok, 1 error, 2 partial,
+# 3 nothing to do, 6 not applicable (no LamBoot on the ESP), 7 prerequisite
+# missing (no systemd-pcrlock).
+
+set -uo pipefail
+
+readonly TOOL="lamboot-pcrlock"
+readonly PROTOCOL_VERSION=1
+readonly MANIFEST_NAME="lamboot-pcrlock.manifest"
+readonly RETIRED_NAME="lamboot-pcrlock.retired"
+# PCRs a refresh lost, to ask for again.
+readonly WANTED_NAME="lamboot-pcrlock.wanted"
+
+# The directory names carry the NNN that orders each component against the
+# firmware's, within the one PCR it describes: 500-separator, then LamBoot's
+# image, driver loads and kernel (PCR 4); 600-gpt, then the config files and
+# the entry (PCR 5, before 700-action-efi-exit-boot-services); the command
+# line (PCR 12, no other component).
+readonly LOADER_DIR="610-lamboot-loader.pcrlock.d"
+readonly KERNEL_DIR="620-lamboot-kernel.pcrlock.d"
+readonly LOADER_CONF_DIR="645-lamboot-loader-conf.pcrlock.d"
+readonly POLICY_DIR="650-lamboot-policy.pcrlock.d"
+readonly MANIFEST_DIR="655-lamboot-manifest.pcrlock.d"
+readonly ENTRY_DIR="660-lamboot-entry.pcrlock.d"
+readonly CMDLINE_DIR="670-lamboot-cmdline.pcrlock.d"
+
+# systemd up to 262 builds a policy from at most eight alternatives per PCR
+# (systemd issue 41526); later releases nest PolicyOR and lift the cap. The
+# firmware's own components multiply the count: 500-separator has two
+# variants and so has 700-action-efi-exit-boot-services, and a PCR's
+# alternatives are the product of every component's variants.
+MAX_VARIANTS="${LAMBOOT_PCRLOCK_MAX_VARIANTS:-}"
+PCRLOCK_WELLKNOWN_DIR="${LAMBOOT_PCRLOCK_WELLKNOWN_DIR:-/usr/lib/pcrlock.d}"
+
+OPT_ROOT=""
+OPT_ESP=""
+OPT_DRY=0
+OPT_JSON=0
+OPT_QUIET=0
+OPT_NO_POLICY=0
+OPT_NOW=0
+
+ESP=""
+LOCKDIR=""
+POLICY_JSON=""
+PCRLOCK=""
+ARCH_SUFFIX=""
+
+WRITTEN=()
+REMOVED=()
+WARNINGS=()
+FAILED=0
+KEEP=()
+BOOT_DIGESTS=""
+# The entry `add` names. It comes right after the running one.
+ADDED_ENTRY=""
+
+say()  { [ "$OPT_QUIET" = 1 ] || [ "$OPT_JSON" = 1 ] || printf '%s\n' "$*"; }
+warn() { WARNINGS+=("$*"); [ "$OPT_JSON" = 1 ] || printf '%s: WARNING: %s\n' "$TOOL" "$*" >&2; }
+fail() { FAILED=$((FAILED + 1)); warn "$*"; }
+die()  { local rc="$1"; shift; if [ "$OPT_JSON" = 1 ]; then emit_json error "$*"; else printf '%s: ERROR: %s\n' "$TOOL" "$*" >&2; fi; exit "$rc"; }
+
+json_str() {
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"
+    printf '"%s"' "$s"
+}
+
+json_array() {
+    local first=1 item
+    printf '['
+    for item in "$@"; do
+        [ "$first" = 1 ] || printf ','
+        first=0
+        json_str "$item"
+    done
+    printf ']'
+}
+
+emit_json() {
+    local state="$1" detail="${2:-}"
+    printf '{"protocol_version":%s,"tool":"%s","command":%s,"state":%s,"detail":%s,"dry_run":%s,"written":%s,"removed":%s,"warnings":%s}\n' \
+        "$PROTOCOL_VERSION" "$TOOL" "$(json_str "${COMMAND:-}")" "$(json_str "$state")" "$(json_str "$detail")" \
+        "$([ "$OPT_DRY" = 1 ] && echo true || echo false)" \
+        "$(json_array ${WRITTEN[@]+"${WRITTEN[@]}"})" "$(json_array ${REMOVED[@]+"${REMOVED[@]}"})" "$(json_array ${WARNINGS[@]+"${WARNINGS[@]}"})"
+}
+
+usage() {
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+find_pcrlock_binary() {
+    local c
+    local d
+    for c in "${SYSTEMD_PCRLOCK:-}" "$(command -v systemd-pcrlock 2>/dev/null)"; do
+        [ -n "$c" ] && [ -x "$c" ] && { PCRLOCK="$c"; return 0; }
+    done
+    for d in ${LAMBOOT_PCRLOCK_LIBDIRS:-/usr/lib/systemd /lib/systemd}; do
+        [ -x "$d/systemd-pcrlock" ] && { PCRLOCK="$d/systemd-pcrlock"; return 0; }
+    done
+    return 1
+}
+
+find_esp() {
+    local base="${OPT_ROOT%/}" c
+    if [ -n "$OPT_ESP" ]; then
+        ESP="$OPT_ESP"
+        [ -d "$ESP" ] || die 1 "ESP path not found: $ESP"
+        return 0
+    fi
+    for c in "$base/boot/efi" "$base/efi" "$base/boot"; do
+        if [ -d "$c/EFI/LamBoot" ] || [ -d "$c/loader/entries" ]; then
+            ESP="$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+setup_paths() {
+    local base="${OPT_ROOT%/}"
+    local lib="${LAMBOOT_PCRLOCK_VARLIB:-$base/var/lib}"
+    LOCKDIR="$lib/pcrlock.d"
+    POLICY_JSON="$lib/systemd/pcrlock.json"
+    case "$(uname -m)" in
+        aarch64|arm64) ARCH_SUFFIX="aa64" ;;
+        *)             ARCH_SUFFIX="x64" ;;
+    esac
+}
+
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown; }
+
+# BLS entry id: the file name without .conf and without a boot-counting
+# suffix, which LamBoot rewrites on every boot without touching the contents.
+entry_id() {
+    local n="${1##*/}"
+    n="${n%.conf}"
+    n="${n%%+[0-9]*}"
+    printf '%s' "$n"
+}
+
+# The "options" lines the way LamBoot measures them: joined with a space,
+# split on whitespace, tokens starting with $ dropped, rejoined with one space.
+measured_cmdline() {
+    local file="$1" line key value out="" tok
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        case "$line" in
+            options[[:space:]]*) ;;
+            *) continue ;;
+        esac
+        key="${line%%[[:space:]]*}"
+        value="${line#"$key"}"
+        out="$out $value"
+    done < "$file"
+    local joined=""
+    for tok in $out; do
+        case "$tok" in \$*) continue ;; esac
+        joined="${joined:+$joined }$tok"
+    done
+    printf '%s' "$joined"
+}
+
+# A command line as LamBoot measures it into PCR 12: UTF-16LE with the NUL.
+lock_cmdline() {
+    local rel="$1" line="$2" nul="${3-1}" tmp="${TMPDIR:-/tmp}/lamboot-pcrlock-cmdline.$$" rc
+    { printf '%s' "$line"; [ "$nul" = 0 ] || printf '\0'; } | iconv -f UTF-8 -t UTF-16LE > "$tmp" 2>/dev/null \
+        || { rm -f "$tmp"; fail "$rel: can't convert the command line to UTF-16"; return 1; }
+    write_variant "$rel" lock-raw --pcr=12 "$tmp"
+    rc=$?
+    rm -f "$tmp"
+    return $rc
+}
+
+# A variant with no event: a boot that measures nothing there.
+write_empty_variant() {
+    local relpath="$1" dest="$LOCKDIR/$1"
+    KEEP+=("$relpath")
+    WRITTEN+=("$relpath")
+    [ "$OPT_DRY" = 1 ] && { say "(dry-run) would write $dest"; return 0; }
+    keep_booted "$relpath" /dev/null
+    mkdir -p "$(dirname "$dest")" && printf '{"records":[]}\n' > "$dest" || { fail "can't write $dest"; return 1; }
+    say "  wrote $relpath"
+}
+
+# LamBoot before 0.18 measured a .conf entry's command line without the NUL
+# and didn't measure loader.conf. Right after an update the running boot's log
+# is still in that form, and make-policy has to match it.
+booted_before_018() {
+    [ -z "$OPT_ROOT" ] || return 1
+    local var="${LAMBOOT_PCRLOCK_EFIVARS:-/sys/firmware/efi/efivars}/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    [ -r "$var" ] || return 1
+    local info
+    # Newer kernels don't let tail seek in a firmware variable.
+    info=$(cat -- "$var" | tail -c +5 | iconv -f UTF-16LE -t UTF-8 2>/dev/null | tr -d '\0')
+    case "$info" in
+        "LamBoot 0."[0-9]" "*|"LamBoot 0."[0-9]|"LamBoot 0."[0-9].*) return 0 ;;
+        "LamBoot 0.1"[0-7]|"LamBoot 0.1"[0-7][.\ -]*) return 0 ;;
+    esac
+    return 1
+}
+
+measured_boot_off() {
+    grep -q '^[[:space:]]*measured_boot[[:space:]]*=[[:space:]]*false' "$ESP/EFI/LamBoot/policy.toml" 2>/dev/null
+}
+
+uki_files() {
+    local dir f
+    for dir in "$ESP/EFI/Linux" "${OPT_ROOT%/}/boot/EFI/Linux"; do
+        for f in "$dir"/*.efi "$dir"/*.EFI; do
+            [ -f "$f" ] && printf '%s\n' "$f"
+        done
+    done
+}
+
+# A UKI started from its file: the image in PCR 4, and no entry text or
+# command line of LamBoot's.
+describe_uki_file() {
+    local file="$1" id
+    id="uki-$(entry_id "${file%.[eE][fF][iI]}")"
+    lock_uki "$KERNEL_DIR/$id.pcrlock" "$file" || return 1
+    write_empty_variant "$ENTRY_DIR/none.pcrlock"
+    write_empty_variant "$CMDLINE_DIR/none.pcrlock"
+}
+
+# A .conf entry that starts a UKI: its image, its text and, if it has options
+# or names a later profile, what LamBoot passes the image.
+describe_uki_entry() {
+    local file="$1" id="$2" uki_rel uki profile opts line=""
+    uki_rel=$(entry_value "$file" uki) || { warn "entry $id has no linux or uki line; not described"; return 1; }
+    uki_rel="${uki_rel//\\//}"
+    case "$uki_rel" in /*) ;; *) uki_rel="/$uki_rel" ;; esac
+    uki=$(resolve_kernel "$uki_rel") || { warn "entry $id: image $uki_rel not found; entry not described"; return 1; }
+    profile=$(entry_value "$file" profile) || profile=0
+    opts=$(entry_value "$file" options) || opts=""
+    [[ "$profile" =~ ^[0-9]+$ ]] || profile=0
+    [ "$profile" -gt 0 ] && line="@$profile${opts:+ $opts}" || line="$opts"
+    lock_uki "$KERNEL_DIR/$id.pcrlock" "$uki" || return 1
+    write_variant "$ENTRY_DIR/$id.pcrlock" lock-raw --pcr=5 "$file" || return 1
+    if [ -n "$line" ]; then
+        lock_cmdline "$CMDLINE_DIR/$id.pcrlock" "$line"
+    else
+        write_empty_variant "$CMDLINE_DIR/none.pcrlock"
+    fi
+}
+
+# BLS path of a kernel resolved against the places LamBoot reads it from.
+resolve_kernel() {
+    local rel="$1" base="${OPT_ROOT%/}" c
+    for c in "$base$rel" "$ESP$rel" "$base/boot$rel"; do
+        [ -f "$c" ] && { printf '%s' "$c"; return 0; }
+    done
+    return 1
+}
+
+entry_value() {
+    local file="$1" want="$2" line key
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        key="${line%%[[:space:]]*}"
+        [ "$key" = "$want" ] || continue
+        line="${line#"$key"}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        printf '%s' "${line%"${line##*[![:space:]]}"}"
+        return 0
+    done < "$file"
+    return 1
+}
+
+# The SHA-256 digests in a component file, which holds others beside them; the
+# event log shows these.
+digests_in() { grep -o '"digest"[[:space:]]*:[[:space:]]*"[0-9a-f]*"' "$1" 2>/dev/null | grep -o '"[0-9a-f]\{64\}"' | tr -d '"'; }
+
+# Whether this boot measured what the variant FILE describes, by the TPM's event
+# log. Without a log it may have, so the answer is yes.
+measured_this_boot() {
+    local digest
+    [ -z "$OPT_ROOT" ] || return 1
+    [ -n "$(digests_in "$1")" ] || return 1
+    [ -n "$BOOT_DIGESTS" ] || BOOT_DIGESTS=$("$PCRLOCK" log --json=short 2>/dev/null | grep -o '"[0-9a-f]\{64\}"' | tr -d '"' | LC_ALL=C sort -u)
+    [ -n "$BOOT_DIGESTS" ] || return 0
+    while IFS= read -r digest; do
+        grep -q -F -x -e "$digest" <<<"$BOOT_DIGESTS" || return 1
+    done < <(digests_in "$1")
+}
+
+# Before a variant is replaced: make-policy takes a PCR only when it knows each
+# event of the running boot, and drops it from the policy otherwise. So what
+# this boot measured stays beside the new one, as NAME.booted.pcrlock, until a
+# run after the next start.
+keep_booted() {
+    local rel="$1" new="$2" old="$LOCKDIR/$1" kept="$LOCKDIR/${1%.pcrlock}.booted.pcrlock"
+    [ -f "$old" ] && [ ! -f "$kept" ] || return 0
+    [ "$(digests_in "$old")" != "$(digests_in "$new")" ] && measured_this_boot "$old" || return 0
+    cp -f "$old" "$kept" && say "  kept ${rel##*/} as this boot measured it"
+}
+
+# Every booted variant that's still this boot's, and differs from its successor.
+keep_booted_variants() {
+    local f rel now
+    for f in "$LOCKDIR"/6[0-9][0-9]-lamboot-*.pcrlock.d/*.booted.pcrlock; do
+        [ -f "$f" ] || continue
+        rel="${f#"$LOCKDIR"/}"
+        now="$LOCKDIR/${rel%.booted.pcrlock}.pcrlock"
+        [ -f "$now" ] && [ "$(digests_in "$f")" = "$(digests_in "$now")" ] && continue
+        measured_this_boot "$f" && KEEP+=("$rel")
+    done
+    return 0
+}
+
+# An earlier boot's go first, or this boot's couldn't take their place.
+drop_old_booted() {
+    local f
+    [ "$OPT_DRY" = 1 ] && return 0
+    for f in "$LOCKDIR"/6[0-9][0-9]-lamboot-*.pcrlock.d/*.booted.pcrlock; do
+        [ -f "$f" ] || continue
+        measured_this_boot "$f" || remove_owned_file "${f#"$LOCKDIR"/}"
+    done
+}
+
+write_variant() {
+    local relpath="$1"; shift
+    local dest="$LOCKDIR/$relpath" tmp
+    if [ "$OPT_DRY" = 1 ]; then
+        say "(dry-run) would write $dest"
+        KEEP+=("$relpath")
+        WRITTEN+=("$relpath")
+        return 0
+    fi
+    mkdir -p "$(dirname "$dest")" || { fail "can't create $(dirname "$dest")"; return 1; }
+    tmp="$(dirname "$dest")/.lamboot-tmp.$$"
+    if "$PCRLOCK" "$@" --pcrlock="$tmp" >/dev/null 2>"$tmp.err"; then
+        keep_booted "$relpath" "$tmp"
+        mv -f "$tmp" "$dest" && rm -f "$tmp.err"
+        KEEP+=("$relpath")
+        WRITTEN+=("$relpath")
+        say "  wrote $relpath"
+        return 0
+    fi
+    fail "systemd-pcrlock $1 failed for $relpath: $(head -c 200 "$tmp.err" 2>/dev/null)"
+    rm -f "$tmp" "$tmp.err"
+    return 1
+}
+
+# One PCR 4 variant holding an event per image, in the order they're measured.
+lock_images() {
+    local relpath="$1"; shift
+    local dest="$LOCKDIR/$relpath" tmp image json records=""
+    if [ "$OPT_DRY" = 1 ]; then
+        say "(dry-run) would write $dest"
+        KEEP+=("$relpath")
+        WRITTEN+=("$relpath")
+        return 0
+    fi
+    mkdir -p "$(dirname "$dest")" || { fail "can't create $(dirname "$dest")"; return 1; }
+    tmp="$(dirname "$dest")/.lamboot-tmp.$$"
+    for image in "$@"; do
+        if ! "$PCRLOCK" lock-pe --pcr=4 --pcrlock="$tmp" "$image" >/dev/null 2>"$tmp.err"; then
+            fail "systemd-pcrlock lock-pe failed for $relpath: $(head -c 200 "$tmp.err" 2>/dev/null)"
+            rm -f "$tmp" "$tmp.err"
+            return 1
+        fi
+        json=$(cat "$tmp")
+        json="${json#*'['}"
+        records="$records${records:+,}${json%']'*}"
+    done
+    rm -f "$tmp.err"
+    printf '{"records":[%s]}\n' "$records" > "$tmp" && keep_booted "$relpath" "$tmp" && mv -f "$tmp" "$dest" || { fail "can't write $dest"; return 1; }
+    KEEP+=("$relpath")
+    WRITTEN+=("$relpath")
+    say "  wrote $relpath"
+}
+
+# Whether shim starts LamBoot. The firmware then measures shim into PCR 4, and
+# shim measures LamBoot.
+behind_shim() {
+    local entry
+    [ -f "$ESP/EFI/LamBoot/shim${ARCH_SUFFIX}.efi" ] || return 1
+    [ -z "$OPT_ROOT" ] || return 0
+    entry=$(efibootmgr -v 2>/dev/null | grep -iE '^Boot[0-9A-F]{4}[* ] LamBoot[[:space:]]') || return 0
+    grep -qi 'shim' <<<"$entry"
+}
+
+# Under Secure Boot a kernel is measured into PCR 4 twice: by LamBoot, and by
+# the firmware or shim that verifies it.
+secure_boot_on() {
+    case "${LAMBOOT_PCRLOCK_SECURE_BOOT:-}" in
+        0) return 1 ;;
+        1) return 0 ;;
+    esac
+    [ -z "$OPT_ROOT" ] || return 1
+    local var="${LAMBOOT_PCRLOCK_EFIVARS:-/sys/firmware/efi/efivars}/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    [ -r "$var" ] && [ "$(cat -- "$var" | tail -c 1 | od -An -tu1 | tr -d ' ')" = 1 ]
+}
+
+lock_kernel() {
+    if secure_boot_on; then lock_images "$1" "$2" "$2"; else lock_images "$1" "$2"; fi
+}
+
+# The kernel inside a UKI, which its stub has the firmware load: a second
+# image event after the UKI's own.
+extract_linux_section() {
+    python3 -I - "$1" "$2" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    image = f.read()
+pe = struct.unpack_from("<I", image, 0x3C)[0]
+count, optional = struct.unpack_from("<H", image, pe + 6)[0], struct.unpack_from("<H", image, pe + 20)[0]
+for n in range(count):
+    at = pe + 24 + optional + 40 * n
+    if image[at:at + 8] == b".linux\0\0":
+        size, raw_size, raw = struct.unpack_from("<I4xII", image, at + 8)
+        with open(sys.argv[2], "wb") as out:
+            out.write(image[raw:raw + min(size, raw_size)])
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+lock_uki() {
+    local rel="$1" uki="$2" inner="${TMPDIR:-/tmp}/lamboot-pcrlock-linux.$$" rc
+    # Under Secure Boot the stub loads the kernel inside without a second
+    # verification, so the UKI is measured twice and the kernel not at all.
+    if secure_boot_on; then lock_kernel "$rel" "$uki"; return; fi
+    if ! extract_linux_section "$uki" "$inner" 2>/dev/null; then
+        rm -f "$inner"
+        warn "${uki##*/}: can't read its .linux section (needs python3); it's described without the kernel inside, and won't unseal"
+        lock_images "$rel" "$uki"
+        return
+    fi
+    lock_images "$rel" "$uki" "$inner"
+    rc=$?
+    rm -f "$inner"
+    return $rc
+}
+
+owned_manifest() { printf '%s/%s' "$LOCKDIR" "$MANIFEST_NAME"; }
+
+read_manifest() {
+    local f; f=$(owned_manifest)
+    [ -f "$f" ] && cat "$f"
+}
+
+save_manifest() {
+    [ "$OPT_DRY" = 1 ] && return 0
+    local f; f=$(owned_manifest)
+    mkdir -p "$LOCKDIR" || return 1
+    printf '%s\n' "${KEEP[@]}" | LC_ALL=C sort -u > "$f.new" && mv -f "$f.new" "$f"
+}
+
+# Only a file the manifest lists, under an owned name, is ever deleted.
+remove_owned_file() {
+    local rel="$1" dest
+    case "$rel" in
+        [0-9][0-9][0-9]-lamboot-*) ;;
+        *) warn "refusing to remove $rel: not an owned name"; return 0 ;;
+    esac
+    dest="$LOCKDIR/$rel"
+    [ -e "$dest" ] || return 0
+    if [ "$OPT_DRY" = 1 ]; then
+        say "(dry-run) would remove $dest"
+    else
+        rm -f "$dest"
+        rmdir "$(dirname "$dest")" 2>/dev/null || true
+        say "  removed $rel"
+    fi
+    REMOVED+=("$rel")
+}
+
+retired_ids() {
+    local f="$LOCKDIR/$RETIRED_NAME" id bid cur
+    [ -f "$f" ] || return 0
+    cur=$(boot_id)
+    while read -r id bid; do
+        [ -n "$id" ] && [ "$bid" = "$cur" ] && printf '%s\n' "$id"
+    done < "$f"
+}
+
+mark_retired() {
+    local id="$1" f="$LOCKDIR/$RETIRED_NAME"
+    [ "$OPT_DRY" = 1 ] && return 0
+    mkdir -p "$LOCKDIR" || return 1
+    { [ -f "$f" ] && grep -v -F -x -e "$id $(boot_id)" "$f"; printf '%s %s\n' "$id" "$(boot_id)"; } > "$f.new" || true
+    mv -f "$f.new" "$f"
+}
+
+drop_expired_retirements() {
+    local f="$LOCKDIR/$RETIRED_NAME" cur
+    [ "$OPT_DRY" = 1 ] && return 0
+    [ -f "$f" ] || return 0
+    cur=$(boot_id)
+    grep -F " $cur" "$f" > "$f.new" 2>/dev/null; mv -f "$f.new" "$f"
+}
+
+# What starts first: LamBoot's own image, after shim where shim starts it.
+describe_loader() {
+    local bin="$ESP/EFI/LamBoot/lamboot${ARCH_SUFFIX}.efi" images=()
+    if [ ! -f "$bin" ]; then
+        warn "no LamBoot binary at $bin; PCR 4 loader component not written"
+        return 1
+    fi
+    behind_shim && images=("$ESP/EFI/LamBoot/shim${ARCH_SUFFIX}.efi")
+    lock_images "$LOADER_DIR/current.pcrlock" "${images[@]}" "$bin"
+}
+
+describe_config_file() {
+    local src="$1" dir="$2" label="$3" cur="$2/current.pcrlock"
+    # Up to 0.17 this was one file, with no room for a variant.
+    if [ -f "$LOCKDIR/${dir%.d}" ] && [ ! -e "$LOCKDIR/$cur" ] && [ "$OPT_DRY" != 1 ]; then
+        mkdir -p "$LOCKDIR/$dir" && cp -f "$LOCKDIR/${dir%.d}" "$LOCKDIR/$cur"
+    fi
+    if [ -f "$src" ]; then
+        write_variant "$cur" lock-raw --pcr=5 "$src" || return 1
+        say "  $label described"
+    elif measured_this_boot "$LOCKDIR/$cur" || measured_this_boot "$LOCKDIR/$dir/current.booted.pcrlock"; then
+        # Gone since the start: The next one measures nothing here.
+        write_empty_variant "$cur"
+    fi
+}
+
+# One entry: kernel (PCR 4), the entry text (PCR 5), the options (PCR 12).
+describe_entry() {
+    local file="$1" id linux_rel kernel opts
+    id=$(entry_id "$file")
+    linux_rel=$(entry_value "$file" linux) || { describe_uki_entry "$file" "$id"; return; }
+    linux_rel="${linux_rel//\\//}"
+    case "$linux_rel" in /*) ;; *) linux_rel="/$linux_rel" ;; esac
+    kernel=$(resolve_kernel "$linux_rel") || {
+        warn "entry $id: kernel $linux_rel not found; entry not described"
+        return 1
+    }
+    lock_kernel "$KERNEL_DIR/$id.pcrlock" "$kernel" || return 1
+    write_variant "$ENTRY_DIR/$id.pcrlock" lock-raw --pcr=5 "$file" || return 1
+
+    opts=$(measured_cmdline "$file")
+    if [ -z "$opts" ]; then
+        warn "entry $id has no options; LamBoot measures no command line for it, so PCR 12 can't be covered when it boots"
+        return 0
+    fi
+    lock_cmdline "$CMDLINE_DIR/$id.pcrlock" "$opts" || return 1
+    if booted_before_018 && [ "$(running_entry_id)" = "$id" ]; then
+        lock_cmdline "$CMDLINE_DIR/$id-before-0.18.pcrlock" "$opts" 0
+    fi
+}
+
+describe_loader_conf() {
+    local src="$ESP/loader/loader.conf"
+    [ -f "$src" ] || return 0
+    write_variant "$LOADER_CONF_DIR/current.pcrlock" lock-raw --pcr=5 "$src" || return 1
+    booted_before_018 && write_empty_variant "$LOADER_CONF_DIR/before-0.18.pcrlock"
+    return 0
+}
+
+entry_files() {
+    local dir f
+    for dir in "$ESP/loader/entries" "${OPT_ROOT%/}/boot/loader/entries"; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/*.conf; do
+            [ -f "$f" ] && printf '%s\n' "$f"
+        done
+    done
+}
+
+# The running entry first, then newest first: when the variant cap bites, the
+# oldest entries fall out.
+entry_files_newest_first() {
+    local running="${1:-}" f
+    if [ -n "$running" ]; then
+        f=$(find_entry_file "$running") && printf '%s\n' "$f"
+    fi
+    if [ -n "$ADDED_ENTRY" ] && [ "$ADDED_ENTRY" != "$running" ]; then
+        f=$(find_entry_file "$ADDED_ENTRY") && printf '%s\n' "$f"
+    fi
+    # By version, as the menu picks its default. File dates put a rescue entry
+    # before the second newest kernel, and it can carry a kernel's version, so
+    # it's last by its name.
+    entry_files | while IFS= read -r f; do printf '%s\t%s\t%s\n' "$(case "$f" in *-0-rescue*) echo 0 ;; *) entry_value "$f" version ;; esac)" "$(stat -c %Y "$f" 2>/dev/null || echo 0)" "$f"; done \
+        | LC_ALL=C sort -t "$(printf '\t')" -k1,1Vr -k2,2nr | cut -f3- \
+        | while IFS= read -r f; do case "$(entry_id "$f")" in "$running"|"$ADDED_ENTRY") ;; *) printf '%s\n' "$f" ;; esac; done
+}
+
+# The entry LamBoot booted this time, from the Boot Loader Interface variable.
+running_entry_id() {
+    [ -z "$OPT_ROOT" ] || return 1
+    local var="${LAMBOOT_PCRLOCK_EFIVARS:-/sys/firmware/efi/efivars}/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    [ -r "$var" ] || return 1
+    # The loader publishes the file name in lower case with .conf, and before
+    # 0.18 without it. The answer is the entry's id as the file spells it.
+    local published f id
+    published=$(cat -- "$var" | tail -c +5 | iconv -f UTF-16LE -t UTF-8 2>/dev/null | tr -d '\0')
+    published="${published%.conf}"
+    while IFS= read -r f; do
+        id=$(entry_id "$f")
+        [ "${id,,}" = "${published,,}" ] && { printf '%s' "$id"; return 0; }
+    done < <(entry_files)
+    printf '%s' "$published"
+}
+
+count_variants() {
+    local n
+    n=$(find "$PCRLOCK_WELLKNOWN_DIR/$1" -maxdepth 1 -name '*.pcrlock' 2>/dev/null | wc -l)
+    [ "$n" -ge 1 ] && printf '%s' "$n" || printf '2'
+}
+
+pcrlock_major_version() {
+    "$PCRLOCK" --version 2>/dev/null | head -n 1 | grep -o '[0-9][0-9]*' | head -n 1
+}
+
+# A policy is sealed to a TPM. Without one nothing gets unsealed, so an entry
+# left out of the description costs nothing. With a TPM and no policy yet it's
+# worth a line to the person who runs this, and no warning at every kernel update.
+has_tpm() { [ -e "${LAMBOOT_PCRLOCK_TPM:-/sys/class/tpm/tpm0}" ]; }
+say_left_out() {
+    has_tpm || return 0
+    if policy_exists; then warn "$1"; else say "  $1"; fi
+}
+
+# Variants of a component: the described one, and what this boot measured.
+variants_of() {
+    local f n=0
+    for f in "$LOCKDIR/$1"/*.pcrlock; do [ -f "$f" ] && n=$((n + 1)); done
+    [ "$n" -ge 1 ] || n=1
+    printf '%s' "$n"
+}
+
+# How many entries the variant cap lets the policy describe.
+entry_budget() {
+    local max sep exit_boot v d pcr5 pcr4
+    max="$MAX_VARIANTS"
+    if [ -z "$max" ]; then
+        v=$(pcrlock_major_version)
+        if [ -n "$v" ] && [ "$v" -ge 263 ]; then max=4096; else max=8; fi
+    fi
+    sep=$(count_variants 500-separator.pcrlock.d)
+    exit_boot=$(count_variants 700-action-efi-exit-boot-services.pcrlock.d)
+    pcr4=$((max / (sep * $(variants_of "$LOADER_DIR"))))
+    pcr5=$((max / (sep * exit_boot)))
+    for d in "$LOADER_CONF_DIR" "$POLICY_DIR" "$MANIFEST_DIR"; do pcr5=$((pcr5 / $(variants_of "$d"))); done
+    [ "$pcr4" -ge "$pcr5" ] || pcr5=$pcr4
+    [ "$pcr5" -ge 1 ] || pcr5=1
+    printf '%s' "$pcr5"
+}
+
+describe_all_entries() {
+    local f id budget n=0 seen=" " running rel
+    budget=$(entry_budget)
+    running=$(running_entry_id) || running=""
+    # A retired entry's variants stay for this boot, and each holds a slot.
+    while read -r id; do
+        [ -n "$id" ] || continue
+        find_entry_file "$id" >/dev/null && continue
+        seen="$seen$id "
+        n=$((n + 1))
+    done < <(retired_ids)
+    while IFS= read -r f; do
+        id=$(entry_id "$f")
+        case "$seen" in *" $id "*) continue ;; esac
+        seen="$seen$id "
+        if [ "$n" -ge "$budget" ] && [ "$id" != "$running" ]; then
+            say_left_out "entry $id left out: systemd-pcrlock builds a policy from at most ${MAX_VARIANTS:-8 (before systemd 263)} alternatives per PCR, which leaves room for $budget entries here; it won't unseal when booted"
+            continue
+        fi
+        describe_entry "$f" || continue
+        n=$((n + 1))
+        for rel in "$KERNEL_DIR" "$ENTRY_DIR" "$CMDLINE_DIR"; do
+            [ -f "$LOCKDIR/$rel/$id.booted.pcrlock" ] && { n=$((n + 1)); break; }
+        done
+    done < <(entry_files_newest_first "$running")
+    while IFS= read -r f; do
+        if [ "$n" -ge "$budget" ]; then
+            say_left_out "UKI ${f##*/} left out: no room among the $budget alternatives; it won't unseal when booted"
+            continue
+        fi
+        if describe_uki_file "$f"; then n=$((n + 1)); fi
+    done < <(uki_files)
+    return 0
+}
+
+keep_retired() {
+    local id rel
+    while read -r id; do
+        [ -n "$id" ] || continue
+        for rel in "$KERNEL_DIR/$id.pcrlock" "$ENTRY_DIR/$id.pcrlock" "$CMDLINE_DIR/$id.pcrlock"; do
+            [ -f "$LOCKDIR/$rel" ] && KEEP+=("$rel")
+        done
+    done < <(retired_ids)
+}
+
+prune_stale() {
+    local rel old
+    old=$(read_manifest)
+    [ -n "$old" ] || return 0
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf '%s\n' "${KEEP[@]}" | grep -q -F -x -e "$rel" && continue
+        remove_owned_file "$rel"
+    done <<<"$old"
+}
+
+policy_exists() { [ -f "$POLICY_JSON" ]; }
+
+policy_pcrs() {
+    [ -f "$POLICY_JSON" ] || return 0
+    grep -o '"pcr"[[:space:]]*:[[:space:]]*[0-9]*' "$POLICY_JSON" | grep -o '[0-9]*$' | LC_ALL=C sort -un | tr '\n' ' '
+}
+
+refresh_policy() {
+    [ "$OPT_NO_POLICY" = 1 ] && return 0
+    [ "${LAMBOOT_PCRLOCK_MAKE_POLICY:-1}" = 0 ] && return 0
+    if [ -n "$OPT_ROOT" ]; then
+        say "  policy refresh skipped: --root points at another system, whose TPM this isn't"
+        return 0
+    fi
+    if ! policy_exists; then
+        say "  no pcrlock policy at $POLICY_JSON; none created (run systemd-pcrlock make-policy yourself to start one)"
+        return 0
+    fi
+    local pcrs pcr_args=() p lost="" now
+    # With the ones an earlier refresh lost.
+    pcrs=$({ policy_pcrs | tr ' ' '\n'; cat "$LOCKDIR/$WANTED_NAME" 2>/dev/null; } | grep -x '[0-9][0-9]*' | LC_ALL=C sort -un | tr '\n' ' ')
+    for p in $pcrs; do pcr_args+=("--pcr=$p"); done
+    if [ "$OPT_DRY" = 1 ]; then
+        say "(dry-run) would run systemd-pcrlock make-policy ${pcr_args[*]}"
+        return 0
+    fi
+    local strict=()
+    "$PCRLOCK" make-policy --help 2>&1 | grep -q -- '--strict' && strict=(--strict=true)
+    if out=$("$PCRLOCK" make-policy "${pcr_args[@]}" "${strict[@]}" 2>&1); then
+        now=" $(policy_pcrs) "
+        for p in $pcrs; do case "$now" in *" $p "*) ;; *) lost="$lost $p" ;; esac; done
+        if [ -n "$lost" ]; then
+            printf '%s\n' $pcrs > "$LOCKDIR/$WANTED_NAME"
+            warn "the pcrlock policy no longer covers PCR$lost: this boot measured something there that isn't described (systemd-pcrlock log shows it). Restart, then run lamboot-pcrlock generate to get it back"
+        else
+            rm -f "$LOCKDIR/$WANTED_NAME"
+            say "  refreshed the pcrlock policy (PCRs: $(xargs <<<"$now"))"
+        fi
+    else
+        fail "systemd-pcrlock make-policy failed, the previous policy stays in place: $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+    fi
+}
+
+finish() {
+    local rc=0
+    [ "$FAILED" -gt 0 ] && rc=2
+    if [ "$OPT_JSON" = 1 ]; then
+        emit_json "$([ "$rc" = 0 ] && echo ok || echo partial)"
+    fi
+    exit "$rc"
+}
+
+cmd_generate() {
+    drop_expired_retirements
+    if measured_boot_off; then
+        warn "policy.toml has measured_boot = false: LamBoot measures nothing, and no policy can cover PCRs 4, 5 or 12"
+        prune_stale
+        save_manifest
+        refresh_policy
+        finish
+    fi
+    say "Describing LamBoot's measurements under $LOCKDIR"
+    drop_old_booted
+    describe_loader
+    describe_loader_conf
+    describe_config_file "$ESP/EFI/LamBoot/policy.toml" "$POLICY_DIR" "policy.toml"
+    describe_config_file "$ESP/EFI/LamBoot/modules/manifest.toml" "$MANIFEST_DIR" "modules/manifest.toml"
+    describe_all_entries
+    keep_retired
+    if [ -d "$ESP/EFI/LamBoot/drivers" ] && compgen -G "$ESP/EFI/LamBoot/drivers/*.efi" >/dev/null; then
+        warn "filesystem drivers sit in $ESP/EFI/LamBoot/drivers. The firmware measures one that's loaded into PCR 2, which \`systemd-pcrlock lock-firmware-code\` covers when run after a start that loaded it. Under shim it goes into PCR 4 instead, where it isn't described, so pcrlock leaves PCR 4 out"
+    fi
+    keep_booted_variants
+    prune_stale
+    save_manifest
+    refresh_policy
+    finish
+}
+
+find_entry_file() {
+    local want="$1" f
+    while IFS= read -r f; do
+        [ "$(entry_id "$f")" = "$want" ] && { printf '%s' "$f"; return 0; }
+    done < <(entry_files)
+    return 1
+}
+
+# Describes the entry like generate does, so the others make room for it: A policy
+# with more alternatives than systemd takes isn't made, and the old one, which
+# doesn't know the new kernel, stays.
+cmd_add() {
+    [ -n "${ENTRY:-}" ] || die 2 "add needs an entry id"
+    ADDED_ENTRY=$(entry_id "$ENTRY")
+    find_entry_file "$ADDED_ENTRY" >/dev/null || die 1 "no BLS entry named $ADDED_ENTRY under $ESP/loader/entries"
+    cmd_generate
+}
+
+cmd_remove() {
+    [ -n "${ENTRY:-}" ] || die 2 "remove needs an entry id"
+    local id rel m
+    id=$(entry_id "$ENTRY")
+    drop_expired_retirements
+    KEEP=()
+    while IFS= read -r m; do [ -n "$m" ] && KEEP+=("$m"); done < <(read_manifest)
+    local mine=("$KERNEL_DIR/$id.pcrlock" "$ENTRY_DIR/$id.pcrlock" "$CMDLINE_DIR/$id.pcrlock" "$CMDLINE_DIR/$id-before-0.18.pcrlock")
+    if [ "$OPT_NOW" = 1 ]; then
+        local kept=()
+        for rel in "${KEEP[@]}"; do
+            case " ${mine[*]} " in
+                *" $rel "*) remove_owned_file "$rel" ;;
+                *) kept+=("$rel") ;;
+            esac
+        done
+        KEEP=("${kept[@]}")
+    else
+        # The boot that's running measured this entry, and make-policy has to
+        # match the event log against a component for it; the variants go at
+        # the first run after the next boot.
+        local running
+        running=$(running_entry_id) || running="$id"
+        if [ "$running" = "$id" ]; then
+            say "Retiring entry $id (it is the running entry; its variants stay until the next boot)"
+            mark_retired "$id"
+        else
+            local kept=()
+            for rel in "${KEEP[@]}"; do
+                case " ${mine[*]} " in
+                    *" $rel "*) remove_owned_file "$rel" ;;
+                    *) kept+=("$rel") ;;
+                esac
+            done
+            KEEP=("${kept[@]}")
+        fi
+    fi
+    save_manifest
+    refresh_policy
+    finish
+}
+
+cmd_make_policy() {
+    if ! policy_exists; then
+        say "No pcrlock policy at $POLICY_JSON; nothing refreshed, none created"
+        [ "$OPT_JSON" = 1 ] && emit_json noop "no policy"
+        exit 3
+    fi
+    [ -z "$OPT_ROOT" ] || die 6 "--root points at another system; run make-policy there"
+    OPT_NO_POLICY=0
+    LAMBOOT_PCRLOCK_MAKE_POLICY=1
+    refresh_policy
+    finish
+}
+
+cmd_status() {
+    local rel described=() missing=() pcrs covered=() p have_policy=false
+    local m; m=$(read_manifest)
+    while IFS= read -r rel; do [ -n "$rel" ] && described+=("$rel"); done <<<"$m"
+
+    local f id
+    while IFS= read -r f; do
+        id=$(entry_id "$f")
+        for rel in "$KERNEL_DIR/$id.pcrlock" "$ENTRY_DIR/$id.pcrlock"; do
+            [ -f "$LOCKDIR/$rel" ] || missing+=("$rel")
+        done
+    done < <(entry_files)
+    [ -f "$LOCKDIR/$LOADER_DIR/current.pcrlock" ] || missing+=("$LOADER_DIR/current.pcrlock")
+
+    if policy_exists; then
+        have_policy=true
+        pcrs=$(policy_pcrs)
+        for p in 4 5 12; do
+            case " $pcrs" in *" $p "*) covered+=("$p") ;; esac
+        done
+    fi
+
+    if [ "$OPT_JSON" = 1 ]; then
+        printf '{"protocol_version":%s,"tool":"%s","command":"status","components_dir":%s,"described":%s,"missing":%s,"policy_exists":%s,"policy_pcrs":%s,"covers_4_5_12":%s}\n' \
+            "$PROTOCOL_VERSION" "$TOOL" "$(json_str "$LOCKDIR")" "$(json_array ${described[@]+"${described[@]}"})" "$(json_array ${missing[@]+"${missing[@]}"})" \
+            "$have_policy" "$(json_array ${pcrs:-})" \
+            "$([ "${#covered[@]}" = 3 ] && echo true || echo false)"
+    else
+        printf 'Components directory: %s\n' "$LOCKDIR"
+        printf 'Described (%d):\n' "${#described[@]}"
+        for rel in "${described[@]}"; do printf '  %s\n' "$rel"; done
+        if [ "${#missing[@]}" -gt 0 ]; then
+            printf 'Missing (%d), run "%s generate":\n' "${#missing[@]}" "$TOOL"
+            for rel in "${missing[@]}"; do printf '  %s\n' "$rel"; done
+        else
+            printf 'Missing: none\n'
+        fi
+        if [ "$have_policy" = true ]; then
+            printf 'Policy: %s covers PCRs %s\n' "$POLICY_JSON" "${pcrs% }"
+            if [ "${#covered[@]}" = 3 ]; then
+                printf 'The policy covers PCRs 4, 5 and 12.\n'
+            else
+                printf 'The policy does NOT cover all of PCRs 4, 5 and 12 (covered: %s); run systemd-pcrlock make-policy with --pcr=4 --pcr=5 --pcr=12 added.\n' "${covered[*]:-none}"
+            fi
+        else
+            printf 'Policy: none at %s (create one with systemd-pcrlock make-policy)\n' "$POLICY_JSON"
+        fi
+    fi
+    exit 0
+}
+
+cmd_clean() {
+    local rel
+    drop_expired_retirements
+    while IFS= read -r rel; do
+        [ -n "$rel" ] && remove_owned_file "$rel"
+    done < <(read_manifest)
+    if [ "$OPT_DRY" != 1 ]; then
+        rm -f "$(owned_manifest)" "$LOCKDIR/$RETIRED_NAME" "$LOCKDIR/$WANTED_NAME"
+    fi
+    finish
+}
+
+COMMAND=""
+ENTRY=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)    OPT_ROOT="${2:-}"; [ -n "$OPT_ROOT" ] || die 2 "--root needs a directory"; shift ;;
+        --esp)     OPT_ESP="${2:-}"; [ -n "$OPT_ESP" ] || die 2 "--esp needs a directory"; shift ;;
+        --dry-run) OPT_DRY=1 ;;
+        --json)    OPT_JSON=1 ;;
+        --quiet)   OPT_QUIET=1 ;;
+        --no-policy) OPT_NO_POLICY=1 ;;
+        --now)     OPT_NOW=1 ;;
+        --protocol-version) printf '%s\n' "$PROTOCOL_VERSION"; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
+        generate|status|make-policy|clean|add|remove)
+            COMMAND="$1"
+            if [ "$1" = add ] || [ "$1" = remove ]; then ENTRY="${2:-}"; [ $# -ge 2 ] && shift; fi
+            ;;
+        *) die 2 "unknown argument: $1" ;;
+    esac
+    shift
+done
+[ -n "$COMMAND" ] || { usage >&2; exit 2; }
+
+setup_paths
+
+case "$COMMAND" in
+    status|clean) ;;
+    *)
+        if ! find_pcrlock_binary; then
+            say "$TOOL: skipped: systemd-pcrlock isn't installed (it ships with systemd 255 and newer); nothing described"
+            [ "$OPT_JSON" = 1 ] && emit_json skipped "systemd-pcrlock not found"
+            exit 7
+        fi
+        ;;
+esac
+
+if ! find_esp; then
+    case "$COMMAND" in
+        clean) ESP="" ;;
+        *)
+            say "$TOOL: skipped: no LamBoot ESP found${OPT_ROOT:+ under $OPT_ROOT}"
+            [ "$OPT_JSON" = 1 ] && emit_json skipped "no ESP"
+            exit 6
+            ;;
+    esac
+fi
+
+# Only a policy this host's TPM holds needs the real binary at status time.
+[ -n "$PCRLOCK" ] || find_pcrlock_binary || true
+
+case "$COMMAND" in
+    generate)    cmd_generate ;;
+    add)         cmd_add ;;
+    remove)      cmd_remove ;;
+    status)      cmd_status ;;
+    make-policy) cmd_make_policy ;;
+    clean)       cmd_clean ;;
+esac

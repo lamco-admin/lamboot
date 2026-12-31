@@ -1,0 +1,12 @@
+# type	path	size	sha256 (files) or target (symlinks)
+d	/EFI	-	-
+d	/empty.d	-	-
+d	/loader	-	-
+d	/loader/entries	-	-
+f	/big.bin	-	1a64259230e9757fc21e3f2cea99477b2c796ee512b8eec3deefd3cbc32ab8c1
+f	/holey	-	ce7279c653082c651cc37166af85eb8fb482100714289a9c00cce1bb61d105a5
+f	/initrd.img-6.1.0-test	-	0ce747f64797823ca9b5cc507bea4576ff11e57053eb1ba9327cb8531340245a
+f	/loader/entries/test.conf	-	58415941329dddfa19bd6dba4b820e6d2e98e37a2465e1d87980a7d08ea9a6bd
+f	/os-release	-	3062602bf10e4e481d8086c996f2d6136390e1210195b96e079efd0b5c07916d
+f	/vmlinuz-6.1.0-test	-	aeb7bd494c6714121fabf7d21150b0fc105069544d634b28d09f5775110acdbb
+l	/vmlinuz	-	vmlinuz-6.1.0-test

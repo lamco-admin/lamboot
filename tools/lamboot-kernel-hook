@@ -10,6 +10,15 @@
 # Usage:
 #   lamboot-kernel-hook add KERNEL_VERSION [KERNEL_IMAGE]
 #   lamboot-kernel-hook remove KERNEL_VERSION
+#   lamboot-kernel-hook sync      bring the entries in line with the installed
+#                                 kernels (openSUSE with GRUB, which names none)
+#   lamboot-kernel-hook start-check
+#                                 sync once at system start if the entries don't
+#                                 fit this system, as after a restore
+#   lamboot-kernel-hook restored  the same for the state Timeshift just restored
+#   lamboot-kernel-hook grub-options
+#                                 carry a change of GRUB_CMDLINE_LINUX over to
+#                                 the entries (run by grub-mkconfig)
 #
 # Entries are written to the ESP at $ESP/loader/entries/{distro}-{version}.conf.
 # The ESP is LamBoot's only reliable BLS source on a host with no separate
@@ -35,10 +44,104 @@ ESP=""
 BLS_DIR=""
 PREFIX=""
 CMDLINE_FILE="/etc/kernel/cmdline"
+# Where the initramfs rules look for presets and generators; empty on a host.
+SYSROOT=""
+# The command line `sync` gives a new entry: The newest entry's.
+SYNC_OPTIONS=""
 
 die() { printf "lamboot-kernel-hook: ERROR: %s\n" "$1" >&2; exit 1; }
 
+# A full or read-only ESP: The old entry stays and the kernel install goes on.
+entry_not_written() {
+    rm -f -- "$1"
+    printf "lamboot-kernel-hook: WARNING: cannot write %s; no boot entry written\n" "$2" >&2
+}
+
+# BEGIN shared mount helpers
+# The same block is in tools/lamboot-install and tools/lamboot-kernel-hook,
+# which are installed separately and so can't source one file. Change both
+# together: tools/tests/installer/mount_helpers_parity.bats fails when they differ.
+#
+# The filesystem mounted at PATH, and its device. They ask for the topmost
+# mount with --target: a systemd automount (Arch's x-systemd.automount entry
+# for /efi) leaves an autofs mount under the vfat one once it's triggered, and
+# a plain `findmnt PATH` prints both lines, which no comparison can match.
+mounted_fstype() { findmnt -n -o FSTYPE --target "$1" 2>/dev/null | tail -n 1; }
+mounted_source() { findmnt -n -o SOURCE --target "$1" 2>/dev/null | tail -n 1; }
+
+# The device mounted exactly at PATH, topmost first. Unlike mounted_source it
+# says nothing for a directory that merely lies inside some other mount, so a
+# plain directory isn't taken for a mount of the filesystem around it.
+mountpoint_source() { findmnt -n -o SOURCE --mountpoint "$1" 2>/dev/null | tail -n 1; }
+
+# Reading a directory is what makes a systemd automount mount its filesystem,
+# through the unit the host's own systemd defined for that path. True when PATH
+# isn't an autofs mount any more, or never was one.
+trigger_automount() {
+    [ "$(mounted_fstype "$1")" = "autofs" ] || return 0
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 30 ls -A "$1" >/dev/null 2>&1
+    else
+        ls -A "$1" >/dev/null 2>&1
+    fi
+    [ "$(mounted_fstype "$1")" != "autofs" ]
+}
+is_suse_family() { grep -qsiE '^ID(_LIKE)?=.*suse' "${1}/etc/os-release" "${1}/usr/lib/os-release"; }
+
+# openSUSE's LOADER_TYPE on the system at ROOT, or nothing. An installed Fedora
+# can have the file too, where it means nothing.
+opensuse_loader_type() {
+    local file="${1}/etc/sysconfig/bootloader" line type=""
+    [ -f "$file" ] && is_suse_family "$1" || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in LOADER_TYPE=*) type="${line#*=}"; type="${type//[\"\']/}" ;; esac
+    done < "$file"
+    printf '%s' "$type"
+}
+
+# True where the entries belong in the root's own /boot and not on the ESP:
+# openSUSE with GRUB or LamBoot as its LOADER_TYPE, on a root that is a Snapper
+# snapshot, /boot inside it.
+# `snapper rollback` makes another snapshot the default and leaves the ESP as it
+# is, so only entries inside the snapshot go back with their kernels. LamBoot
+# reads them from the default subvolume, as GRUB does its configuration.
+entries_follow_root() {
+    local root="$1" fsroot
+    case "$(opensuse_loader_type "$root")" in grub2-efi|lamboot) ;; *) return 1 ;; esac
+    [ "$(mounted_fstype "${root:-/}")" = btrfs ] || return 1
+    fsroot=$(findmnt -n -o FSROOT --target "${root:-/}" 2>/dev/null | tail -n 1)
+    [[ "$fsroot" =~ /\.snapshots/[0-9]+/snapshot$ ]] || return 1
+    ! mountpoint -q "${root}/boot" 2>/dev/null
+}
+# END shared mount helpers
+
+# True when the device mounted at PATH is typed as an EFI System Partition (GPT,
+# or 0xef on an MBR disk), as lamboot-install asks. An XBOOTLDR partition isn't.
+is_esp_typed() {
+    local dev
+    dev=$(mounted_source "$1")
+    [ -n "$dev" ] || return 1
+    lsblk -nro PARTTYPE "$dev" 2>/dev/null \
+        | grep -qiE 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b|^0xef$'
+}
+
+# The ESP, looked for where and how lamboot-install looks: /efi, /boot/efi,
+# /boot. A vfat mount there is the ESP when its partition is typed as one or
+# LamBoot is installed on it, which also covers a chroot where the type can't be
+# read. Failing that, a mount at /boot/efi or /efi is taken as it is, but never
+# one at /boot, which is as often a plain /boot or an XBOOTLDR partition.
 find_esp() {
+    local mp
+    for mp in /efi /boot/efi /boot; do
+        mountpoint -q "$mp" 2>/dev/null || continue
+        in_foreign_root || trigger_automount "$mp" || continue
+        [ "$(mounted_fstype "$mp")" = vfat ] || continue
+        if is_esp_typed "$mp" || [ -d "${SYSROOT}${mp}/EFI/LamBoot" ]; then
+            ESP="$mp"
+            BLS_DIR="$ESP/loader/entries"
+            return 0
+        fi
+    done
     for mp in /boot/efi /efi; do
         if mountpoint -q "$mp" 2>/dev/null; then
             ESP="$mp"
@@ -46,7 +149,18 @@ find_esp() {
             return 0
         fi
     done
-    die "Cannot find ESP mount point (/boot/efi or /efi)"
+    return 1
+}
+
+# The ESP and the directory the entries go to. Entries that follow the root
+# don't need the ESP, so an unmounted one doesn't stop a kernel update there.
+locate_entries() {
+    if ! find_esp; then
+        entries_follow_root "$SYSROOT" \
+            || die "Cannot find the ESP (looked at /efi, /boot/efi and /boot)"
+        ESP=""
+    fi
+    resolve_bls_dir
 }
 
 # When /boot is a separate partition LamBoot reads natively, write the BLS entry
@@ -59,11 +173,23 @@ find_esp() {
 #             native backend), and the no-separate-/boot case (Proxmox LVM root,
 #             where LamBoot reads the kernel off the root fs via the /boot/ prefix).
 resolve_bls_dir() {
+    if entries_follow_root "$SYSROOT"; then
+        BLS_DIR="${SYSROOT}/boot/loader/entries"
+        return 0
+    fi
     mountpoint -q /boot 2>/dev/null || return 0
+    # An automounted /boot or ESP (Arch's x-systemd.automount entries) is an
+    # autofs mount until something reads it, which names no filesystem; the
+    # hook is about to write there, so reading it first loses nothing. From a
+    # chroot the mount table isn't this root's to trigger.
+    if ! in_foreign_root; then
+        trigger_automount /boot || true
+        trigger_automount "$ESP" || true
+    fi
     local boot_src esp_src boot_fs
-    boot_src=$(findmnt -n -o SOURCE /boot 2>/dev/null)
-    esp_src=$(findmnt -n -o SOURCE "$ESP" 2>/dev/null)
-    boot_fs=$(findmnt -n -o FSTYPE /boot 2>/dev/null)
+    boot_src=$(mounted_source /boot)
+    esp_src=$(mountpoint_source "$ESP")
+    boot_fs=$(mounted_fstype /boot)
     [ -n "$boot_src" ] && [ "$boot_src" != "$esp_src" ] || return 0
     case "$boot_fs" in
         vfat|ext2|ext3|ext4|btrfs|xfs) BLS_DIR="/boot/loader/entries" ;;
@@ -92,24 +218,43 @@ bls_path() {
     printf '%s/%s' "$PREFIX" "$rel"
 }
 
-get_distro_id() {
-    if [ -f /etc/os-release ]; then
-        # shellcheck disable=SC1091
-        . /etc/os-release
-        echo "${ID:-linux}"
+os_release_value() {
+    [ -f "${SYSROOT}/etc/os-release" ] || return 0
+    # shellcheck disable=SC1091
+    ( unset ID IMAGE_ID NAME PRETTY_NAME; . "${SYSROOT}/etc/os-release"; printf '%s' "${!1:-}" )
+}
+
+# The entry's value for a file at PATH on this system. Limine's copies can be
+# on an ESP that isn't /boot.
+volume_path() {
+    local esp="${ESP#"$SYSROOT"}"
+    if [ -n "$esp" ] && [ "$esp" != /boot ] && [[ "$1" == "$esp"/* ]]; then
+        printf '%s' "${1#"$esp"}"
     else
-        echo "linux"
+        bls_path "$1"
+    fi
+}
+
+get_distro_id() {
+    local id
+    id=$(os_release_value ID)
+    echo "${id:-linux}"
+}
+
+# The name Proxmox gives its own boot entries: os-release only says Debian there.
+proxmox_product() {
+    if [ -d "$1/etc/pve" ]; then echo "Proxmox Virtual Environment"
+    elif [ -d "$1/usr/share/doc/proxmox-mailgateway" ]; then echo "Proxmox Mailgateway"
+    elif [ -d "$1/usr/share/doc/proxmox-backup" ]; then echo "Proxmox Backup Server"
     fi
 }
 
 get_distro_name() {
-    if [ -f /etc/os-release ]; then
-        # shellcheck disable=SC1091
-        . /etc/os-release
-        echo "${PRETTY_NAME:-${NAME:-Linux}}"
-    else
-        echo "Linux"
-    fi
+    local name
+    name=$(proxmox_product "$SYSROOT")
+    [ -n "$name" ] || name=$(os_release_value PRETTY_NAME)
+    [ -n "$name" ] || name=$(os_release_value NAME)
+    echo "${name:-Linux}"
 }
 
 # True when this process's root isn't PID 1's, as when a kernel is installed
@@ -117,26 +262,98 @@ get_distro_name() {
 # it answers false, which keeps the host behavior.
 in_foreign_root() {
     local self pid1
-    self=$(stat -c %d:%i / 2>/dev/null) || return 1
-    pid1=$(stat -c %d:%i /proc/1/root 2>/dev/null) || return 1
+    # -L matters: /proc/1/root is a symlink, and without it stat describes the
+    # procfs link itself, which differs from any directory and made every host
+    # look like a chroot.
+    self=$(stat -L -c %d:%i / 2>/dev/null) || return 1
+    pid1=$(stat -L -c %d:%i /proc/1/root 2>/dev/null) || return 1
     [ "$self" != "$pid1" ]
 }
 
 get_kernel_cmdline() {
+    local limine
     if [ -f "$CMDLINE_FILE" ]; then
         cat "$CMDLINE_FILE"
+        return
+    fi
+    if [ -n "$SYNC_OPTIONS" ]; then
+        printf '%s' "$SYNC_OPTIONS"
         return
     fi
     # In a chroot, /proc/cmdline is the live system's command line (a live
     # ISO's archisolabel= and the like), not the target's, so the target's
     # root mount decides instead.
     if in_foreign_root; then
+        limine=$(limine_words "$SYSROOT" "${1:-default}" options)
+        if [ -n "$limine" ]; then
+            printf '%s' "$limine"
+            return
+        fi
         cmdline_from_root_mount
         return
     fi
     if [ -f /proc/cmdline ]; then
         sed 's/BOOT_IMAGE=[^ ]* //; s/initrd=[^ ]* //' /proc/cmdline
     fi
+}
+
+# The rootflags= a btrfs root needs, from the mount of TARGET: the subvolume the
+# kernel will have to mount as the root, named by path the way grub-mkconfig and
+# sdbootutil name it (no leading slash). Prints nothing for the top-level
+# subvolume when the filesystem's default is the top level, since the kernel
+# mounts that unasked. When the root can't be named, it says why on stderr and
+# prints nothing: no rootflags= is better than one that mounts the wrong tree.
+#   OPTS is the mount's options, whose subvol= is the kernel's own report of the
+#   mounted subvolume; FSROOT is the directory the mount shows, which differs
+#   from it when the root is a bind mount of something inside a subvolume.
+btrfs_rootflags() {
+    local target="$1" opts="$2" fsroot opt subvol="" subvolid="" id
+    fsroot=$(findmnt -no FSROOT --target "$target" 2>/dev/null | tail -n 1)
+    local -a opt_list
+    IFS=, read -ra opt_list <<<"$opts"
+    for opt in "${opt_list[@]}"; do
+        case "$opt" in
+            subvol=*)   subvol="${opt#subvol=}" ;;
+            subvolid=*) subvolid="${opt#subvolid=}" ;;
+        esac
+    done
+
+    if [ -z "$subvol" ]; then
+        if [ -n "$subvolid" ] && [ "$subvolid" != 5 ]; then
+            printf 'rootflags=subvolid=%s' "$subvolid"
+        elif [ -z "$subvolid" ]; then
+            printf "lamboot-kernel-hook: WARNING: can't tell which btrfs subvolume the root is; no rootflags= added, set /etc/kernel/cmdline\n" >&2
+        fi
+        return 0
+    fi
+
+    local path="/${subvol#/}"
+    fsroot="${fsroot:+/${fsroot#/}}"
+    if [ -n "$fsroot" ] && [ "$fsroot" != "$path" ]; then
+        local shown
+        shown=$(btrfs subvolume show "$target" 2>/dev/null | head -n 1)
+        if [ -n "$shown" ] && [ "/${shown#/}" = "$fsroot" ]; then
+            path="$fsroot"
+        else
+            printf "lamboot-kernel-hook: WARNING: the root is a bind mount of %s inside btrfs subvolume %s, which the kernel can't mount as a root; no rootflags= added, set /etc/kernel/cmdline\n" "$fsroot" "$path" >&2
+            return 0
+        fi
+    fi
+
+    case "$path" in
+        *[[:space:],\\]*)
+            printf "lamboot-kernel-hook: WARNING: btrfs subvolume path '%s' can't be written on a command line; no rootflags= added, set /etc/kernel/cmdline\n" "$path" >&2
+            return 0 ;;
+    esac
+
+    if [ "$path" = "/" ]; then
+        # With a default subvolume other than the top level set, only an
+        # explicit request mounts the top level.
+        id=$(btrfs subvolume get-default "$target" 2>/dev/null | awk '{ print $2; exit }')
+        [ -n "$id" ] && [ "$id" != 5 ] && printf 'rootflags=subvolid=5'
+        return 0
+    fi
+    printf 'rootflags=subvol=%s' "${path#/}"
 }
 
 # The options the target's root needs, from its mount, as lamboot-install
@@ -147,14 +364,17 @@ get_kernel_cmdline() {
 # system there.
 cmdline_from_root_mount() {
     local src uuid fstype opts
-    read -r src uuid fstype opts <<<"$(findmnt -no SOURCE,UUID,FSTYPE,OPTIONS / 2>/dev/null)"
+    read -r src uuid fstype opts <<<"$(findmnt -no SOURCE,UUID,FSTYPE,OPTIONS --target / 2>/dev/null)"
     [ -n "$src" ] || return 0
+    # On a btrfs subvolume findmnt appends the subvolume, as /dev/vda3[/@],
+    # which isn't a device lsblk can look up.
+    src="${src%%[\[]*}"
 
     local cmdline="root=${uuid:+UUID=}${uuid:-$src} rw"
     if [ "$fstype" = "btrfs" ]; then
-        local subvol
-        subvol=$(tr ',' '\n' <<<"$opts" | grep -E '^(subvol|subvolid)=' | head -1)
-        [ -n "$subvol" ] && cmdline="${cmdline} rootflags=${subvol}"
+        local rootflags
+        rootflags=$(btrfs_rootflags / "$opts")
+        [ -n "$rootflags" ] && cmdline="${cmdline} ${rootflags}"
     fi
 
     # LUKS: Walk the device chain under the root for a crypt layer, and take
@@ -188,62 +408,653 @@ ensure_root_in_cmdline() {
     esac
     local rootdev
     rootdev=$(findmnt -no SOURCE / 2>/dev/null)
+    rootdev="${rootdev%%[\[]*}"
     [ -n "$rootdev" ] || { printf '%s' "$cmdline"; return; }
-    if [ -n "$cmdline" ]; then
-        printf 'root=%s ro %s' "$rootdev" "$cmdline"
-    else
-        printf 'root=%s ro' "$rootdev"
+    # Another disk can turn sda into sdb. A mapper name stays.
+    if [[ "$rootdev" != /dev/mapper/* ]]; then
+        local uuid
+        uuid=$(findmnt -no UUID / 2>/dev/null)
+        [ -z "$uuid" ] || rootdev="UUID=${uuid}"
     fi
+    local rootflags=""
+    case " $cmdline " in
+        *" rootflags="*) ;;
+        *)
+            if [ "$(findmnt -no FSTYPE --target / 2>/dev/null)" = "btrfs" ]; then
+                rootflags=$(btrfs_rootflags / "$(findmnt -no OPTIONS --target / 2>/dev/null)")
+            fi ;;
+    esac
+    printf 'root=%s ro' "$rootdev"
+    [ -n "$rootflags" ] && printf ' %s' "$rootflags"
+    [ -n "$cmdline" ] && printf ' %s' "$cmdline"
+    return 0
+}
+
+# BEGIN shared initrd rules
+# The same block is in tools/lamboot-install and tools/lamboot-kernel-hook,
+# which are installed separately and so can't source one file. Change both
+# together: tools/tests/installer/initrd_rules.bats fails when they differ.
+# ROOT is the system being asked about: empty on the host.
+
+# A kernel whose image name carries no version (Arch's vmlinuz-linux, Alpine's
+# vmlinuz-lts) goes by its flavor, which names its preset and initramfs. Arch
+# records it beside the modules too, for kernel-install's /usr/lib path.
+kernel_flavor() {
+    local root="$1" image="${2##*/}" version="$3" flavor=""
+    case "$image" in
+        vmlinuz-[0-9]*) ;;
+        vmlinuz-*) flavor="${image#vmlinuz-}" ;;
+    esac
+    if [ -z "$flavor" ] && [ -f "${root}/usr/lib/modules/${version}/pkgbase" ]; then
+        read -r flavor < "${root}/usr/lib/modules/${version}/pkgbase" || true
+    fi
+    # An odd name is no flavor, never a failure a kernel update could stop on.
+    [[ "$flavor" =~ ^[A-Za-z0-9._+-]*$ ]] || return 0
+    printf '%s' "$flavor"
+}
+
+# The value an mkinitcpio preset gives KEY, read as data.
+preset_value() {
+    local preset="${1}/etc/mkinitcpio.d/${2}.preset" line value=""
+    [ -n "$2" ] && [ -f "$preset" ] || return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*"$3"=(.*)$ ]] || continue
+        value="${BASH_REMATCH[1]}"
+        value="${value#[\"\']}"
+        value="${value%%[\"\']*}"
+    done < "$preset"
+    printf '%s' "$value"
+}
+
+# True when the preset builds a UKI and no initramfs image of its own.
+preset_uki_only() {
+    [ -n "$(preset_value "$1" "$2" default_uki)" ] && [ -z "$(preset_value "$1" "$2" default_image)" ]
+}
+
+# True when an initramfs generator builds for this kernel. mkinitcpio builds only
+# what has a preset, so a self-built kernel without one isn't its business.
+initramfs_managed() {
+    local root="$1" flavor="$2" tool
+    [ -n "$flavor" ] && [ -f "${root}/etc/mkinitcpio.d/${flavor}.preset" ] && return 0
+    for tool in usr/sbin/update-initramfs usr/bin/dracut usr/sbin/dracut sbin/mkinitfs usr/bin/booster; do
+        [ -e "${root}/${tool}" ] && return 0
+    done
+    return 1
+}
+
+# True when the command line names the root in a way the kernel can't resolve by
+# itself: By filesystem UUID or label, through device mapper, or behind LUKS.
+root_needs_initrd() {
+    local word
+    local -a words
+    read -ra words <<< "$1"
+    for word in "${words[@]}"; do
+        case "$word" in
+            rd.luks*|cryptdevice=*) return 0 ;;
+            root=PARTUUID=*|root=PARTLABEL=*|root=/dev/nfs) ;;
+            root=/dev/sd*|root=/dev/vd*|root=/dev/hd*|root=/dev/xvd*|root=/dev/nvme*|root=/dev/mmcblk*|root=/dev/md[0-9]*) ;;
+            root=[0-9]*:[0-9]*) ;;
+            root=*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# /etc/lamboot/no-initrd lists, one a line, the kernel versions or flavors that
+# start without an initramfs (built in, say), or * for every kernel.
+initrd_waived() {
+    local list="${1}/etc/lamboot/no-initrd" line
+    [ -f "$list" ] || return 1
+    while read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        [ "$line" = "*" ] || [ "$line" = "$2" ] || [ "$line" = "$3" ] && return 0
+    done < "$list"
+    return 1
+}
+
+# kernel_needs_initrd ROOT FLAVOR VERSION CMDLINE
+kernel_needs_initrd() {
+    initrd_waived "$1" "$3" "$2" && return 1
+    initramfs_managed "$1" "$2" && return 0
+    root_needs_initrd "$4"
+}
+
+# The initramfs for a kernel, by name, among the files beside its image.
+initramfs_beside() {
+    local dir="$1" version="$2" flavor="$3" root="$4" name preset
+    preset=$(preset_value "$root" "$flavor" default_image)
+    # Manjaro names its images after a series (6.12-x86_64), not the package.
+    local base=""
+    if [ -f "${root}/usr/lib/modules/${version}/kernelbase" ]; then
+        read -r base < "${root}/usr/lib/modules/${version}/kernelbase" || true
+    fi
+    for name in ${preset:+"${preset##*/}"} ${base:+"initramfs-${base##*/}.img"} \
+        "initramfs-${version}.img" "initrd.img-${version}" "initrd-${version}" "initramfs-${version}" \
+        ${flavor:+"initramfs-${flavor}.img" "initrd-${flavor}" "initramfs-${flavor}" "booster-${flavor}.img"} \
+        ${flavor:+"initramfs-${flavor}-fallback.img"} "initramfs-${version}-fallback.img" \
+        initramfs initramfs-fallback; do
+        if [ -f "${dir}/${name}" ]; then
+            printf '%s' "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# A little-endian integer of COUNT bytes at OFFSET.
+image_le() {
+    local -a bytes
+    read -ra bytes < <(od -An -tu1 -j"$2" -N"$3" "$1" 2>/dev/null)
+    (( ${#bytes[@]} == $3 )) || return 1
+    local v=0 i
+    for (( i = $3 - 1; i >= 0; i-- )); do
+        v=$(( v * 256 + bytes[i] ))
+    done
+    printf '%s' "$v"
+}
+
+# The version an x86 kernel image names in its setup header, the image starting
+# at BASE in FILE.
+bzimage_version() {
+    local file="$1" base="${2:-0}" ptr word=""
+    [ "$(dd if="$file" bs=1 skip=$((base + 514)) count=4 2>/dev/null | tr -d '\0')" = "HdrS" ] || return 1
+    ptr=$(image_le "$file" $((base + 526)) 2) || return 1
+    read -r word _ < <(dd if="$file" bs=1 skip=$((base + 512 + ptr)) count=128 2>/dev/null | tr '\0' '\n')
+    [ -n "$word" ] && printf '%s' "$word"
+}
+
+# systemd's kernel-install with layout=bls keeps each kernel as
+# $BOOT/ENTRY-TOKEN/VERSION/linux with its initrds beside it. sdbootutil's files
+# there are named linux-HASH and aren't matched.
+
+# The initrd files beside a kernel in DIR, in the order 90-loaderentry lists
+# them: Microcode first, then the initramfs.
+kernel_install_initrds() {
+    local f
+    for f in "$1"/microcode* "$1"/*-ucode.img "$1"/initrd* "$1"/initramfs*; do
+        case "${f##*/}" in *fallback*) continue ;; esac
+        [ ! -f "$f" ] || printf '%s\n' "$f"
+    done
+}
+
+# kernel_install_dir ROOT ESP prints $BOOT/ENTRY-TOKEN, or fails. $BOOT is
+# install.conf's BOOT_ROOT, else an XBOOTLDR /boot, else the first of /efi,
+# /boot and /boot/efi with the token's directory. Only the ESP and /boot count:
+# LamBoot reads entries from nowhere else.
+kernel_install_dir() {
+    local root="$1" esp="${2:-}" conf="" base tok image
+    local -a bases=() tokens=()
+    [ ! -r "${root}/etc/kernel/install.conf" ] \
+        || conf=$(awk -F= '$1 == "BOOT_ROOT" { gsub(/["\047]/, "", $2); print $2 }' "${root}/etc/kernel/install.conf" | tail -n 1)
+    if [ -n "$conf" ]; then
+        bases=("${root}${conf}")
+    else
+        [ "$(lsblk -nro PARTTYPE "$(mountpoint_source "${root}/boot")" 2>/dev/null)" != bc13c2ff-59e6-4262-a352-b275fd6f7172 ] \
+            || bases=("${root}/boot")
+        bases+=("${root}/efi" "${root}/boot" "${root}/boot/efi")
+    fi
+    if [ -r "${root}/etc/kernel/entry-token" ]; then
+        read -r tok < "${root}/etc/kernel/entry-token" || true
+        tokens=("$tok")
+    else
+        [ ! -r "${root}/etc/machine-id" ] || { read -r tok < "${root}/etc/machine-id" && tokens+=("$tok"); }
+        for tok in IMAGE_ID ID; do
+            [ ! -r "${root}/etc/os-release" ] \
+                || tokens+=("$(awk -F= -v key="$tok" '$1 == key { gsub(/["\047]/, "", $2); print $2 }' "${root}/etc/os-release")")
+        done
+    fi
+    for base in "${bases[@]}"; do
+        [ "$base" -ef "$esp" ] || [ "$base" -ef "${root}/boot" ] || continue
+        # Under --root, an automount would mount the host's filesystem.
+        [ -z "$root" ] || [ "$(mounted_fstype "$base")" != autofs ] || continue
+        for tok in "${tokens[@]}"; do
+            [[ "$tok" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+            for image in "${base}/${tok}"/*/linux; do
+                [ -f "$image" ] && { printf '%s' "${base}/${tok}"; return 0; }
+            done
+        done
+    done
+    return 1
+}
+
+# kernel_install_images ROOT ESP prints each kernel kept that way. The rescue
+# image has an entry of dracut's own.
+kernel_install_images() {
+    local dir image version
+    dir=$(kernel_install_dir "$1" "${2:-}") || return 0
+    for image in "$dir"/*/linux; do
+        version="${image%/linux}"
+        version="${version##*/}"
+        [[ "$version" =~ ^[0-9]+\.[0-9] ]] && [ -f "$image" ] && printf '%s\n' "$image"
+    done
+    return 0
+}
+
+# The version of the kernel in IMAGE, a /boot/vmlinuz-*. The name carries it on
+# most distributions. The Arch family names the image after the package
+# (vmlinuz-linux-cachyos-lts) and Manjaro after the series (vmlinuz-6.12-x86_64),
+# so there the image and the package's record beside its modules say it.
+image_kernel_version() {
+    local root="$1" image="$2" name suffix header dir base
+    name="${image##*/}"
+    if [ "$name" = linux ]; then
+        # kernel-install's copy, in a directory named after the version.
+        dir="${image%/*}"
+        [[ "${dir##*/}" =~ ^[0-9]+\.[0-9] ]] || return 1
+        printf '%s' "${dir##*/}"
+        return 0
+    fi
+    if [ "$name" = vmlinuz ]; then
+        # Limine's copy, in a directory named after the package.
+        header=$(file "$image" 2>/dev/null | sed -n 's/.*version \([^ ]*\).*/\1/p')
+        [ -n "$header" ] || header=$(bzimage_version "$image" 0)
+        [ -n "$header" ] && printf '%s' "$header"
+        return
+    fi
+    case "$name" in vmlinuz-?*) ;; *) return 1 ;; esac
+    suffix="${name#vmlinuz-}"
+    if [ -d "${root}/usr/lib/modules/${suffix}" ]; then
+        printf '%s' "$suffix"
+        return 0
+    fi
+    header=$(file "$image" 2>/dev/null | sed -n 's/.*version \([^ ]*\).*/\1/p')
+    [ -n "$header" ] || header=$(bzimage_version "$image" 0)
+    if [ -n "$header" ]; then
+        # A name starting with a digit stays the version unless a package says
+        # otherwise: Fedora's vmlinuz-0-rescue-* holds a kernel that already
+        # has an entry under its own name.
+        case "$suffix" in
+            [0-9]*) [ -f "${root}/usr/lib/modules/${header}/pkgbase" ] || header="$suffix" ;;
+        esac
+        printf '%s' "$header"
+        return 0
+    fi
+    for dir in "${root}"/usr/lib/modules/*; do
+        [ -f "${dir}/pkgbase" ] && read -r base < "${dir}/pkgbase" && [ "$base" = "$suffix" ] \
+            && { printf '%s' "${dir##*/}"; return 0; }
+    done
+    printf '%s' "$suffix"
+}
+
+# The image under ROOT/boot that holds VERSION, as a path on that system.
+boot_image_of() {
+    local root="$1" version="$2" esp="${3:-}" flavor="" base="" path
+    while IFS= read -r path; do
+        if [ -n "$path" ] && [ "$(image_kernel_version "$root" "$path")" = "$version" ]; then
+            printf '%s' "${path#"$root"}"
+            return 0
+        fi
+    done < <(limine_images "$root" "$esp")
+    if [ -f "${root}/boot/vmlinuz-${version}" ]; then
+        printf '/boot/vmlinuz-%s' "$version"
+        return 0
+    fi
+    flavor=$(kernel_flavor "$root" vmlinuz "$version")
+    if [ -f "${root}/usr/lib/modules/${version}/kernelbase" ]; then
+        read -r base < "${root}/usr/lib/modules/${version}/kernelbase" || true
+    fi
+    for path in "$(preset_value "$root" "$flavor" ALL_kver)" \
+        ${base:+"/boot/vmlinuz-${base##*/}"} ${flavor:+"/boot/vmlinuz-${flavor}"}; do
+        case "$path" in /boot/vmlinuz-*) ;; *) continue ;; esac
+        if [ -f "${root}${path}" ] && [ "$(image_kernel_version "$root" "${root}${path}")" = "$version" ]; then
+            printf '%s' "$path"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# True when limine-mkinitcpio-hook keeps this system's kernels. It copies each
+# one to /boot/MACHINE_ID/PACKAGE/vmlinuz with `initramfs` beside it, and the
+# /boot/vmlinuz-PACKAGE that the system was installed with is never written
+# again. Without the hook those directories are what's left over.
+limine_managed() { [ -f "${1}/usr/share/libalpm/scripts/limine-mkinitcpio-install" ]; }
+
+# limine_images ROOT [ESP] prints those images. limine_history holds the old
+# kernels of btrfs snapshots and is no kernel of this system.
+limine_images() {
+    local root="$1" esp="${2:-}" mid="" base image dir
+    limine_managed "$root" || return 0
+    { read -r mid < "${root}/etc/machine-id"; } 2>/dev/null || true
+    [[ "$mid" =~ ^[0-9a-f]{32}$ ]] || return 0
+    local -a bases=("${root}/boot")
+    [ -z "$esp" ] || [ "$esp" -ef "${root}/boot" ] || bases+=("$esp")
+    for base in "${bases[@]}"; do
+        for image in "${base}/${mid}"/*/vmlinuz; do
+            dir="${image%/*}"
+            [ "${dir##*/}" != limine_history ] || continue
+            [ -f "$image" ] && { [ -f "${dir}/initramfs" ] || [ -f "${dir}/initramfs-fallback" ]; } || continue
+            printf '%s\n' "$image"
+        done
+    done
+}
+
+# The image limine-mkinitcpio-hook keeps for the package NAME.
+limine_package_image() {
+    local image dir
+    while IFS= read -r image; do
+        dir="${image%/*}"
+        [ -n "$image" ] && [ "${dir##*/}" = "$2" ] && { printf '%s' "$image"; return 0; }
+    done < <(limine_images "$1" "${3:-}")
+    return 1
+}
+
+# The command line limine-entry-tool --get-cmdline NAME gives from its
+# configuration: The files in its order, `=` replacing and `+=` adding (in front,
+# as the tool does), and a kernel's own key before `default`. Nothing when none
+# is configured, where the tool reads /etc/kernel/cmdline or /proc/cmdline.
+limine_cmdline() {
+    local root="$1" name="${2:-default}" file line key value append
+    limine_managed "$root" || return 0
+    local -A lines=()
+    for file in "${root}"/usr/share/limine-entry-tool.d/*.conf "${root}/etc/limine-entry-tool.conf" \
+        "${root}"/etc/limine-entry-tool.d/*.conf "${root}/etc/default/limine"; do
+        [ -f "$file" ] || continue
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            case "$line" in KERNEL_CMDLINE*=*) ;; *) continue ;; esac
+            append=0
+            if [[ "$line" == *"+="* ]]; then
+                key="${line%%+=*}" value="${line#*+=}" append=1
+            else
+                key="${line%%=*}" value="${line#*=}"
+            fi
+            key="${key%"${key##*[![:space:]]}"}"
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+            [[ ${#value} -ge 2 && "$value" == \"*\" ]] && value="${value:1:${#value}-2}"
+            case "$key" in
+                KERNEL_CMDLINE) key=default ;;
+                KERNEL_CMDLINE\[*\]) key="${key#*\[}"; key="${key%\]}"; key="${key//\"/}" ;;
+                *) continue ;;
+            esac
+            [ -n "$key" ] || key=default
+            if (( append )) && [ -n "${lines[$key]+x}" ]; then
+                lines[$key]="${value} ${lines[$key]}"
+            else
+                lines[$key]="$value"
+            fi
+        done < "$file"
+    done
+    value="${lines[$name]:-}"
+    [ -n "${value// /}" ] || value="${lines[default]:-}"
+    printf '%s' "$value"
+}
+
+# limine_words ROOT NAME initrd|options: Limine passes the command line's
+# initrd= files (microcode) as modules of their own and drops them from it.
+limine_words() {
+    local word
+    local -a words kept=()
+    read -ra words <<< "$(limine_cmdline "$1" "$2")"
+    for word in "${words[@]}"; do
+        case "$word" in
+            initrd=?*) [ "$3" != initrd ] || printf '%s\n' "${word#initrd=}" ;;
+            *) kept+=("$word") ;;
+        esac
+    done
+    [ "$3" != options ] || printf '%s' "${kept[*]}"
+}
+
+version_has_modules() {
+    local dir
+    for dir in "${1}/usr/lib/modules/${2}" "${1}/lib/modules/${2}"; do
+        [ -d "${dir}/kernel" ] || [ -f "${dir}/modules.builtin" ] || [ -f "${dir}/modules.dep" ] \
+            || [ -f "${dir}/vmlinuz" ] || [ -f "${dir}/pkgbase" ] || continue
+        return 0
+    done
+    return 1
+}
+
+# True when VERSION's modules are gone from a system that has other kernels'
+# modules: Its image is a left-over copy, which starts without any.
+kernel_is_orphan() {
+    local root="$1" version="$2" dir
+    case "$version" in
+        *rescue*) return 1 ;;
+        [0-9]*.[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    version_has_modules "$root" "$version" && return 1
+    for dir in "${root}"/usr/lib/modules/* "${root}"/lib/modules/*; do
+        version_has_modules "$root" "${dir##*/}" && return 0
+    done
+    return 1
+}
+
+# The kernel version a UKI carries: Its .uname section, or else the version in
+# the kernel of its .linux section.
+uki_kernel_version() {
+    local file="$1" pe count optsize entry i name size raw linux_at="" uname=""
+    pe=$(image_le "$file" 60 4) || return 1
+    [ "$(dd if="$file" bs=1 skip="$pe" count=2 2>/dev/null)" = "PE" ] || return 1
+    count=$(image_le "$file" $((pe + 6)) 2) || return 1
+    optsize=$(image_le "$file" $((pe + 20)) 2) || return 1
+    (( count <= 96 )) || return 1
+    for (( i = 0; i < count; i++ )); do
+        entry=$(( pe + 24 + optsize + i * 40 ))
+        name=$(dd if="$file" bs=1 skip="$entry" count=8 2>/dev/null | tr -d '\0')
+        case "$name" in
+            .uname)
+                size=$(image_le "$file" $((entry + 8)) 4) || return 1
+                raw=$(image_le "$file" $((entry + 20)) 4) || return 1
+                (( size > 0 && size <= 256 )) || return 1
+                uname=$(dd if="$file" bs=1 skip="$raw" count="$size" 2>/dev/null | tr -d '\0\n ') ;;
+            .linux) linux_at=$(image_le "$file" $((entry + 20)) 4) || return 1 ;;
+        esac
+    done
+    if [ -n "$uname" ]; then
+        printf '%s' "$uname"
+    elif [ -n "$linux_at" ]; then
+        bzimage_version "$file" "$linux_at"
+    else
+        return 1
+    fi
+}
+
+# uki_carrying VERSION DIR... prints the first UKI in the DIRs that carries it.
+uki_carrying() {
+    local version="$1" dir file
+    shift
+    for dir in "$@"; do
+        for file in "$dir"/*.efi; do
+            [ -f "$file" ] || continue
+            if [ "$(uki_kernel_version "$file")" = "$version" ]; then
+                printf '%s' "$file"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+# True when an entry's initrd values name an initramfs. CPU microcode alone
+# (intel-ucode.img, amd-ucode.img) starts nothing.
+has_initramfs() {
+    local word
+    local -a words
+    while read -ra words; do
+        for word in "${words[@]}"; do
+            case "$word" in
+                \$*|*-ucode.img|*/microcode*) ;;
+                *) return 0 ;;
+            esac
+        done
+    done <<< "$1"
+    return 1
+}
+# END shared initrd rules
+
+# A snapshot started from a boot menu names itself in rootflags=. An entry that
+# follows the root mounts the default subvolume, so it must not keep that.
+without_snapshot_root() {
+    local word flags flag
+    local -a words parts kept=()
+    read -ra words <<< "$1"
+    for word in "${words[@]}"; do
+        if [[ "$word" == rootflags=* ]]; then
+            flags=""
+            IFS=, read -ra parts <<< "${word#rootflags=}"
+            for flag in "${parts[@]}"; do
+                [[ "$flag" =~ ^subvol(id)?= ]] && [[ "$flag" == */.snapshots/* ]] && continue
+                flags="${flags:+${flags},}${flag}"
+            done
+            [ -n "$flags" ] || continue
+            word="rootflags=${flags}"
+        fi
+        kept+=("$word")
+    done
+    printf '%s' "${kept[*]}"
 }
 
 # Emit one `initrd` line per existing image (microcode first, then the
 # initramfs), already mapped to the BLS path for this layout.
 find_initrd() {
     local version="$1"
-    local kernel_image="${2:-}"
-    for ucode in /boot/intel-ucode.img /boot/amd-ucode.img; do
-        [ -f "$ucode" ] && bls_path "$ucode"
+    local kernel_image="${2:-}" ucode flavor name
+    if [ "${kernel_image##*/}" = linux ]; then
+        while IFS= read -r name; do
+            [ -z "$name" ] || { volume_path "${name#"$SYSROOT"}"; printf '\n'; }
+        done < <(kernel_install_initrds "${SYSROOT}${kernel_image%/*}")
+        return 0
+    fi
+    if [ "${kernel_image##*/}" = vmlinuz ]; then
+        flavor=$(kernel_flavor "$SYSROOT" "$kernel_image" "$version")
+        while IFS= read -r ucode; do
+            [ -n "$ucode" ] && printf '%s\n' "$ucode"
+        done < <(limine_words "$SYSROOT" "$flavor" initrd)
+        name=$(initramfs_beside "${SYSROOT}${kernel_image%/*}" "$version" "$flavor" "$SYSROOT") \
+            && volume_path "${kernel_image%/*}/${name}"
+        return 0
+    fi
+    for ucode in intel-ucode.img amd-ucode.img; do
+        [ -f "${SYSROOT}/boot/${ucode}" ] && { bls_path "/boot/${ucode}"; printf '\n'; }
     done
-    # Version-named initramfs first (Debian/Fedora: initramfs-$version.img,
-    # initrd.img-$version). Then fall back to the kernel-image FLAVOR: Arch
-    # names its image vmlinuz-linux and its initramfs initramfs-linux.img,
-    # keyed on the flavor ("linux"), not the kernel version — so the
-    # version-based patterns miss it and the entry would ship initrd-less.
-    local flavor=""
-    case "$kernel_image" in
-        */vmlinuz-*) flavor="${kernel_image##*/vmlinuz-}" ;;
-    esac
-    local pattern
-    for pattern in \
-        "/boot/initramfs-${version}.img" \
-        "/boot/initrd.img-${version}" \
-        "/boot/initrd-${version}" \
-        "/boot/initramfs-${version}-fallback.img" \
-        ${flavor:+"/boot/initramfs-${flavor}.img"} \
-        ${flavor:+"/boot/initrd-${flavor}"} \
-        ${flavor:+"/boot/initramfs-${flavor}-fallback.img"}; do
-        if [ -f "$pattern" ]; then
-            bls_path "$pattern"
-            break
-        fi
+    flavor=$(kernel_flavor "$SYSROOT" "$kernel_image" "$version")
+    name=$(initramfs_beside "${SYSROOT}/boot" "$version" "$flavor" "$SYSROOT") && bls_path "/boot/${name}"
+    return 0
+}
+
+# The prefix of an entry's file name and its sort-key, chosen as lamboot-install
+# chooses them, so that both write the same entry.
+entry_token() {
+    local tok=""
+    if [ -r "${SYSROOT}/etc/kernel/entry-token" ]; then
+        read -r tok < "${SYSROOT}/etc/kernel/entry-token" || true
+    else
+        tok=$(os_release_value IMAGE_ID)
+        [ -n "$tok" ] || tok=$(os_release_value ID)
+    fi
+    [[ "$tok" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || tok=$(cat "${SYSROOT}/etc/machine-id" 2>/dev/null)
+    [[ "$tok" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || tok=linux
+    printf '%s' "$tok"
+}
+
+# Keeps the systemd-pcrlock components in step with the entries this hook
+# writes (tools/lamboot-pcrlock). A failure here only warns: a kernel install
+# never fails over a pcrlock policy.
+refresh_pcrlock() {
+    local tool="${LAMBOOT_PCRLOCK_TOOL:-}"
+    [ -n "$tool" ] || tool=$(command -v lamboot-pcrlock 2>/dev/null) || tool=/usr/local/bin/lamboot-pcrlock
+    [ -x "$tool" ] && [ -n "$ESP" ] || return 0
+    local status=0
+    "$tool" --quiet --esp "$ESP" "$@" || status=$?
+    # 7: There is no systemd-pcrlock here (systemd before 255), so nothing to
+    # keep in step.
+    [ "$status" -eq 0 ] || [ "$status" -eq 7 ] \
+        || printf "lamboot-kernel-hook: WARNING: lamboot-pcrlock %s didn't finish (exit %s); run lamboot-pcrlock generate and systemd-pcrlock make-policy\n" "$1" "$status" >&2
+    return 0
+}
+
+# After kernel-install's last step: Describe the entry of this kernel to
+# systemd-pcrlock, whoever wrote it.
+do_settled() {
+    local version="$1" f id
+    locate_entries
+    [ -n "$ESP" ] || return 0
+    for f in "$ESP"/loader/entries/*.conf "$BLS_DIR"/*.conf "$SYSROOT"/boot/loader/entries/*.conf; do
+        [ -f "$f" ] && [ "$(entry_value "$f" version)" = "$version" ] || continue
+        id="${f##*/}"
+        # Fedora's rescue entry can carry the version of the kernel it's made of.
+        [[ "$id" != *-0-rescue* ]] || continue
+        refresh_pcrlock add "${id%.conf}"
+        return 0
     done
+    # A UKI, for one.
+    refresh_pcrlock generate
+}
+
+# True when sdbootutil keeps the entries: Each names a snapshot, in its version
+# (1_7.3.10-1-default) and its root. One from here would be a second entry for
+# the same kernel, and none of sdbootutil's own steps would ever update it.
+sdbootutil_keeps_entries() {
+    command -v sdbootutil >/dev/null 2>&1 || return 1
+    grep -qsE '^version[[:space:]]+[0-9]+[_@]' "$ESP"/loader/entries/*.conf \
+        && grep -qsE '^options[[:space:]].*/\.snapshots/[0-9]+/snapshot' "$ESP"/loader/entries/*.conf
+}
+
+# True when systemd's 90-loaderentry writes the entry for this kernel-install
+# run. A masked plugin is an empty file or a link to /dev/null.
+loaderentry_writes() {
+    [ "${KERNEL_INSTALL_LAYOUT:-}" = bls ] || return 1
+    local plugin="${SYSROOT}/etc/kernel/install.d/90-loaderentry.install"
+    [ -e "$plugin" ] || [ -L "$plugin" ] || plugin="${SYSROOT}/usr/lib/kernel/install.d/90-loaderentry.install"
+    [ -s "$plugin" ]
+}
+
+# True when Fedora's 20-grub.install, which ran before this hook, writes the
+# entries. lamboot-install asks the same (grub_plugin_writes_entries).
+grub_plugin_writes() {
+    [ -s "${SYSROOT}/usr/lib/kernel/install.d/20-grub.install" ] \
+        && [ ! -e "${SYSROOT}/etc/kernel/install.d/20-grub.install" ] \
+        && grep -qsE '^GRUB_ENABLE_BLSCFG="?true"?[[:space:]]*$' "${SYSROOT}/etc/default/grub"
+}
+
+# True when an entry LamBoot didn't write is there for VERSION.
+others_entry_has_version() {
+    local f
+    for f in "$ESP"/loader/entries/*.conf "$BLS_DIR"/*.conf; do
+        [ -f "$f" ] && [ "$(awk '$1 == "version" { print $2; exit }' "$f")" = "$1" ] || continue
+        head -n 1 "$f" | grep -qE '^# Written by (lamboot|LamBoot)' || return 0
+    done
+    return 1
 }
 
 do_add() {
     local version="$1"
     local kernel_image="${2:-}"
 
-    find_esp
-    resolve_bls_dir
+    locate_entries
+    if sdbootutil_keeps_entries; then
+        echo "lamboot-kernel-hook: sdbootutil keeps the entries here; none written for ${version}"
+        return 0
+    fi
     PREFIX="$(boot_path_prefix)"
+    # kernel-install's copy under $BOOT, where one is complete.
+    local copy=""
+    copy=$(kernel_install_dir "$SYSROOT" "$ESP") && copy="${copy}/${version}/linux"
+    [ -f "$copy" ] && has_initramfs "$(kernel_install_initrds "${copy%/*}")" || copy=""
+    copy="${copy#"$SYSROOT"}"
+    [[ -z "$copy" || -z "$ESP" || "$copy" != "${ESP#"$SYSROOT"}"/* ]] || BLS_DIR="$ESP/loader/entries"
     mkdir -p "$BLS_DIR"
 
-    local distro_id distro_name
+    local distro_id distro_name token
     distro_id=$(get_distro_id)
     distro_name=$(get_distro_name)
-    local entry_file="${BLS_DIR}/${distro_id}-${version}.conf"
+    token=$(entry_token)
+    local entry_file="${BLS_DIR}/${token}-${version}.conf"
+    # Hooks up to 0.17 named entries after ID; keep one entry per kernel.
+    [ -f "$entry_file" ] || [ ! -f "${BLS_DIR}/${distro_id}-${version}.conf" ] \
+        || { entry_file="${BLS_DIR}/${distro_id}-${version}.conf"; token="$distro_id"; }
 
     if [ -f "$entry_file" ] && [ "$FORCE" != "1" ]; then
+        refresh_pcrlock add "${token}-${version}"
+        return 0
+    fi
+
+    if loaderentry_writes \
+        || { { [ -n "$copy" ] || grub_plugin_writes; } && others_entry_has_version "$version"; }; then
+        echo "lamboot-kernel-hook: kernel-install's entry is the entry for ${version}; none written"
         return 0
     fi
 
@@ -254,29 +1065,73 @@ do_add() {
     # source image produced an unbootable `linux //lib/modules/...` entry. So:
     # use a passed image only when it is already under /boot (Arch:
     # /boot/vmlinuz-linux), else prefer the /boot/vmlinuz-<version> copy.
-    local kernel_real=""
-    if [ -n "$kernel_image" ] && [ -f "$kernel_image" ] \
-       && [ "${kernel_image#/boot/}" != "$kernel_image" ]; then
-        kernel_real="$kernel_image"
-    elif [ -f "/boot/vmlinuz-${version}" ]; then
-        kernel_real="/boot/vmlinuz-${version}"
+    local kernel_real="" packaged="" limine=""
+    packaged=$(boot_image_of "$SYSROOT" "$version" "$ESP") || packaged=""
+    [ "${packaged##*/}" != vmlinuz ] || limine="$packaged"
+    if [ -n "$limine" ]; then
+        kernel_real="$limine"
+    elif [ -n "$copy" ]; then
+        kernel_real="$copy"
+    elif [ -n "$kernel_image" ] && [ -f "$kernel_image" ] \
+       && [ "${kernel_image#"${SYSROOT}"/boot/}" != "$kernel_image" ]; then
+        kernel_real="${kernel_image#"$SYSROOT"}"
+    elif [ -n "$packaged" ]; then
+        # The Arch family's /boot copy is named after the package, not the version.
+        kernel_real="$packaged"
     elif [ -n "$kernel_image" ] && [ -f "$kernel_image" ]; then
-        kernel_real="$kernel_image"
+        kernel_real="${kernel_image#"$SYSROOT"}"
     else
         die "Cannot find kernel image for version ${version}"
     fi
+    local flavor
+    flavor=$(kernel_flavor "$SYSROOT" "$kernel_real" "$version")
+    if [ -z "$limine" ] && limine_package_image "$SYSROOT" "$flavor" "$ESP" >/dev/null; then
+        echo "lamboot-kernel-hook: Limine hasn't copied ${version} yet; no .conf entry written from the old /boot copy"
+        return 0
+    fi
+    if kernel_is_orphan "$SYSROOT" "$version"; then
+        echo "lamboot-kernel-hook: ${version} has no modules installed; no .conf entry written"
+        return 0
+    fi
+    # kernel-install's staging copy is on the root filesystem, where an entry
+    # can't name it from a separate /boot or ESP. Where /boot has no copy,
+    # kernel-install's own entry is the entry.
+    case "$kernel_real" in
+        /usr/lib/*|/lib/*)
+            echo "lamboot-kernel-hook: ${version} has no copy under /boot; no .conf entry written"
+            return 0 ;;
+    esac
     local kernel_path
-    kernel_path=$(bls_path "$kernel_real")
+    kernel_path=$(volume_path "$kernel_real")
 
     local initrd_lines
     initrd_lines=$(find_initrd "$version" "$kernel_real")
 
     local cmdline
-    cmdline=$(ensure_root_in_cmdline "$(get_kernel_cmdline)")
+    cmdline=$(ensure_root_in_cmdline "$(get_kernel_cmdline "$flavor")")
+    ! entries_follow_root "$SYSROOT" || cmdline=$(without_snapshot_root "$cmdline")
+
+    # An entry that would panic is worse than none. Exit 0: A kernel install
+    # never fails over it.
+    local uki uki_only=0
+    preset_uki_only "$SYSROOT" "$flavor" && uki_only=1
+    if (( uki_only )) || ! has_initramfs "$initrd_lines"; then
+        if uki=$(uki_carrying "$version" "$ESP/EFI/Linux" "${SYSROOT}/boot/EFI/Linux"); then
+            echo "lamboot-kernel-hook: ${version} is in ${uki##*/} and has no initramfs outside it; no .conf entry written"
+            return 0
+        fi
+        if (( uki_only )) || kernel_needs_initrd "$SYSROOT" "$flavor" "$version" "$cmdline"; then
+            printf "lamboot-kernel-hook: WARNING: %s needs an initramfs and none was found; no boot entry written. Build it and run lamboot-install --update, or list the version in /etc/lamboot/no-initrd.\n" "$version" >&2
+            return 0
+        fi
+    fi
 
     local machine_id=""
-    [ -f /etc/machine-id ] && machine_id=$(cat /etc/machine-id)
+    [ -f "${SYSROOT}/etc/machine-id" ] && machine_id=$(cat "${SYSROOT}/etc/machine-id")
 
+    # Written aside and renamed: A power cut must not leave half an entry,
+    # which a later run would take for a finished one and keep.
+    local tmp="${entry_file}.lamboot-tmp.$$"
     {
         # lamboot-install --remove knows the hook's entries by this first line
         # (HOOK_ENTRY_MARK there); the specification ignores '#' lines.
@@ -284,7 +1139,7 @@ do_add() {
         echo "title      ${distro_name} (${version})"
         echo "version    ${version}"
         [ -n "$machine_id" ] && echo "machine-id ${machine_id}"
-        echo "sort-key   ${distro_id}"
+        echo "sort-key   ${token}"
         echo "linux      ${kernel_path}"
         if [ -n "$initrd_lines" ]; then
             echo "$initrd_lines" | while IFS= read -r line; do
@@ -292,25 +1147,454 @@ do_add() {
             done
         fi
         [ -n "$cmdline" ] && echo "options    ${cmdline}"
-    } > "$entry_file"
+    } > "$tmp" || { entry_not_written "$tmp" "$entry_file"; return 0; }
+    sync -f -- "$tmp" 2>/dev/null || sync 2>/dev/null || true
+    mv -f -- "$tmp" "$entry_file" || { entry_not_written "$tmp" "$entry_file"; return 0; }
+    sync -f -- "$entry_file" 2>/dev/null || sync 2>/dev/null || true
 
     echo "lamboot-kernel-hook: created ${entry_file}"
+    refresh_pcrlock add "${token}-${version}"
 }
 
 do_remove() {
     local version="$1"
 
-    find_esp
-    resolve_bls_dir
+    locate_entries
+    # An entry for kernel-install's copy on the ESP lies there, even beside a
+    # separate /boot.
+    [ -z "$ESP" ] || [ "$BLS_DIR" = "$ESP/loader/entries" ] \
+        || BLS_DIR="$ESP/loader/entries" remove_entries "$version"
+    remove_entries "$version"
+}
 
-    local distro_id
+remove_entries() {
+    local version="$1"
+    local distro_id token entry_file
     distro_id=$(get_distro_id)
-    local entry_file="${BLS_DIR}/${distro_id}-${version}.conf"
-
+    token=$(entry_token)
+    entry_file="${BLS_DIR}/${distro_id}-${version}.conf"
     if [ -f "$entry_file" ]; then
         rm -f "$entry_file"
         echo "lamboot-kernel-hook: removed ${entry_file}"
     fi
+    refresh_pcrlock remove "${distro_id}-${version}"
+    [ "$token" != "$distro_id" ] || return 0
+    # A name shared with systemd's kernel-install: Only an entry marked as ours.
+    entry_file="${BLS_DIR}/${token}-${version}.conf"
+    if [ -f "$entry_file" ] && head -n 1 "$entry_file" | grep -qE '^# Written by (lamboot|LamBoot)'; then
+        rm -f "$entry_file"
+        echo "lamboot-kernel-hook: removed ${entry_file}"
+    fi
+    refresh_pcrlock remove "${token}-${version}"
+}
+
+# The kernels this system has: The images in /boot whose modules are there.
+installed_versions() {
+    local image version
+    for image in "${SYSROOT}"/boot/vmlinuz-*; do
+        [ -f "$image" ] || continue
+        version=$(image_kernel_version "$SYSROOT" "$image") || continue
+        kernel_is_orphan "$SYSROOT" "$version" || printf '%s\n' "$version"
+    done | sort -u
+}
+
+# The directories LamBoot's writers use for this system's entries.
+entry_dirs() {
+    local boot="${SYSROOT}/boot/loader/entries"
+    [ -z "$ESP" ] || [ ! -d "$ESP/loader/entries" ] || printf '%s\n' "$ESP/loader/entries"
+    [ ! -d "$boot" ] || { [ -n "$ESP" ] && [ "$boot" -ef "$ESP/loader/entries" ]; } || printf '%s\n' "$boot"
+}
+
+entry_value() { awk -v k="$2" '$1 == k { sub(/^[^ \t]+[ \t]+/, ""); print; exit }' "$1" 2>/dev/null; }
+
+# True unless the entry names another installation's machine ID.
+entry_is_of_this_system() {
+    local theirs ours=""
+    theirs=$(entry_value "$1" machine-id)
+    { read -r ours < "${SYSROOT}/etc/machine-id"; } 2>/dev/null || true
+    [ -z "$theirs" ] || [ "$theirs" = "$ours" ]
+}
+
+written_by_lamboot() {
+    head -n 1 "$1" 2>/dev/null | grep -qE '^# Written by (lamboot|LamBoot)'
+}
+
+# The options of LamBoot's entry for the newest kernel. A new kernel starts with
+# what the last one did, whatever this system was started with: From GRUB, a
+# snapshot or a rescue line.
+newest_entry_options() {
+    local dir f version
+    while IFS= read -r dir; do
+        for f in "$dir"/*.conf; do
+            [ -f "$f" ] && written_by_lamboot "$f" && entry_is_of_this_system "$f" || continue
+            [[ "$(entry_value "$f" linux)" == */vmlinuz-[0-9]* ]] || continue
+            version=$(entry_value "$f" version)
+            printf '%s\t%s\n' "$version" "$(entry_value "$f" options)"
+        done
+    done < <(entry_dirs) | sort -V -t "$(printf '\t')" -k1,1 | tail -n 1 | cut -f2-
+}
+
+has_entry() {
+    local dir f
+    while IFS= read -r dir; do
+        for f in "$dir"/*.conf; do
+            [ -f "$f" ] && [ "$(entry_value "$f" version)" = "$1" ] && entry_is_of_this_system "$f" \
+                && return 0
+        done
+    done < <(entry_dirs)
+    return 1
+}
+
+# True when the file an entry calls PATH is there. PATH is from the top of the
+# filesystem that holds it: The root's, a separate /boot's or the ESP's.
+entry_target_exists() {
+    [ -f "${SYSROOT}$1" ] || [ -f "${SYSROOT}/boot$1" ] || { [ -n "$ESP" ] && [ -f "$ESP$1" ]; }
+}
+
+# True when an entry's kernel is gone: Its file is missing, or it names a
+# version that isn't installed and an image such as vmlinuz-linux that holds an
+# installed one with an entry of its own.
+entry_is_dead() {
+    local f="$1" installed="$2" linux version real image
+    linux=$(entry_value "$f" linux)
+    [[ "$linux" == */vmlinuz-* ]] || return 1
+    version=$(entry_value "$f" version)
+    grep -qxF -- "$version" <<< "$installed" && return 1
+    entry_target_exists "$linux" || return 0
+    [[ "${linux##*/}" != vmlinuz-[0-9]* ]] || return 1
+    image="${SYSROOT}/boot/${linux##*/}"
+    [ -f "$image" ] || return 1
+    real=$(image_kernel_version "$SYSROOT" "$image") || return 1
+    [ "$real" != "$version" ] && has_entry "$real"
+}
+
+# LamBoot's entries of this system whose kernel is gone.
+dead_entries() {
+    local installed="$1" dir f
+    while IFS= read -r dir; do
+        for f in "$dir"/*.conf; do
+            [ -f "$f" ] && written_by_lamboot "$f" && entry_is_of_this_system "$f" \
+                && entry_is_dead "$f" "$installed" && printf '%s\n' "$f"
+        done
+    done < <(entry_dirs)
+    return 0
+}
+
+remove_dead_entries() {
+    local f name
+    while IFS= read -r f; do
+        [ -n "$f" ] && rm -f -- "$f" || continue
+        echo "lamboot-kernel-hook: removed ${f}"
+        name="${f##*/}"
+        refresh_pcrlock remove "${name%.conf}"
+    done <<< "$(dead_entries "$1")"
+}
+
+# openSUSE's GRUB setup says nothing about which kernel came or went, so compare
+# what is installed with what has an entry. Never fails: It runs inside
+# grub2-mkconfig, which a kernel update waits for.
+do_sync() {
+    if find_esp; then
+        [ -d "$ESP/EFI/LamBoot" ] || return 0
+    elif entries_follow_root "$SYSROOT"; then
+        ESP=""
+    else
+        printf "lamboot-kernel-hook: WARNING: the ESP isn't mounted; LamBoot's boot entries weren't updated. Mount it and run lamboot-install --update.\n" >&2
+        return 0
+    fi
+    resolve_bls_dir
+    sdbootutil_keeps_entries && return 0
+
+    local installed version
+    installed=$(installed_versions)
+    # No kernel at all is more likely a /boot that isn't mounted.
+    [ -n "$installed" ] || return 0
+    SYNC_OPTIONS=$(newest_entry_options)
+    while IFS= read -r version; do
+        has_entry "$version" || (do_add "$version") \
+            || printf 'lamboot-kernel-hook: WARNING: no boot entry written for %s\n' "$version" >&2
+    done <<< "$installed"
+    remove_dead_entries "$installed"
+    sync -f -- "$BLS_DIR" 2>/dev/null || sync 2>/dev/null || true
+}
+
+# True where LamBoot's own hooks keep this system's entries. kernel-install,
+# sdbootutil (asked separately, it needs the ESP), Limine and Proxmox keep
+# theirs, and an installation without entries asked for none.
+hooks_keep_entries() {
+    grep -qsx 'no_bls=1' "${SYSROOT}/etc/lamboot/install-options" && return 1
+    command -v proxmox-boot-tool >/dev/null 2>&1 && return 1
+    limine_managed "$SYSROOT" && return 1
+    case "$(opensuse_loader_type "$SYSROOT")" in
+        grub2-efi|lamboot) return 0 ;;
+        ?*) return 1 ;;
+    esac
+    [ -f "${SYSROOT}/usr/share/libalpm/hooks/95-lamboot.hook" ] && return 0
+    [ -f "${SYSROOT}/etc/kernel/postinst.d/zz-lamboot" ] || return 1
+    case " $(os_release_value ID) $(os_release_value ID_LIKE) " in
+        *" debian "*|*" ubuntu "*) return 0 ;;
+    esac
+    return 1
+}
+
+# In a system restored to a state from before LamBoot was installed: Nothing
+# there will ever mend the entries, so the ones without a kernel go now.
+do_restored_without_lamboot() {
+    find_esp && [ -d "$ESP/EFI/LamBoot" ] || return 0
+    resolve_bls_dir
+    local installed
+    installed=$(installed_versions)
+    [ -z "$installed" ] || remove_dead_entries "$installed"
+    printf "lamboot-kernel-hook: the restored system is from before LamBoot was installed. LamBoot's menu still starts it. After the restart, run lamboot-install again to keep LamBoot, or lamboot-install --remove from a LamBoot download to take it off.\n" >&2
+}
+
+# An earlier --remove can have left /etc/lamboot behind, empty.
+has_lamboot() {
+    [ -n "$(ls -A "${SYSROOT}/etc/lamboot" 2>/dev/null)" ] || [ -f "${SYSROOT}/etc/kernel/postinst.d/zz-lamboot" ] \
+        || [ -f "${SYSROOT}/usr/share/libalpm/hooks/95-lamboot.hook" ]
+}
+
+# True unless this start is of something else than the installed system: A live
+# image, a read-only or overlaid root, or a snapshot. The entries belong to the
+# installed system.
+installed_system_running() {
+    local fstype opts fsroot default
+    fstype=$(findmnt -n -o FSTYPE --target / 2>/dev/null | tail -n 1)
+    opts=$(findmnt -n -o OPTIONS --target / 2>/dev/null | tail -n 1)
+    case "$fstype" in overlay|squashfs|tmpfs) return 1 ;; esac
+    [[ ",${opts}," != *,ro,* ]] || return 1
+    [ "$fstype" = btrfs ] || return 0
+    fsroot=$(findmnt -n -o FSROOT --target / 2>/dev/null | tail -n 1)
+    [[ "$fsroot" != */timeshift-btrfs/snapshots* ]] || return 1
+    # openSUSE runs from a Snapper snapshot, the default subvolume. Any other is
+    # one started from a menu.
+    if [[ "$fsroot" =~ snapshots/[0-9]+/snapshot$ ]]; then
+        default=$(btrfs subvolume get-default / 2>/dev/null)
+        [ "/${default##* path }" = "$fsroot" ] || return 1
+    fi
+    # Entries that name a subvolume name the installed system's.
+    local word flag
+    local -a words flags
+    read -ra words <<< "$(newest_entry_options)"
+    for word in "${words[@]}"; do
+        [[ "$word" == rootflags=* ]] || continue
+        IFS=, read -ra flags <<< "${word#rootflags=}"
+        for flag in "${flags[@]}"; do
+            [[ "$flag" == subvol=* ]] || continue
+            flag="${flag#subvol=}"
+            [ "/${flag#/}" = "$fsroot" ] || return 1
+        done
+    done
+    return 0
+}
+
+# Once at system start: After a restore the ESP's entries are of the state that
+# was replaced. Only that is mended: A running kernel without an entry, or an
+# entry whose kernel is gone.
+do_start_check() {
+    hooks_keep_entries || return 0
+    find_esp || entries_follow_root "$SYSROOT" || return 0
+    resolve_bls_dir
+    installed_system_running || return 0
+    local installed running
+    installed=$(installed_versions)
+    [ -n "$installed" ] || return 0
+    running=$(uname -r)
+    { grep -qxF -- "$running" <<< "$installed" && ! has_entry "$running"; } \
+        || [ -n "$(dead_entries "$installed")" ] || return 0
+    do_sync
+}
+
+# Timeshift's restore-hooks.d. With btrfs it runs in the system that's being
+# replaced, with the restored one in the subvolume @ beside it, so the sync runs
+# in a chroot of that, in a mount namespace that takes every mount with it. With
+# rsync the running root is the restored one.
+do_restored() {
+    hooks_keep_entries || return 0
+    if [ -z "${TS_SNAPSHOT_PATH:-}" ] \
+        || [ "$(findmnt -n -o FSTYPE --target / 2>/dev/null | tail -n 1)" != btrfs ]; then
+        do_sync
+        return 0
+    fi
+    # A snapshot of another filesystem is another system's.
+    [ "$(findmnt -n -o UUID --target "$TS_SNAPSHOT_PATH" 2>/dev/null | tail -n 1)" \
+        = "$(findmnt -n -o UUID --target / 2>/dev/null | tail -n 1)" ] || return 0
+    local work
+    work=$(mktemp -d /run/lamboot-restored.XXXXXX) || return 0
+    # The ESP's automount is this system's to trigger.
+    find_esp || true
+    unshare -m --propagation private "$BASH" "${BASH_SOURCE[0]}" restored-in "$work" \
+        || printf "lamboot-kernel-hook: WARNING: LamBoot's boot entries weren't brought to the restored state; the next start through LamBoot does it\n" >&2
+    rmdir "$work" 2>/dev/null || true
+}
+
+# The part of do_restored inside the mount namespace: WORK is an empty directory.
+restored_in() {
+    local work="$1" source dir
+    source=$(findmnt -n -o SOURCE --target / | tail -n 1)
+    mount -o subvol=@ "${source%%\[*}" "$work" || return 1
+    for dir in /proc /sys /dev; do
+        mount --rbind "$dir" "${work}${dir}" || return 1
+    done
+    for dir in /boot /efi /boot/efi; do
+        mountpoint -q "$dir" 2>/dev/null || continue
+        mount --rbind "$dir" "${work}${dir}" || return 1
+    done
+    mount -t tmpfs tmpfs "${work}/run" || return 1
+    [ ! -d /run/udev ] || { mkdir "${work}/run/udev" && mount --rbind /run/udev "${work}/run/udev"; }
+    cp -- "${BASH_SOURCE[0]}" "${work}/run/lamboot-kernel-hook" || return 1
+    chroot "$work" /bin/bash /run/lamboot-kernel-hook sync-kept
+}
+
+# The words of GRUB's command line that an entry takes over: Not the root's,
+# which each entry writer finds by itself, and nothing grub.cfg would still have
+# to expand.
+grub_words() {
+    local word
+    local -a words
+    read -ra words <<< "$1"
+    for word in "${words[@]}"; do
+        case "$word" in
+            root=*|rootflags=*|rw|ro|*[\$\"\'\\]*) ;;
+            *) printf '%s\n' "$word" ;;
+        esac
+    done
+}
+
+# Replace the entry's options, and its recorded hash in the install manifest
+# where the file was as recorded, so that it doesn't count as edited by hand.
+set_entry_options() {
+    local f="$1" new="$2" manifest="${ESP:+${ESP}/EFI/LamBoot/.install-manifest}" before after
+    before=$(sha256sum "$f" 2>/dev/null)
+    new="$new" awk '$1 == "options" && !done { print "options    " ENVIRON["new"]; done = 1; next } { print }' \
+        "$f" > "${f}.lamboot-tmp.$$" && mv -f -- "${f}.lamboot-tmp.$$" "$f" \
+        || { rm -f -- "${f}.lamboot-tmp.$$"; return 1; }
+    [ -n "$manifest" ] && [ -f "$manifest" ] || return 0
+    after=$(sha256sum "$f" 2>/dev/null)
+    sed "s|^sha256:${before%% *}  |sha256:${after%% *}  |" "$manifest" > "${manifest}.lamboot-tmp.$$" \
+        && mv -f -- "${manifest}.lamboot-tmp.$$" "$manifest" || rm -f -- "${manifest}.lamboot-tmp.$$"
+}
+
+# openSUSE runs grub2-mkconfig, and Debian update-grub, after /etc/default/grub
+# was changed, with its values exported. Only what changed since the last run goes to
+# the entries, so what add-option or an edit put there stays. The last values are
+# in /etc, which a rollback takes back along with the entries.
+do_grub_options() {
+    local state="${SYSROOT}/etc/lamboot/grub-cmdline" now old
+    now="${GRUB_CMDLINE_LINUX:-} ${GRUB_CMDLINE_LINUX_DEFAULT:-}"
+    if [ -f "$state" ]; then
+        old=$(cat "$state")
+        [ "$old" != "$now" ] || return 0
+    fi
+    if find_esp; then
+        [ -d "$ESP/EFI/LamBoot" ] || return 0
+    elif entries_follow_root "$SYSROOT"; then
+        ESP=""
+    else
+        return 0
+    fi
+    resolve_bls_dir
+    # The entries belong to the installed system, not to a snapshot started
+    # from a menu. A transactional update's new snapshot isn't running yet.
+    entries_follow_root "$SYSROOT" || installed_system_running || return 0
+    if [ ! -f "$state" ] || sdbootutil_keeps_entries; then
+        :
+    elif [ -f "$CMDLINE_FILE" ]; then
+        echo "lamboot-kernel-hook: ${CMDLINE_FILE} sets LamBoot's command line, so GRUB's change isn't taken over" >&2
+    else
+        local -a removed added
+        mapfile -t removed < <(grep -vxFf <(grub_words "$now") <(grub_words "$old"))
+        mapfile -t added < <(grep -vxFf <(grub_words "$old") <(grub_words "$now"))
+        local dir f word have new changed=0
+        while IFS= read -r dir; do
+            for f in "$dir"/*.conf; do
+                [ -f "$f" ] && written_by_lamboot "$f" && entry_is_of_this_system "$f" || continue
+                have=$(entry_value "$f" options)
+                [ -n "$have" ] || continue
+                new=" ${have} "
+                for word in "${removed[@]}"; do new="${new// "$word" / }"; done
+                for word in "${added[@]}"; do [[ "$new" == *" $word "* ]] || new+="$word "; done
+                new="${new# }"
+                new="${new% }"
+                [ "$new" = "$have" ] && continue
+                set_entry_options "$f" "$new" || continue
+                echo "lamboot-kernel-hook: ${f##*/} has GRUB's new kernel options" >&2
+                changed=1
+            done
+        done < <(entry_dirs)
+        (( ! changed )) || refresh_pcrlock generate >&2
+    fi
+    mkdir -p "${state%/*}" && printf '%s\n' "$now" > "$state"
+}
+
+# With a ZFS or btrfs root and Secure Boot, proxmox-boot-tool copies the kernels
+# to the top of its ESPs and runs update-grub with each of them mounted at
+# /boot. This writes an entry for each kernel on the ESP that has LamBoot, with
+# the options GRUB gives it, and follows the tool's pinned kernel.
+do_pbt_entries() {
+    local esp="$1" options word f version name dir pin conf tmp
+    [ -d "$esp/EFI/LamBoot" ] && compgen -G "$esp/EFI/proxmox/grub*.efi" >/dev/null || return 0
+    if [ -z "${GRUB_CMDLINE_LINUX+x}${GRUB_CMDLINE_LINUX_DEFAULT+x}" ]; then
+        # Not under grub-mkconfig, which passes them.
+        set +u
+        for f in "${SYSROOT}/etc/default/grub" "${SYSROOT}"/etc/default/grub.d/*.cfg; do
+            # shellcheck disable=SC1090
+            [ ! -r "$f" ] || . "$f" >/dev/null 2>&1
+        done
+        set -u
+    fi
+    if [ "$(findmnt -n -o FSTYPE /)" = zfs ]; then
+        options="root=ZFS=$(findmnt -n -o SOURCE /) ro"
+    else
+        options=$(cmdline_from_root_mount)
+        options="${options/ rw/ ro}"
+    fi
+    while IFS= read -r word; do
+        case " $options " in *" $word "*) ;; *) options+=" ${word}" ;; esac
+    done < <(grub_words "${GRUB_CMDLINE_LINUX:-} ${GRUB_CMDLINE_LINUX_DEFAULT:-}")
+
+    name=$(get_distro_name)
+    dir="$esp/loader/entries"
+    mkdir -p "$dir" || return 1
+    for f in "$esp"/vmlinuz-*; do
+        [ -f "$f" ] || continue
+        version="${f##*/vmlinuz-}"
+        if [ ! -f "$esp/initrd.img-${version}" ]; then
+            printf "lamboot-kernel-hook: WARNING: %s has no initramfs on the ESP; no entry written\n" "$version" >&2
+            continue
+        fi
+        conf="$dir/proxmox-${version}.conf"
+        # Written aside and renamed: A power cut must not leave half an entry.
+        tmp="$dir/.proxmox-entry.tmp"
+        {
+            echo "# Written by lamboot-kernel-hook"
+            echo "title      ${name} (${version})"
+            echo "version    ${version}"
+            echo "sort-key   proxmox"
+            echo "linux      /vmlinuz-${version}"
+            echo "initrd     /initrd.img-${version}"
+            echo "options    ${options}"
+        } > "$tmp" && mv -f "$tmp" "$conf" || return 1
+    done
+    for f in "$dir"/proxmox-*.conf; do
+        [ -f "$f" ] && written_by_lamboot "$f" || continue
+        version="${f##*/proxmox-}"
+        [ -f "$esp/vmlinuz-${version%.conf}" ] || rm -f -- "$f"
+    done
+
+    # The tool's own order: The pin for the next start, then the lasting one.
+    pin=$(head -n 1 "${SYSROOT}/etc/kernel/next-boot-pin" 2>/dev/null) || pin=""
+    [ -n "$pin" ] || pin=$(head -n 1 "${SYSROOT}/etc/kernel/proxmox-boot-pin" 2>/dev/null) || pin=""
+    conf="$esp/loader/loader.conf"
+    if [ ! -f "$conf" ] || written_by_lamboot "$conf"; then
+        if [ -n "$pin" ] && [ -f "$dir/proxmox-${pin}.conf" ]; then
+            printf '# Written by lamboot-kernel-hook for the kernel pinned with proxmox-boot-tool\ndefault proxmox-%s.conf\n' "$pin" > "$conf"
+        elif [ -f "$conf" ]; then
+            rm -f -- "$conf"
+        fi
+    fi
+    ESP="$esp"
+    refresh_pcrlock generate >&2
 }
 
 # Sourced by the test suite, the hook only defines its functions.
@@ -328,8 +1612,37 @@ case "$action" in
         [ -n "$version" ] || die "Usage: lamboot-kernel-hook remove KERNEL_VERSION"
         do_remove "$version"
         ;;
+    settled)
+        [ -n "$version" ] || die "Usage: lamboot-kernel-hook settled KERNEL_VERSION"
+        do_settled "$version"
+        ;;
+    sync)
+        do_sync
+        ;;
+    sync-kept)
+        if ! has_lamboot; then
+            do_restored_without_lamboot
+        elif hooks_keep_entries; then
+            do_sync
+        fi
+        ;;
+    start-check)
+        do_start_check
+        ;;
+    restored)
+        do_restored
+        ;;
+    restored-in)
+        restored_in "${2:?}"
+        ;;
+    grub-options)
+        do_grub_options
+        ;;
+    pbt-entries)
+        do_pbt_entries "${2:?}"
+        ;;
     *)
-        echo "Usage: lamboot-kernel-hook {add|remove} KERNEL_VERSION [KERNEL_IMAGE]" >&2
+        echo "Usage: lamboot-kernel-hook {add|remove} KERNEL_VERSION [KERNEL_IMAGE] | sync | start-check | restored | grub-options" >&2
         exit 1
         ;;
 esac

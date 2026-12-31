@@ -56,12 +56,16 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
-use ext4_view::{Ext4, Ext4Error};
+use ext4_view::{Ext4, Ext4Error, Ext4Read};
 use uefi::Handle;
 
 use crate::{
     block_source::{BlockIoSource, BlockSource, SourceReader},
-    fs_backend::{BackendTag, DirEntry, FileKind, FsBackend, FsError, Metadata, Path, Uuid},
+    ext4_claims_pure::{check_ext4_claims, SUPERBLOCK_LEN, SUPERBLOCK_OFFSET},
+    fs_backend::{
+        checked_full_read_len, BackendTag, DirEntry, FileKind, FsBackend, FsError, Metadata, Path,
+        Uuid,
+    },
     partitions::FsInfo,
 };
 
@@ -103,8 +107,7 @@ impl Ext4Backend {
     /// [`SourceReader`] adapter and boxed into ext4-view, which erases the
     /// concrete source type, so `Ext4Backend` itself stays non-generic.
     pub(crate) fn from_source<S: BlockSource + 'static>(source: S) -> Result<Self, FsError> {
-        let reader = SourceReader::new(source);
-        let ext4 = Ext4::load(Box::new(reader)).map_err(translate_ext4_error)?;
+        let ext4 = load_checked(SourceReader::new(source))?;
 
         // Extract the label via ext4-view's validated superblock
         // accessor rather than a second raw read. `to_str()` trims at
@@ -146,17 +149,17 @@ impl FsBackend for Ext4Backend {
 
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, FsError> {
         let p = ext4_path(path);
+        // ext4-view sizes the output `Vec` from the inode's size field, so the
+        // cap has to be checked before the crate allocates.
+        let size = self.ext4.metadata(p).map_err(translate_ext4_error)?.len();
+        checked_full_read_len(size)?;
         self.ext4.read(p).map_err(translate_ext4_error)
     }
 
     fn read_at(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
         let p = ext4_path(path);
         let mut file = self.ext4.open(p).map_err(translate_ext4_error)?;
-        file.seek_to(offset).map_err(translate_ext4_error)?;
-        let mut buf = alloc::vec![0u8; len];
-        let n = file.read_bytes(&mut buf).map_err(translate_ext4_error)?;
-        buf.truncate(n);
-        Ok(buf)
+        read_file_window(&mut file, offset, len)
     }
 
     fn exists(&mut self, path: &Path) -> Result<bool, FsError> {
@@ -201,8 +204,57 @@ impl FsBackend for Ext4Backend {
 /// Translate a LamBoot `&Path` to an `ext4_view::Path`. Both types use
 /// UTF-8 + forward-slash + absolute conventions, so this is a direct
 /// wrap — no reformatting.
+/// Reads `len` bytes at `offset`, or fewer only where the file ends first.
+///
+/// `File::read_bytes` returns at most one block per call, so one call isn't a
+/// window. `File::seek_to` walks the file's blocks once per block of the offset,
+/// which doesn't return for an offset near `u64::MAX`, so an offset at or past
+/// the end is answered without seeking, and the buffer is sized to what the file
+/// has, not to the caller's `len`.
+pub(crate) fn read_file_window(
+    file: &mut ext4_view::File,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, FsError> {
+    let size = file.metadata().len();
+    if offset >= size || len == 0 {
+        return Ok(Vec::new());
+    }
+    let available = size - offset;
+    let want = usize::try_from(available).map_or(len, |a| a.min(len));
+    file.seek_to(offset).map_err(translate_ext4_error)?;
+    let mut buf = alloc::vec![0u8; want];
+    let mut filled = 0;
+    while filled < want {
+        let n = file
+            .read_bytes(&mut buf[filled..])
+            .map_err(translate_ext4_error)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
 fn ext4_path(path: &Path) -> ext4_view::Path<'_> {
     ext4_view::Path::new(path.as_str())
+}
+
+/// Load an `Ext4` only after the superblock's size claims check out against
+/// the source length, because `Ext4::load` sizes allocations from them before
+/// it validates anything (see `ext4_claims_pure`). Shared by the LVM backend.
+pub(crate) fn load_checked<S: BlockSource + 'static>(
+    mut reader: SourceReader<S>,
+) -> Result<Ext4, FsError> {
+    let mut superblock = [0u8; SUPERBLOCK_LEN];
+    reader
+        .read(SUPERBLOCK_OFFSET, &mut superblock)
+        .map_err(|e| translate_ext4_error(Ext4Error::Io(e)))?;
+    check_ext4_claims(&superblock, reader.byte_len())
+        .map_err(|refusal| FsError::Corrupt(refusal.reason()))?;
+    Ext4::load(Box::new(reader)).map_err(translate_ext4_error)
 }
 
 /// Translate `ext4_view::Ext4Error` into `FsError`. Table per SDS-2 §7.

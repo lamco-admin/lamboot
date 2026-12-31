@@ -1,8 +1,7 @@
 """Website-claim verifier.
 
 Implements the CI-check portion of SPEC-NATIVE-TRUST-CHAIN §8.3
-("Marketing-discipline rules"). Given a checked-out lamboot-dev
-repository, walks a table of permitted public claims and confirms
+("Marketing-discipline rules"). Given a checkout of LamBoot's source, walks a table of permitted public claims and confirms
 each is backed by a code path or documented SDS line.
 
 The list of permitted claims is authoritative in
@@ -118,13 +117,13 @@ CLAIMS: "list[Claim]" = [
         ),
         evidence=[
             Evidence(
-                "lamboot-core/src/trust_log.rs",
-                r"pub\(crate\)\s+struct\s+TrustEvent",
+                "lamboot-core/src/trust_log_pure.rs",
+                r"pub\s+struct\s+TrustEvent",
                 "TrustEvent definition",
             ),
             Evidence(
                 "lamboot-core/src/trust_log.rs",
-                r"const\s+LOG_PATH.*boot-trust\.log",
+                r"const\s+SPEC_LOG_PATH.*boot-trust\.log",
                 "Canonical log path",
             ),
         ],

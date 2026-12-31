@@ -14,7 +14,12 @@ import io
 import json
 import os
 import pathlib
+import re
 from typing import Optional, Union
+
+# Highest boot.json schema_version this reader knows (core's
+# BOOT_REPORT_SCHEMA_VERSION). A larger one is read anyway and reported.
+KNOWN_SCHEMA_VERSION = 1
 
 
 @dataclasses.dataclass
@@ -55,20 +60,65 @@ class BootReport:
         return self.entry_type == "linux_legacy"
 
 
+def _read_text(source: Union[str, bytes, pathlib.Path, io.IOBase]) -> str:
+    if isinstance(source, (str, os.PathLike)) and not isinstance(source, bytes):
+        return pathlib.Path(source).read_text(encoding="utf-8", errors="replace")
+    if isinstance(source, bytes):
+        return source.decode("utf-8", errors="replace")
+    if hasattr(source, "read"):
+        data = source.read()
+        return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+    raise TypeError(f"unsupported source type: {type(source).__name__}")
+
+
 def parse(
     source: Union[str, bytes, pathlib.Path, io.IOBase],
 ) -> BootReport:
-    if isinstance(source, (str, os.PathLike)) and not isinstance(source, bytes):
-        text = pathlib.Path(source).read_text(encoding="utf-8", errors="replace")
-    elif isinstance(source, bytes):
-        text = source.decode("utf-8", errors="replace")
-    elif hasattr(source, "read"):
-        data = source.read()
-        text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
-    else:
-        raise TypeError(f"unsupported source type: {type(source).__name__}")
+    return _build(json.loads(_read_text(source)))
 
-    obj = json.loads(text)
+
+@dataclasses.dataclass
+class ReportRecovery:
+    """How a report that strict JSON refused was read anyway."""
+
+    reason: str
+    line: int
+    column: int
+    message: str
+
+
+def parse_tolerant(
+    source: Union[str, bytes, pathlib.Path, io.IOBase],
+) -> "tuple[BootReport, Optional[ReportRecovery]]":
+    """Read a boot report, recovering LamBoot's one known malformed form.
+
+    LamBoot before 0.11.1 wrote ``"path"`` (and the other string fields) into
+    boot.json without escaping, so a UEFI path such as ``\\boot\\vmlinuz``
+    carried bare backslashes and strict JSON refused the file (core's
+    ``write_boot_report``, fixed by commit c4ebbf3). Those writers never escaped
+    anything, so every backslash in such a file is a literal one; doubling them
+    gives the document the writer meant. Any other failure still raises.
+    """
+    text = _read_text(source)
+    try:
+        return _build(json.loads(text)), None
+    except json.JSONDecodeError as strict:
+        if not strict.msg.startswith("Invalid \\escape"):
+            raise
+        try:
+            obj = json.loads(text.replace("\\", "\\\\"))
+        except json.JSONDecodeError:
+            raise strict
+        recovery = ReportRecovery(
+            reason="unescaped backslashes (written by LamBoot before 0.11.1)",
+            line=strict.lineno,
+            column=strict.colno,
+            message=strict.msg,
+        )
+        return _build(obj), recovery
+
+
+def _build(obj: object) -> BootReport:
     if not isinstance(obj, dict):
         raise ValueError("boot report root is not a JSON object")
     return BootReport(

@@ -43,40 +43,39 @@ struct InitrdProvider {
     data_len: usize,
 }
 
-/// VenMedia device path node for LINUX_EFI_INITRD_MEDIA_GUID
-/// Layout: [Type(1) SubType(1) Length(2)] [GUID(16)] [EndType(1) EndSubType(1) EndLength(2)]
-#[repr(C, packed)]
-struct InitrdDevicePath {
-    // VenMedia node
-    media_type: u8,        // 0x04 = MEDIA_DEVICE_PATH
-    media_subtype: u8,     // 0x03 = MEDIA_VENDOR_DP
-    media_length: [u8; 2], // 20 = 4 + 16
-    vendor_guid: [u8; 16],
-    // End node
-    end_type: u8,        // 0x7F = END_DEVICE_PATH
-    end_subtype: u8,     // 0xFF = END_ENTIRE
-    end_length: [u8; 2], // 4
-}
-
 /// Handle to a registered initrd LoadFile2 provider.
 /// Drop uninstalls the protocols and frees memory.
 pub(crate) struct InitrdHandle {
     uefi_handle: Handle,
     provider_ptr: *mut InitrdProvider,
-    devpath_ptr: *mut InitrdDevicePath,
+    devpath_ptr: *mut [u8],
     data_ptr: *mut [u8],
 }
 
 impl InitrdHandle {
     /// Register an initrd with the UEFI firmware via LoadFile2 protocol.
-    ///
-    /// The initrd data must remain valid until this handle is dropped.
-    /// Uses Box::leak() internally to ensure stable memory addresses.
     pub(crate) fn register(
         initrd_data: Vec<u8>,
         diag_esp: Option<&mut crate::fs::Volume>,
     ) -> Result<Self> {
-        // v0.11.0: pve2 diagnostic — bracket each step. esp is optional
+        // The VenMedia node of the initrd GUID, then the end node.
+        let mut path = Vec::from([0x04, 0x03, 20, 0]);
+        path.extend_from_slice(&LINUX_INITRD_MEDIA_GUID.to_bytes());
+        path.extend_from_slice(&[0x7F, 0xFF, 4, 0]);
+        Self::register_at(path, initrd_data, diag_esp)
+    }
+
+    /// Offer `initrd_data` through LoadFile2 on a new handle with the device
+    /// path `device_path`, which is how an add-on reaches a UKI's stub too.
+    ///
+    /// The initrd data must remain valid until this handle is dropped.
+    /// Uses Box::leak() internally to ensure stable memory addresses.
+    pub(crate) fn register_at(
+        device_path: Vec<u8>,
+        initrd_data: Vec<u8>,
+        diag_esp: Option<&mut crate::fs::Volume>,
+    ) -> Result<Self> {
+        // v0.11.0 diagnostic: bracket each step. esp is optional
         // so existing call sites in tests don't need to pass it.
         let mut diag = diag_esp;
         macro_rules! diag {
@@ -95,17 +94,7 @@ impl InitrdHandle {
         diag!("IR3 after_box_into_raw\n");
         let data_slice_ptr = unsafe { (*data_ptr).as_ptr() };
 
-        let guid_bytes = LINUX_INITRD_MEDIA_GUID.to_bytes();
-        let devpath = Box::new(InitrdDevicePath {
-            media_type: 0x04,
-            media_subtype: 0x03,
-            media_length: 20u16.to_le_bytes(),
-            vendor_guid: guid_bytes,
-            end_type: 0x7F,
-            end_subtype: 0xFF,
-            end_length: 4u16.to_le_bytes(),
-        });
-        let devpath_ptr = Box::into_raw(devpath);
+        let devpath_ptr = Box::into_raw(device_path.into_boxed_slice());
         diag!("IR4 after_devpath_alloc\n");
 
         let provider = Box::new(InitrdProvider {
@@ -123,7 +112,7 @@ impl InitrdHandle {
             uefi::boot::install_protocol_interface(
                 None,
                 &DEVICE_PATH_GUID,
-                devpath_ptr as *const c_void,
+                devpath_ptr.cast::<u8>() as *const c_void,
             )?
         };
         diag!("IR7 after_install_devpath_protocol\n");
@@ -159,7 +148,7 @@ impl Drop for InitrdHandle {
             let _ = uefi::boot::uninstall_protocol_interface(
                 self.uefi_handle,
                 &DEVICE_PATH_GUID,
-                self.devpath_ptr as *const c_void,
+                self.devpath_ptr.cast::<u8>() as *const c_void,
             );
 
             // Reclaim leaked memory

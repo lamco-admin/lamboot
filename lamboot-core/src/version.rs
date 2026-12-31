@@ -38,6 +38,31 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// of the binary it installs.
 pub(crate) const NATIVE_FS_MARKER: &str = concat!("LAMBOOT_NATIVE_FS=", env!("LAMBOOT_NATIVE_FS"));
 
+/// Tells the installer that this loader goes by an entry's command line: It
+/// reads the btrfs subvolume `rootflags=` names and opens the logical volume
+/// `root=` names. An older loader lacks the marker, and the installer then
+/// judges the layout by what that one reads.
+pub(crate) const READS_ENTRY_ROOT_MARKER: &str = "LAMBOOT_READS_ENTRY_ROOT=1";
+
+/// Greppable version marker embedded in the .efi so the host-side installer can
+/// read which release is installed from the loader itself, not from a manifest
+/// that a hand-copied or restored loader leaves stale. Built from
+/// `CARGO_PKG_VERSION` with `concat!`, so it is the same constant `VERSION`
+/// reads and there is no second version site to keep in sync. `run_bootloader`
+/// logs it once so the literal is referenced and survives release dead-strip;
+/// the installer takes the first `LAMBOOT_VERSION=<semver>` match from the file.
+/// The trailing NUL is stored with the literal so the bytes after the version
+/// can never run into it and read as part of a pre-release suffix; callers
+/// that print it use [`VERSION_MARKER_TEXT`].
+pub(crate) const VERSION_MARKER: &str =
+    concat!("LAMBOOT_VERSION=", env!("CARGO_PKG_VERSION"), "\0");
+
+/// `VERSION_MARKER` without its NUL, for the boot log.
+pub(crate) const VERSION_MARKER_TEXT: &str = {
+    let (text, _nul) = VERSION_MARKER.split_at(VERSION_MARKER.len() - 1);
+    text
+};
+
 /// Packed `u32` form of the version for the `LamBootVersion` NVRAM
 /// variable: `(major << 16) | (minor << 8) | patch`. Built at compile
 /// time from the three split env vars so it can never disagree with

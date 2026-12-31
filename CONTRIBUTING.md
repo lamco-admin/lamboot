@@ -21,7 +21,8 @@ cd lamboot
 ```
 lamboot-core/src/
   main.rs         Boot orchestration (10-phase flow)
-  bls.rs          BLS Type 1 parser + UAPI.10 version sort
+  bls_parse.rs    BLS Type 1 parser + UAPI.10 version sort
+  bls.rs          Reads the entries of every volume, boot counting
   gui.rs          Double-buffered framebuffer + VGA font
   console.rs      Text console fallback
   boot_types.rs   Shared BootEntry/EntryKind/Icon + preflight result types
@@ -47,6 +48,13 @@ lamboot-core/src/
 - Handle absent protocols gracefully — never block boot for optional features
 - Keep binary size small — avoid unnecessary dependencies
 
+## Dependencies
+
+Ask first whether LamBoot needs it: The loader takes no dependency it can do without.
+
+A change that adds or updates a crate also updates `THIRD_PARTY_NOTICES.md` (`tools/gen-third-party-notices.py`).
+`cargo deny` checks licenses and sources.
+
 ## Adding Features
 
 ### New Boot Entry Type
@@ -63,7 +71,7 @@ Keep the type/variant edits in `boot_types.rs` — don't add boot-entry types to
 1. Create `lamboot-modules/your-module/` with `Cargo.toml` + `src/main.rs`
 2. Add to workspace members in root `Cargo.toml`
 3. Use `#![no_main]` `#![no_std]` with `#[entry]` and `uefi::helpers::init()`
-4. Add to `modules/manifest.toml` for a friendly name
+4. Add to `lamboot-modules/manifest.toml` for a friendly name, and to the module lists in `build.sh`
 5. Build: `cargo build --target x86_64-unknown-uefi --release -p your-module`
 
 > **Layer declaration is mandatory.** Every new module must declare its layer with a `//! Layer: N` doc comment matching the model in `docs/ARCHITECTURE-LAYERS.md` and be registered in `tools/layer-map.toml`. `tools/check-layers.py` runs in the pre-commit hook and in CI; it fails the build on a missing declaration or an upward (lower-on-higher) dependency. The layer graph is a verified acyclic DAG, so a new module may only depend on modules at its own layer or below.
@@ -77,6 +85,9 @@ Keep the type/variant edits in `boot_types.rs` — don't add boot-entry types to
 ## Testing
 
 ```bash
+# Host tests of the parsers and other pure code
+(cd lamboot-fs-tests && cargo test --locked)
+
 # QEMU test
 ./run-qemu.sh
 
@@ -113,17 +124,15 @@ refactor: extract BLS parser to separate crate
 
 - Advanced graphics (icons, themes, backgrounds)
 - Network boot support (HTTP/PXE)
-- UKI Type 2 PE section parsing
 - Localization framework
 - Touch screen input
-- NVMe diagnostic module implementation
 
 ## Issue Lifecycle
 
 LamBoot follows a release-anchored issue lifecycle:
 
 - **Open**: an issue stays open while the work it describes is incomplete or unshipped to users.
-- **Closed on release, not on commit**: a fix landing in `main` does not close its issue. The issue closes when a release that contains the fix is published. This keeps the issue tracker honest about what users actually have access to.
+- **Closed on release, not on commit**: a fix merged to `main` does not close its issue. The issue closes when a release that contains the fix is published. This keeps the issue tracker honest about what users actually have access to.
 
 If you're a contributor sending a PR, you do not need to close the linked issue. Reference it with `Refs #N` (rather than `Closes #N`) and let the maintainers close it as part of a release cycle. Using `Closes #N` is fine if the change ships imminently; just be aware the maintainers may reopen it briefly if the release is delayed.
 

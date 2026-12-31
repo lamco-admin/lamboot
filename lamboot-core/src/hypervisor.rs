@@ -1,14 +1,15 @@
 //! Layer: 0 — Platform Introspection.
 //!
-//! Hypervisor detection via CPUID.
+//! Hypervisor detection.
 //!
 //! Detects whether LamBoot is running inside a virtual machine and
-//! identifies the hypervisor vendor. Uses CPUID leaf 0x1 bit 31
-//! (hypervisor present) and leaf 0x40000000 (vendor signature).
-//!
-//! x86_64 only — aarch64 returns "not detected" gracefully.
+//! identifies the hypervisor. On x86_64 from CPUID leaf 0x1 bit 31
+//! (hypervisor present) and the vendor signatures (`hypervisor_cpuid`); elsewhere from
+//! SMBIOS and the ACPI FADT (`hypervisor_pure`).
 
 use alloc::string::String;
+
+use crate::smbios::SystemInfo;
 
 /// Hypervisor detection result
 #[derive(Debug, Clone)]
@@ -19,7 +20,7 @@ pub(crate) struct HypervisorInfo {
 
 /// Detect hypervisor presence and identify vendor via CPUID.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn detect_hypervisor() -> HypervisorInfo {
+pub(crate) fn detect_hypervisor(_firmware: &SystemInfo) -> HypervisorInfo {
     // CPUID leaf 0x1, ECX bit 31 = hypervisor present
     let (_, _, ecx, _) = cpuid(0x01, 0);
     if ecx & 0x8000_0000 == 0 {
@@ -29,49 +30,45 @@ pub(crate) fn detect_hypervisor() -> HypervisorInfo {
         };
     }
 
-    // CPUID leaf 0x40000000: hypervisor vendor signature in EBX:ECX:EDX
-    let (_, ebx, ecx, edx) = cpuid(0x4000_0000, 0);
+    let first = vendor_signature(0x4000_0000);
+    let behind = vendor_signature(0x4000_0100);
+    let name = crate::hypervisor_cpuid::hypervisor_from_signatures(&first, &behind)
+        .map(String::from)
+        .or_else(|| {
+            // An unknown vendor is shown as it signs itself.
+            let raw = core::str::from_utf8(&first)
+                .unwrap_or("unknown")
+                .trim_end_matches('\0');
+            (!raw.is_empty()).then(|| String::from(raw))
+        });
+    HypervisorInfo {
+        present: true,
+        name,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn vendor_signature(leaf: u32) -> [u8; 12] {
+    let (_, ebx, ecx, edx) = cpuid(leaf, 0);
     let mut sig = [0u8; 12];
     sig[0..4].copy_from_slice(&ebx.to_le_bytes());
     sig[4..8].copy_from_slice(&ecx.to_le_bytes());
     sig[8..12].copy_from_slice(&edx.to_le_bytes());
-
-    let name = match &sig {
-        b"KVMKVMKVM\0\0\0" => "KVM",
-        b"Microsoft Hv" => "Hyper-V",
-        b"VMwareVMware" => "VMware",
-        b"XenVMMXenVMM" => "Xen",
-        b" lrpepyh \0\0\0" => "Parallels",
-        b"VBoxVBoxVBox" => "VirtualBox",
-        _ => {
-            // Return raw signature as fallback
-            let s = core::str::from_utf8(&sig)
-                .unwrap_or("unknown")
-                .trim_end_matches('\0');
-            if s.is_empty() {
-                return HypervisorInfo {
-                    present: true,
-                    name: None,
-                };
-            }
-            return HypervisorInfo {
-                present: true,
-                name: Some(String::from(s)),
-            };
-        }
-    };
-
-    HypervisorInfo {
-        present: true,
-        name: Some(String::from(name)),
-    }
+    sig
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn detect_hypervisor() -> HypervisorInfo {
+pub(crate) fn detect_hypervisor(firmware: &SystemInfo) -> HypervisorInfo {
+    let vendor = crate::acpi::fadt_hypervisor_vendor().unwrap_or_default();
+    let name = crate::hypervisor_pure::hypervisor_from_firmware(
+        firmware.manufacturer.as_deref().unwrap_or(""),
+        firmware.product_name.as_deref().unwrap_or(""),
+        &vendor,
+    )
+    .map(String::from);
     HypervisorInfo {
-        present: false,
-        name: None,
+        present: name.is_some(),
+        name,
     }
 }
 

@@ -1,7 +1,7 @@
 # lamboot-inspect — diagnostic tool
 
 `lamboot-inspect` is LamBoot's Swiss-army-knife diagnostic tool. It reads every
-artefact LamBoot writes to the ESP, renders it for a human or an automation
+artifact LamBoot writes to the ESP, renders it for a human or an automation
 pipeline, and verifies LamBoot's public claims against the source of the
 installation it's examining.
 
@@ -10,34 +10,18 @@ EFI variables except to read them, and never uploads anything.
 
 ## Installation
 
-`lamboot-inspect` ships with every LamBoot release tarball under `tools/`:
+LamBoot's packages install `lamboot-inspect`, with its manual page and shell
+completions, and so do the lamboot-tools packages. In a release tarball it's at
+the top level and runs from there: `./lamboot-inspect summary`.
 
-```
-tools/
-├── lamboot-inspect              # entry-point script
-├── lamboot_inspect/             # implementation package
-└── completions/
-    ├── lamboot-inspect.bash     # bash completion
-    └── _lamboot-inspect         # zsh completion
-```
-
-The man page is not tracked in source — it is generated from the help registry
-(`tools/registry-to-man`) at release time, so it can't drift from the CLI. The
-release tarball ships it at `man/man1/lamboot-inspect.1`.
-
-Install system-wide:
+To install it by hand, keep the script and its `lamboot_inspect/` package in one
+directory and link the script:
 
 ```bash
-sudo install -m 0755 tools/lamboot-inspect /usr/local/bin/lamboot-inspect
-sudo cp -r tools/lamboot_inspect /usr/local/lib/
-tools/registry-to-man tools/lamboot-inspect man/man1   # generate the man page
-sudo install -m 0644 man/man1/lamboot-inspect.1 /usr/local/share/man/man1/
-sudo install -m 0644 tools/completions/lamboot-inspect.bash \
-    /etc/bash_completion.d/
+sudo mkdir -p /usr/local/share/lamboot
+sudo cp -r lamboot-inspect lamboot_inspect /usr/local/share/lamboot/
+sudo ln -s ../share/lamboot/lamboot-inspect /usr/local/bin/lamboot-inspect
 ```
-
-Or run directly from the release tarball — the script looks for its support
-package in the adjacent `lamboot_inspect/` directory.
 
 Only dependency: Python 3.9+. No `pip install` required.
 
@@ -92,12 +76,12 @@ $ lamboot-inspect dump
 
 ### `trust-log`
 
-Parses the JSON-lines trust log at `/loader/boot-trust.log` (schema v2 per
-`SPEC-NATIVE-TRUST-CHAIN.md` §6) and renders events in one of four modes:
+Parses the JSON-lines trust log at `/loader/boot-trust.log` (its fields are in
+the [security model](SECURITY-MODEL.md#5-trust-evidence-log)) and renders events in one of four modes:
 
 | Format     | Purpose                                                   |
 |------------|-----------------------------------------------------------|
-| `text`     | Human-readable, coloured. Default.                        |
+| `text`     | Human-readable, colored. Default.                        |
 | `json`     | Machine-readable, suitable for `jq`/scripts.              |
 | `timeline` | Compact sparkline. One event per line, ≤80 cols.          |
 | `stats`    | Aggregate counts + verify↔load SHA-256 invariant check.   |
@@ -108,9 +92,6 @@ Options:
 - `--errors-only` — show only failures and degraded-trust paths
 - `--no-sha`      — omit SHA-256 columns (narrower output)
 - `--strict`      — exit 4 if any records fail schema v2 validation
-
-**Exit codes:** 0 on clean parse, 2 on file not readable, 3 on total parse
-failure, 4 on schema violation (with `--strict`).
 
 ### `boot-log`
 
@@ -142,14 +123,11 @@ Shows full detail for one trust event, looked up by:
 
 ### `verify`
 
-Walks the SDS-4 §8.1 permitted-claims table and checks each is backed by
-code-path evidence in the checkout. Intended for CI and for auditors who
+Walks a table of LamBoot's public claims and checks that each is backed by
+evidence in the code of a source checkout. Intended for CI and for auditors who
 want to trace a public claim back to its code.
 
-Each claim lists a spec section (e.g. `SPEC-FS-BACKEND-TRAIT §6.4`) so a
-reviewer can confirm the claim matches the authoritative source.
-
-Exit code 5 if any claim is not substantiated. The tool prints the missing
+Exit code 2 if any claim is not substantiated. The tool prints the missing
 evidence anchors so the fix is actionable.
 
 ### `diagnose`
@@ -158,8 +136,9 @@ Reads the last boot's trust log and `boot.json` and reports what went wrong,
 with a recommendation for each finding: a kernel that failed verification, a
 boot that fell back to another entry, a crash loop, no entries found, and so
 on. `--explain` adds the reasoning behind each finding, `--severity` sets the
-lowest level shown, and `--strict` makes warnings count toward the exit code.
-A clean boot prints no findings.
+lowest level shown. It exits 2 when it finds an error, and with `--strict` 4 when
+the trust log's integrity is violated; warnings alone exit 0. A clean boot prints
+no findings.
 
 ### `history`
 
@@ -173,6 +152,16 @@ The trust log is appended to at every boot. `lamboot-trust-rotate`, run by
 `/var/log/lamboot/boot-trust.<UTC time>.log` once the log passes 64 boots or
 512 KB, keeps the last 20 boots on the ESP, and keeps 12 archives. It never
 splits a boot, and it leaves the log whole when the archive can't be written.
+
+### `diff`
+
+Compares two boots on record and names what changed for the worse: trust,
+kernel, preflight findings.
+
+### `attest`
+
+Shows the measured-boot state, and with `--out FILE` writes it as an attestation
+document.
 
 ### `dump`
 
@@ -190,24 +179,24 @@ Produces a tar.gz diagnostic bundle containing:
 Best-effort: missing tools (`efibootmgr`, `mokutil`) are noted in
 `collection.log` rather than failing the bundle.
 
-Attach the resulting tar.gz to a GitHub issue.
+Host name, machine ID, UUIDs and the kernel's root device are redacted unless you
+give `--no-redact`. Look through the bundle, then attach it to a GitHub issue.
 
 ## Exit codes
 
-| Code | Meaning                                                           |
-|------|-------------------------------------------------------------------|
-| 0    | Success                                                           |
-| 1    | Usage error (unknown subcommand, bad argument)                    |
-| 2    | Source file unreadable                                            |
-| 3    | Parse error                                                       |
-| 4    | Schema violation (`--strict` only)                                |
-| 5    | Verification failed                                               |
-| 6    | Dump collection failed                                            |
+| Code | Meaning |
+|------|---------|
+| 0 | Success, warnings included |
+| 1 | Wrong usage, or a file is missing or can't be parsed |
+| 2 | Problems found: errors in the log, a failed `verify`, or a dump without the ESP's files |
+| 3 | Nothing to judge: This machine never booted LamBoot |
+| 4 | With `--strict`: The trust log violates its schema or its integrity |
+| 7 | The files need root to read |
 
 ## Environment variables
 
-- `NO_COLOR`                   — disable ANSI colour output
-- `LAMBOOT_DIAG_FORCE_COLOR=1` — force colour even when piped
+- `NO_COLOR`                   — disable ANSI color output
+- `LAMBOOT_DIAG_FORCE_COLOR=1` — force color even when piped
 
 ## CI integration
 
@@ -219,7 +208,7 @@ step:
   run: lamboot-inspect verify --repo . --verbose
 ```
 
-Exit code 5 fails the workflow.
+A claim that isn't backed fails the step.
 
 ## Development
 

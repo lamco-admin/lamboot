@@ -52,7 +52,7 @@ ext4-view = { version = "1.0.0", default-features = false }
 # Published to crates.io as `lambutter`. Features: enable all three compression
 # backends (zstd default + zlib + lzo) so any distro's btrfs /boot is
 # readable regardless of compress=… mount opt.
-lambutter = { version = "0.5.0", default-features = false, features = ["zstd", "zlib", "lzo"] }
+lambutter = { version = "0.6.0", default-features = false, features = ["zstd", "zlib", "lzo"] }
 
 # Path B (native XFS read backend): lamxfs is the Lamco-authored clean-room
 # no_std read-only XFS reader — the #1 RHEL-family de-bundling gap (XFS is the
@@ -60,7 +60,7 @@ lambutter = { version = "0.5.0", default-features = false, features = ["zstd", "
 # lambutter for btrfs and ext4-view for ext4. Published to crates.io as
 # `lamxfs`. no_std by default (no `std` feature) — the
 # read path forbids unsafe and never panics on hostile media.
-lamxfs = { version = "0.1.3", default-features = false, optional = true }
+lamxfs = { version = "0.1.4", default-features = false, optional = true }
 
 # Native read-only exFAT backend: lamexfat is the Lamco-authored no_std reader
 # for removable/utility media — an exFAT USB stick or SD card holding a kernel +
@@ -69,7 +69,7 @@ lamxfs = { version = "0.1.3", default-features = false, optional = true }
 # ext4/btrfs/xfs/FAT backends. Published to crates.io as `lamexfat`.
 # no_std by default; the read path forbids unsafe and caps every
 # allocation against a hostile DataLength.
-lamexfat = { version = "0.1.2", default-features = false, optional = true }
+lamexfat = { version = "0.2.0", default-features = false, optional = true }
 
 # Native read-only ZFS backend: lamzfs is the Lamco-authored no_std reader for a
 # ZFS boot pool — the unencrypted `bpool` of an Ubuntu/Debian root-on-ZFS install
@@ -78,7 +78,7 @@ lamexfat = { version = "0.1.2", default-features = false, optional = true }
 # never the ESP and never read by the ext4/btrfs/xfs backends, so it does not
 # overlap them. Published to crates.io as `lamzfs`. Default
 # features off; codecs + mirror enabled explicitly.
-lamzfs = { version = "0.1.4", default-features = false, features = [
+lamzfs = { version = "0.2.0", default-features = false, features = [
     "lz4",
     "zstd",
     "gzip",
@@ -93,7 +93,7 @@ lamzfs = { version = "0.1.4", default-features = false, features = [
 # read kernels from Linux roots that live on a logical volume — primarily
 # Proxmox VE hosts (which install pve-root as a linear LV on a single PV).
 # Published to crates.io as `lamlvm`.
-lamlvm = { version = "0.1.3", default-features = false }
+lamlvm = { version = "0.2.0", default-features = false }
 
 # embedded-io: required to bridge UEFI BlockIO into the no_std `Read + Seek`
 # trait surface that lamlvm consumes. Same version line lamlvm pins.
@@ -110,7 +110,7 @@ embedded-io = { version = "0.6", default-features = false, features = ["alloc"] 
 # constructible write surface. Features: `alloc` (LamBoot is alloc) + `lfn` (so
 # `vmlinuz-*` long names resolve); `unicode` omitted (kernel/initrd names are
 # ASCII) to keep the signed binary smaller.
-fatfs = { package = "lamfat", version = "0.4.3", default-features = false, features = ["alloc", "lfn"] }
+fatfs = { package = "lamfat", version = "0.5.0", default-features = false, features = ["alloc", "lfn"] }
 
 # lamfold: the Lamco-authored no_std read-only media-filesystem stack (Family A:
 # iso/udf/squashfs/erofs/cramfs/romfs over a BlockSource, with the fs-verity
@@ -124,15 +124,15 @@ fatfs = { package = "lamfat", version = "0.4.3", default-features = false, featu
 # zstd+lzma (the full compressed-COMPACT head set — RHEL/immutable-distro EROFS
 # defaults to deflate/zstd/lzma over big-pcluster), iso/cramfs→deflate. Phase 1
 # wires the low-risk frontends; squash (xz/zstd/lzo) and udf land in phase 2.
-lamfold = { version = "0.1.5", default-features = false, features = ["verify"], optional = true }
-lamfold-erofs = { version = "0.1.3", default-features = false, features = ["verity", "lz4", "deflate", "zstd", "lzma"], optional = true }
-lamfold-iso = { version = "0.1.2", default-features = false, features = ["zisofs"], optional = true }
-lamfold-cramfs = { version = "0.1.0", default-features = false, optional = true }
-lamfold-romfs = { version = "0.1.1", default-features = false, optional = true }
+lamfold = { version = "0.2.0", default-features = false, features = ["verify"], optional = true }
+lamfold-erofs = { version = "0.2.0", default-features = false, features = ["verity", "lz4", "deflate", "zstd", "lzma"], optional = true }
+lamfold-iso = { version = "0.2.0", default-features = false, features = ["zisofs"], optional = true }
+lamfold-cramfs = { version = "0.2.0", default-features = false, optional = true }
+lamfold-romfs = { version = "0.2.0", default-features = false, optional = true }
 # Phase 2: squash (all five codecs — gzip/xz/zstd/lz4/lzo, pulling ruzstd/
 # lzma-rust2/lzokay, all verified to build no_std-UEFI) + udf (no codec).
-lamfold-squash = { version = "0.1.1", default-features = false, features = ["gzip", "xz", "zstd", "lz4", "lzo"], optional = true }
-lamfold-udf = { version = "0.1.1", default-features = false, optional = true }
+lamfold-squash = { version = "0.2.0", default-features = false, features = ["gzip", "xz", "zstd", "lz4", "lzo"], optional = true }
+lamfold-udf = { version = "0.2.0", default-features = false, optional = true }
 
 # SDS-3: the native PE loader (`pe_loader_pure.rs`) hand-rolls its PE/COFF
 # header read from fixed offsets — no third-party PE parser. goblin was

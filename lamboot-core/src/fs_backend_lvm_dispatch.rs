@@ -43,12 +43,12 @@
 use alloc::{boxed::Box, format, string::String, vec};
 
 use embedded_io::{Seek as EioSeek, SeekFrom as EioSeekFrom};
-use uefi::Handle;
 
 use crate::{
-    block_source::{BlockIoSource, BlockSource},
+    block_source::{BlockIoSource, BlockSource, Region},
     fs_backend::{BackendTag, FsBackend, FsError, Uuid},
     fs_backend_lvm::{translate_lvm_error, translate_open_lv_error},
+    lv_open_reason_pure::{NO_KNOWN_FILESYSTEM, NO_SUCH_LV},
 };
 
 // ---------------------------------------------------------------------------
@@ -65,7 +65,7 @@ pub(crate) struct OpenedLv {
 }
 
 impl OpenedLv {
-    /// Open the LVM PV on `handle`, parse the VG metadata, and open the
+    /// Open the LVM PV in `region`, parse the VG metadata, and open the
     /// LV named `lv_name`. Returns a reader positioned at byte 0 of the
     /// LV plus the identification fields backends need.
     ///
@@ -73,19 +73,19 @@ impl OpenedLv {
     /// lookup). A "no LV with this name in this VG" outcome surfaces
     /// as `FsError::Unsupported` so the caller can iterate the LV-name
     /// candidate list without misinterpreting it as a real I/O failure.
-    pub(crate) fn open(handle: Handle, lv_name: &str) -> Result<Self, FsError> {
-        let pv = BlockIoSource::open(handle)?;
+    pub(crate) fn open(region: Region, lv_name: &str) -> Result<Self, FsError> {
+        let pv = BlockIoSource::open_region(region)?;
         let lvm = lamlvm::Lvm2::open(pv).map_err(|e| translate_lvm_error(&e))?;
         let vg_name = String::from(lvm.vg_name());
 
         // Re-open the PV reader because Lvm2::open consumed the first.
         // lamlvm parses metadata at open time and stores the result;
         // the parsed structures don't keep the reader.
-        let pv = BlockIoSource::open(handle)?;
+        let pv = BlockIoSource::open_region(region)?;
         let owned = lvm
             .open_lv_owned_by_name(lv_name, pv)
             .map_err(|e| translate_open_lv_error(&e))?
-            .ok_or(FsError::Unsupported("no LV with that name in this VG"))?;
+            .ok_or(FsError::Unsupported(NO_SUCH_LV))?;
 
         let lv_len = owned.len();
         let vg_lv = format!("{vg_name}/{lv_name}");
@@ -227,6 +227,21 @@ pub(crate) fn probe_source_superblock<S: BlockSource>(reader: &mut S) -> Result<
         }
     }
 
+    // A UDF Bridge disc carries ISO 9660 and UDF, and the UDF tree is the
+    // complete one: Windows install media leave only a readme in the ISO 9660
+    // view. So UDF is asked first. Without an anchor the UDF reader can't open
+    // the volume, and ISO 9660 still can. The same goes for a bridge disc whose
+    // UDF structures are damaged: It stays readable as ISO 9660, where a pure
+    // UDF volume has nothing to fall back to and fails when it's mounted.
+    const ISO_MAGIC_AT: usize = 0x8001;
+    let bridge = filled >= ISO_MAGIC_AT + 5 && &buf[ISO_MAGIC_AT..ISO_MAGIC_AT + 5] == b"CD001";
+    if has_udf_recognition_sequence(buf.get(..filled).unwrap_or_default())
+        && probe_udf_anchor(reader)?
+        && (!bridge || udf_volume_opens(reader)?)
+    {
+        return Ok(ProbedFs::Udf);
+    }
+
     // ISO 9660 Primary Volume Descriptor: standard identifier "CD001" at byte
     // 0x8001 (sector 16, +1 past the volume-descriptor type byte).
     const ISO_MAGIC_OFFSET: usize = 0x8001;
@@ -293,29 +308,112 @@ pub(crate) fn probe_source_superblock<S: BlockSource>(reader: &mut S) -> Result<
     Ok(ProbedFs::Unknown)
 }
 
-/// UDF detection: the Anchor Volume Descriptor Pointer sits at logical sector
-/// 256 (× 2048 = 512 KiB), past `PROBE_BYTES`. Read its descriptor-tag
-/// identifier and check it is 2 (AVDP) — the same test `lamfold-udf`'s own probe
-/// applies. Rewinds the reader; a source too short to reach sector 256 is simply
-/// not UDF.
-fn probe_udf_anchor<S: BlockSource>(reader: &mut S) -> Result<bool, FsError> {
-    const UDF_SECTOR: u64 = 2048;
-    const AVDP_SECTOR: u64 = 256;
-    const TAG_AVDP: u16 = 2;
+/// Whether the UDF reader can open the volume and list its root. Without the
+/// `media` feature nothing mounts UDF, so there's nothing to try.
+#[cfg_attr(
+    not(feature = "media"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only the media build can fail here; the reduced build keeps the same signature for its one caller"
+    )
+)]
+fn udf_volume_opens<S: BlockSource>(reader: &mut S) -> Result<bool, FsError> {
+    #[cfg(feature = "media")]
+    {
+        use lamfold::FoldFrontend;
 
-    seek_or_err(reader, AVDP_SECTOR * UDF_SECTOR)?;
-    let mut tag = [0u8; 2];
-    let mut filled = 0usize;
-    while filled < tag.len() {
-        let n = reader.read(&mut tag[filled..]).map_err(io_err)?;
-        if n == 0 {
-            seek_or_err(reader, 0)?; // shorter than sector 256 → not UDF
-            return Ok(false);
+        let nov = lamfold::NoVerifier;
+        let mut cx = lamfold::SubstrateCtx { verifier: &nov };
+        let source = crate::block_source::SourceReader::new(&mut *reader);
+        let usable = match lamfold_udf::Udf::open(source, &mut cx) {
+            Ok(mut fs) => {
+                let root = fs.root();
+                fs.read_dir(root, &mut cx).is_ok()
+            }
+            Err(_) => false,
+        };
+        seek_or_err(reader, 0)?;
+        Ok(usable)
+    }
+    #[cfg(not(feature = "media"))]
+    {
+        let _ = reader;
+        Ok(true)
+    }
+}
+
+/// Whether the volume recognition area (ECMA-167 2/8), which starts at byte
+/// 32768, declares a UDF file structure with `NSR02` or `NSR03`. It's a run of
+/// 2048-byte descriptors, with gaps of zeros where the sectors are 4096 bytes,
+/// and it ends at anything else.
+fn has_udf_recognition_sequence(start_of_volume: &[u8]) -> bool {
+    const RECOGNITION_AREA: usize = 0x8000;
+    start_of_volume
+        .get(RECOGNITION_AREA..)
+        .unwrap_or_default()
+        .as_chunks::<2048>()
+        .0
+        .iter()
+        .map_while(|d| match d.get(1..6)? {
+            b"NSR02" | b"NSR03" => Some(true),
+            b"CD001" | b"BEA01" | b"BOOT2" | b"CDW02" | b"TEA01" => Some(false),
+            _ => d.get(..6)?.iter().all(|&b| b == 0).then_some(false),
+        })
+        .any(|declares_udf| declares_udf)
+}
+
+/// UDF detection: An Anchor Volume Descriptor Pointer (ECMA-167 3/10.2) sits at
+/// sector 256, and again 256 sectors before the last one and in the last one
+/// (OSTA UDF 2.2.3), and the sector size is the logical block size, which
+/// volumes are written with at 512, 1024, 2048 and 4096 bytes. Past
+/// `PROBE_BYTES`, so each place is a targeted 16-byte read of its descriptor
+/// tag. The tag records the sector it was written for and has a checksum, which
+/// is what tells the sector sizes apart. Rewinds the reader; a source too
+/// short to reach any of them is simply not UDF.
+fn probe_udf_anchor<S: BlockSource>(reader: &mut S) -> Result<bool, FsError> {
+    const TAG_AVDP: u16 = 2;
+    const FIRST_ANCHOR: u64 = 256;
+    const SECTOR_SIZES: [u64; 4] = [2048, 512, 1024, 4096];
+
+    let len = reader.byte_len();
+    // `None` is sector 256, `Some(n)` is n sectors before the last one.
+    for back in [None, Some(FIRST_ANCHOR), Some(0)] {
+        for size in SECTOR_SIZES {
+            let sector = match back {
+                None => Some(FIRST_ANCHOR),
+                Some(back) => (len / size).checked_sub(1 + back),
+            };
+            let Some(sector) = sector else { continue };
+            let Some(at) = sector.checked_mul(size).filter(|at| at + 16 <= len) else {
+                continue;
+            };
+            let mut tag = [0u8; 16];
+            seek_or_err(reader, at)?;
+            let mut filled = 0usize;
+            while filled < tag.len() {
+                match reader.read(&mut tag[filled..]).map_err(io_err)? {
+                    0 => break,
+                    n => filled += n,
+                }
+            }
+            let checksum = tag
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != 4)
+                .fold(0u8, |sum, (_, &b)| sum.wrapping_add(b));
+            let location = u32::from_le_bytes([tag[12], tag[13], tag[14], tag[15]]);
+            if filled == tag.len()
+                && u16::from_le_bytes([tag[0], tag[1]]) == TAG_AVDP
+                && checksum == tag[4]
+                && u64::from(location) == sector
+            {
+                seek_or_err(reader, 0)?;
+                return Ok(true);
+            }
         }
-        filled += n;
     }
     seek_or_err(reader, 0)?;
-    Ok(u16::from_le_bytes(tag) == TAG_AVDP)
+    Ok(false)
 }
 
 fn seek_or_err<S: EioSeek>(reader: &mut S, pos: u64) -> Result<(), FsError> {
@@ -360,6 +458,7 @@ pub(crate) struct LvmDispatch {
     pub(crate) fs_uuid: Option<Uuid>,
     pub(crate) label: Option<String>,
     pub(crate) vg_lv: String,
+    pub(crate) short_volume: Option<crate::fs_backend_btrfs::ShortVolume>,
 }
 
 /// Open the named LV on `handle`, probe its superblock, and construct
@@ -367,8 +466,8 @@ pub(crate) struct LvmDispatch {
 /// point for LVM-on-FS mounting. Callers should NOT invoke the
 /// individual backend `from_lv_parts` factories directly — go through
 /// this function so the probe-and-dispatch path stays unified.
-pub(crate) fn open_lvm_lv_backend(handle: Handle, lv_name: &str) -> Result<LvmDispatch, FsError> {
-    let mut opened = OpenedLv::open(handle, lv_name)?;
+pub(crate) fn open_lvm_lv_backend(region: Region, lv_name: &str) -> Result<LvmDispatch, FsError> {
+    let mut opened = OpenedLv::open(region, lv_name)?;
     let kind = probe_source_superblock(&mut opened.reader)?;
     let OpenedLv { reader, vg_lv } = opened;
 
@@ -384,19 +483,22 @@ pub(crate) fn open_lvm_lv_backend(handle: Handle, lv_name: &str) -> Result<LvmDi
                 fs_uuid,
                 label,
                 vg_lv,
+                short_volume: None,
             })
         }
         ProbedFs::Btrfs => {
             let backend =
-                crate::fs_backend_lvm_btrfs::LvmBtrfsBackend::from_lv_parts(reader, vg_lv.clone())?;
+                crate::fs_backend_lvm_btrfs::LvmBtrfsBackend::from_lv_parts(reader, &vg_lv)?;
             let fs_uuid = FsBackend::uuid(&backend);
             let label = FsBackend::label(&backend).map(String::from);
+            let short_volume = backend.short_volume();
             Ok(LvmDispatch {
                 backend: Box::new(backend),
                 backend_tag: crate::fs_backend_lvm_btrfs::LVM_BTRFS_BACKEND_TAG,
                 fs_uuid,
                 label,
                 vg_lv,
+                short_volume,
             })
         }
         #[cfg(feature = "xfs")]
@@ -417,6 +519,7 @@ pub(crate) fn open_lvm_lv_backend(handle: Handle, lv_name: &str) -> Result<LvmDi
                 fs_uuid,
                 label,
                 vg_lv,
+                short_volume: None,
             })
         }
         #[cfg(not(feature = "xfs"))]
@@ -436,6 +539,7 @@ pub(crate) fn open_lvm_lv_backend(handle: Handle, lv_name: &str) -> Result<LvmDi
                 fs_uuid,
                 label,
                 vg_lv,
+                short_volume: None,
             })
         }
         ProbedFs::Erofs
@@ -451,9 +555,7 @@ pub(crate) fn open_lvm_lv_backend(handle: Handle, lv_name: &str) -> Result<LvmDi
                 "a lamfold media filesystem on an LV is mounted via dispatch_fs_over_source",
             ))
         }
-        ProbedFs::Unknown => Err(FsError::Unsupported(
-            "LV superblock did not match any supported filesystem (ext2/3/4, btrfs, xfs, or FAT)",
-        )),
+        ProbedFs::Unknown => Err(FsError::Unsupported(NO_KNOWN_FILESYSTEM)),
     }
 }
 
@@ -603,12 +705,6 @@ pub(crate) fn dispatch_media_fs_over_source<S: BlockSource + 'static>(
     }
 }
 
-/// Largest decompressed-block working set a lamfold backend caches (LRU,
-/// evicting; read-only ⇒ no invalidation). Comfortable for a kernel + initrd
-/// read off compressed media without an unbounded footprint.
-#[cfg(feature = "media")]
-const LAMFOLD_CACHE_BYTES: usize = 4 * 1024 * 1024;
-
 /// Mount a lamfold Family-A frontend `F` over `source` — wrapped in a
 /// `SourceReader` to satisfy lamfold's `BlockSource` — with the unverified
 /// shepherd, and box it as a read-only [`FsBackend`]. The generic adapter
@@ -620,18 +716,13 @@ where
     F: lamfold::FoldFrontend<crate::block_source::SourceReader<S>> + 'static,
 {
     let reader = crate::block_source::SourceReader::new(source);
-    let mut cache = lamfold::BlockCache::new(LAMFOLD_CACHE_BYTES);
     let nov = lamfold::NoVerifier;
     let fs = {
-        let mut cx = lamfold::SubstrateCtx {
-            cache: &mut cache,
-            verifier: &nov,
-        };
+        let mut cx = lamfold::SubstrateCtx { verifier: &nov };
         F::open(reader, &mut cx).map_err(crate::fs_backend_lamfold::map_fold_err)?
     };
     Ok(Box::new(crate::fs_backend_lamfold::LamfoldBackend::new(
         fs,
-        cache,
         Box::new(lamfold::NoVerifier),
         tag,
     )))

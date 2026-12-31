@@ -3,7 +3,7 @@
 //! Boot health monitoring via UEFI NVRAM variables.
 //!
 //! Implements a state machine for crash detection and recovery:
-//!   Fresh → Booting → BootedOK (success) or CrashLoop (failure)
+//!   Fresh → Booting → BootedOK (success), or back to Fresh on a handoff
 //!
 //! All variables use vendor GUID 4C414D42-4F4F-5400-0000-000000000001
 //! ("LAMBOOT") and are readable from the Proxmox host via OVMF_VARS.fd.
@@ -17,7 +17,7 @@ use uefi::{
 };
 
 /// LamBoot vendor GUID: 4C414D42-4F4F-5400-0000-000000000001
-const LAMBOOT_VENDOR: &VariableVendor =
+pub(crate) const LAMBOOT_VENDOR: &VariableVendor =
     &VariableVendor(guid!("4c414d42-4f4f-5400-0000-000000000001"));
 
 /// Boot Loader Interface vendor GUID (systemd-boot compatible)
@@ -41,31 +41,17 @@ const ATTRS: VariableAttributes = VariableAttributes::NON_VOLATILE
     .union(VariableAttributes::BOOTSERVICE_ACCESS)
     .union(VariableAttributes::RUNTIME_ACCESS);
 
+/// What the Boot Loader Interface asks of a variable the loader sets.
+const VOLATILE: VariableAttributes =
+    VariableAttributes::BOOTSERVICE_ACCESS.union(VariableAttributes::RUNTIME_ACCESS);
+
 // Version constants come from `crate::version` — the single source of
 // truth derived from CARGO_PKG_VERSION. Never reintroduce a literal
 // version here. See `version.rs` for the rule and the Bug 20 history.
-use crate::version::{loader_info_utf16le, VERSION_PACKED_U32};
-
-/// Boot state machine values
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BootState {
-    Fresh = 0,
-    Booting = 1,
-    BootedOK = 2,
-    CrashLoop = 3,
-}
-
-impl BootState {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Booting,
-            2 => Self::BootedOK,
-            3 => Self::CrashLoop,
-            _ => Self::Fresh,
-        }
-    }
-}
+use crate::{
+    boot_health_pure::{counter_at_start, BootState},
+    version::{loader_info_utf16le, VERSION_PACKED_U32},
+};
 
 /// Read the current boot state from NVRAM
 pub(crate) fn get_state() -> BootState {
@@ -93,11 +79,12 @@ pub(crate) fn get_crash_counter() -> u8 {
 
 /// The entry the previous boot started, as `record_boot_entry` left it.
 pub(crate) fn last_boot_entry() -> Option<alloc::string::String> {
-    let mut buf = [0u8; 128];
-    match runtime::get_variable(LAST_ENTRY_VAR, LAMBOOT_VENDOR, &mut buf) {
-        Ok((data, _)) if !data.is_empty() => core::str::from_utf8(data).ok().map(Into::into),
-        _ => None,
-    }
+    // Boxed: A UKI's id is its file name, which has no short limit.
+    let (data, _) = runtime::get_variable_boxed(LAST_ENTRY_VAR, LAMBOOT_VENDOR).ok()?;
+    core::str::from_utf8(&data)
+        .ok()
+        .filter(|id| !id.is_empty())
+        .map(Into::into)
 }
 
 /// Write the current EFI timestamp to NVRAM
@@ -129,9 +116,20 @@ fn write_timestamp() -> Result {
 /// The strings are built from `crate::version` so they always match the
 /// shipping binary; never re-introduce a literal version here (Bug 20).
 fn set_loader_info() -> Result {
+    // These describe the boot in progress only. 0.17.1 and earlier wrote them
+    // non-volatile, which also makes the firmware refuse a volatile write (by
+    // LamBoot, or by a loader LamBoot starts) until the old one is gone.
+    for name in [
+        LOADER_INFO_VAR,
+        LOADER_ENTRY_SELECTED_VAR,
+        LOADER_BOOT_COUNT_PATH_VAR,
+    ] {
+        let _ = runtime::delete_variable(name, LOADER_VENDOR);
+    }
+
     // LoaderInfo — UTF-16LE "LamBoot X.Y.Z\0", read by systemd-boot's bootctl
     let info = loader_info_utf16le();
-    runtime::set_variable(LOADER_INFO_VAR, LOADER_VENDOR, ATTRS, &info)?;
+    runtime::set_variable(LOADER_INFO_VAR, LOADER_VENDOR, VOLATILE, &info)?;
 
     // LamBootVersion — machine-readable packed u32 for fleet tooling
     runtime::set_variable(
@@ -146,9 +144,10 @@ fn set_loader_info() -> Result {
 
 /// Assess boot health on startup. Returns the crash counter value.
 ///
-/// State machine:
+/// State machine (`boot_health_pure::counter_at_start`):
 /// - Previous state Booting → crash detected → increment counter
-/// - Previous state BootedOK/Fresh → success → reset counter
+/// - Previous state BootedOK → success → reset counter
+/// - Previous state Fresh → a handoff or nothing stored → keep counter
 /// - Sets state to Booting, writes timestamp, sets loader info
 ///
 /// Infallible by design: NVRAM persistence is best-effort (a read-only or full
@@ -174,24 +173,20 @@ pub(crate) fn assess_boot_health() -> u8 {
     }
 
     let prev_state = get_state();
-    let mut counter = get_crash_counter();
+    let counter = counter_at_start(prev_state, get_crash_counter());
 
     match prev_state {
         BootState::Booting => {
-            counter = counter.saturating_add(1);
             log::warn!("Previous boot did not complete. Crash counter: {counter}");
         }
         BootState::BootedOK => {
-            counter = 0;
             // Only the running system writes BootedOK, so seeing it proves
             // this machine reports its good boots. See `success_reporting_seen`.
             if !success_reporting_seen() {
                 let _ = runtime::set_variable(SUCCESS_SEEN_VAR, LAMBOOT_VENDOR, ATTRS, &[1]);
             }
         }
-        BootState::Fresh => {
-            counter = 0;
-        }
+        BootState::Fresh => {}
         BootState::CrashLoop => {
             log::error!("System is in crash loop state. Counter: {counter}");
         }
@@ -212,6 +207,36 @@ pub(crate) fn assess_boot_health() -> u8 {
 
     log::info!("Boot health: prev={prev_state:?}, crash_counter={counter}");
     counter
+}
+
+/// Where Linux can't change EFI variables (U-Boot), it can't write `BootedOK`.
+/// `lamboot-mark-success.service` leaves this file on the ESP there instead.
+const GOOD_START_NOTE: &str = "/EFI/LamBoot/reports/good-start";
+
+/// Take the running system's note that the previous boot went well, and return
+/// the crash counter that follows from it.
+///
+/// The note counts only once it's deleted. One that stays, on a read-only ESP
+/// say, would call every later boot good, the failed ones too.
+pub(crate) fn take_good_start_note(esp: &mut crate::fs::Volume, counter: u8) -> u8 {
+    if !esp.exists_str(GOOD_START_NOTE) {
+        return counter;
+    }
+    let Ok(note) = crate::fs_backend::PathBuf::from_str(GOOD_START_NOTE) else {
+        return counter;
+    };
+    let deleted = crate::fs_writer::EspWriter::new(esp)
+        .is_some_and(|mut writer| writer.delete(note.as_path()).is_ok());
+    if !deleted {
+        log::warn!("{GOOD_START_NOTE} can't be deleted, so it isn't counted");
+        return counter;
+    }
+    let _ = runtime::set_variable(CRASH_COUNTER_VAR, LAMBOOT_VENDOR, ATTRS, &[0]);
+    if !success_reporting_seen() {
+        let _ = runtime::set_variable(SUCCESS_SEEN_VAR, LAMBOOT_VENDOR, ATTRS, &[1]);
+    }
+    log::info!("The previous boot left a note that it went well: crash_counter=0");
+    0
 }
 
 /// Whether this machine has ever reported a good boot back to LamBoot.
@@ -247,11 +272,41 @@ pub(crate) fn record_boot_entry(entry_id: &str, bli_id: &str) -> Result {
     let _ = runtime::set_variable(
         LOADER_ENTRY_SELECTED_VAR,
         LOADER_VENDOR,
-        ATTRS,
+        VOLATILE,
         &crate::bli_pure::utf16_nul(bli_id),
     );
 
     Ok(())
+}
+
+/// A boot handed to another loader, until it comes back.
+pub(crate) struct Handoff {
+    entry: Option<alloc::string::String>,
+}
+
+/// Just before starting another loader or Windows: Don't let the next boot
+/// count this one as a crash, and leave `LamBootLastEntry` at the entry the
+/// boots before it started, which is the one a crash loop sets aside.
+pub(crate) fn hand_off(previous_entry: Option<&str>) -> Handoff {
+    let entry = last_boot_entry();
+    store_last_entry(previous_entry);
+    let _ = set_state(BootState::Fresh);
+    Handoff { entry }
+}
+
+impl Handoff {
+    /// The image came back, so the boot is judged like any other.
+    pub(crate) fn returned(self) {
+        store_last_entry(self.entry.as_deref());
+        let _ = set_state(BootState::Booting);
+    }
+}
+
+fn store_last_entry(entry: Option<&str>) {
+    let _ = match entry {
+        Some(id) => runtime::set_variable(LAST_ENTRY_VAR, LAMBOOT_VENDOR, ATTRS, id.as_bytes()),
+        None => runtime::delete_variable(LAST_ENTRY_VAR, LAMBOOT_VENDOR),
+    };
 }
 
 /// Set the LoaderBootCountPath variable (for systemd-bless-boot compatibility)
@@ -265,7 +320,12 @@ pub(crate) fn set_boot_count_path(path: &str) -> Result {
     }
     utf16_buf.push(0);
     utf16_buf.push(0);
-    runtime::set_variable(LOADER_BOOT_COUNT_PATH_VAR, LOADER_VENDOR, ATTRS, &utf16_buf)?;
+    runtime::set_variable(
+        LOADER_BOOT_COUNT_PATH_VAR,
+        LOADER_VENDOR,
+        VOLATILE,
+        &utf16_buf,
+    )?;
     Ok(())
 }
 

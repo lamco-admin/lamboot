@@ -80,6 +80,24 @@ pub(crate) fn read_smbios() -> (SystemInfo, OemStrings) {
     (sys_info, oem_strings)
 }
 
+/// The structure table, preferring the SMBIOS 3 entry point, as systemd does,
+/// so that the same bytes are measured into PCR 1.
+pub(crate) fn structure_table() -> Option<&'static [u8]> {
+    let entry_point = uefi::system::with_config_table(|entries| {
+        let find = |guid| entries.iter().find(|e| e.guid == guid).map(|e| e.address);
+        find(ConfigTableEntry::SMBIOS3_GUID).or_else(|| find(ConfigTableEntry::SMBIOS_GUID))
+    })?;
+    let (address, length) = parse_entry_point(entry_point);
+    let address = address.filter(|_| length > 0 && length <= MAX_SMBIOS_TABLE_LEN)?;
+    // SAFETY: The firmware's entry point gives the table and its length, which
+    // is bounded above; the table stays for as long as boot services run.
+    Some(unsafe { core::slice::from_raw_parts(address, length) })
+}
+
+/// Real structure tables are well under 64 KiB; anyone who can set VM
+/// arguments can influence the length on a virtual machine.
+const MAX_SMBIOS_TABLE_LEN: usize = 1024 * 1024;
+
 /// Get a specific LamBoot OEM string value by key prefix.
 /// Looks for "lamboot.KEY=VALUE" in OEM strings.
 pub(crate) fn get_lamboot_oem_value<'a>(oem_strings: &'a [String], key: &str) -> Option<&'a str> {
@@ -138,11 +156,8 @@ fn walk_smbios_structures(
 ) {
     let mut offset: usize = 0;
 
-    // Defensive cap on a firmware/host-controlled length. Real SMBIOS structure
-    // tables are well under 64 KiB; on Proxmox/QEMU the entry point is
-    // influenceable by anyone who can set VM args. Treat an oversized (or zero)
-    // length as "no SMBIOS" rather than mapping a giant or empty region.
-    const MAX_SMBIOS_TABLE_LEN: usize = 1024 * 1024;
+    // Treat an oversized (or zero) length as "no SMBIOS" rather than mapping a
+    // giant or empty region.
     if table_length == 0 || table_length > MAX_SMBIOS_TABLE_LEN {
         log::warn!("SMBIOS table_length {table_length} implausible — skipping");
         return;

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Manual only: opens a QEMU window and a serial console that never end, mounts
+# the ESP with sudo, and has no pass or fail result. CI boots the same binary
+# headless with tools/ci/ovmf-smoke.sh and tools/ci/ovmf-scenarios.sh.
 # Run LamBoot in QEMU with OVMF
 
 set -e

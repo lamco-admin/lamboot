@@ -44,7 +44,7 @@
 //! cycle-checked, and a `MAX_FILE_BYTES` cap refuses a hostile `DataLength`
 //! before allocation, so a crafted volume cannot drive a denial-of-boot.
 
-use alloc::{format, vec::Vec};
+use alloc::vec::Vec;
 
 use lamexfat::{Error as ExfatErr, ExFat, VbrReason};
 use uefi::Handle;
@@ -55,16 +55,18 @@ use crate::{
         checked_full_read_len, BackendTag, DirEntry, FileKind, FsBackend, FsError, Metadata, Path,
         Uuid,
     },
+    fs_backend_fat_ro::WindowedSource,
 };
 
-/// Backend tag surfaced via `FsBackend::tag()`. Update lockstep with the Cargo
-/// dep version — exact-pinned `=0.1.0`, same discipline as `XFS_BACKEND_TAG`.
+/// Backend tag surfaced via `FsBackend::tag()`; `build.rs` fills in the
+/// resolved lamexfat version.
 pub(crate) const EXFAT_BACKEND_TAG: BackendTag = concat!("lamexfat@", env!("LAMBOOT_DEP_LAMEXFAT"));
 
-/// A mounted exFAT volume. Generic over the [`BlockSource`] beneath it:
+/// A mounted exFAT volume. lamexfat reads a cluster at a time, so it gets the
+/// FAT backend's windows. Generic over the [`BlockSource`] beneath it:
 /// `BlockIoSource` for a whole partition.
 pub(crate) struct ExFatBackend<S: BlockSource> {
-    fs: ExFat<SourceReader<S>>,
+    fs: ExFat<SourceReader<WindowedSource<S>>>,
 }
 
 impl ExFatBackend<BlockIoSource> {
@@ -81,7 +83,7 @@ impl<S: BlockSource + 'static> ExFatBackend<S> {
     /// in the shared [`SourceReader`]; its byte length (which lamexfat accepts
     /// for device-bounds parity) is read straight off the source.
     pub(crate) fn from_source(source: S) -> Result<Self, FsError> {
-        let reader = SourceReader::new(source);
+        let reader = SourceReader::new(WindowedSource::new(source));
         let device_size_bytes = reader.byte_len();
         let fs = ExFat::open(reader, device_size_bytes).map_err(translate_exfat_error)?;
         Ok(Self { fs })
@@ -147,31 +149,22 @@ impl<S: BlockSource + 'static> FsBackend for ExFatBackend<S> {
     }
 
     fn read_dir(&mut self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
-        let entries = self
-            .fs
-            .read_dir(exfat_path(path))
-            .map_err(translate_exfat_error)?;
-        // `/dir` -> child paths are `/dir/<name>`; the root is `/` -> `/<name>`.
-        let parent = path.as_str().trim_end_matches('/');
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            // The dirent's own kind is authoritative for exFAT (the
-            // ATTR_DIRECTORY bit). Size is advisory and needs a per-entry
-            // metadata read; a failure on one entry must not abort the listing
-            // (an attacker could otherwise craft one bad entry to hide its
-            // siblings) — fall back to the dirent kind with unknown size.
-            let child = format!("{parent}/{}", entry.name);
-            let (kind, size) = match self.fs.metadata(lamexfat::Path::new(child.as_bytes())) {
-                Ok(md) => (translate_metadata(&md).kind, md.size()),
-                Err(_) => (kind_from_entry(entry.kind), 0),
-            };
-            out.push(DirEntry {
+        // lamexfat reports a listing of a file as NotFound, naming the component
+        // "not a directory", which every other reader calls NotDirectory.
+        let entries = self.fs.read_dir(exfat_path(path)).map_err(|e| match e {
+            ExfatErr::NotFound {
+                component: "not a directory",
+            } => FsError::NotDirectory,
+            other => translate_exfat_error(other),
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| DirEntry {
+                kind: kind_from_entry(entry.kind),
+                size: entry.size,
                 name: entry.name,
-                kind,
-                size,
-            });
-        }
-        Ok(out)
+            })
+            .collect())
     }
 }
 
@@ -188,6 +181,10 @@ pub(crate) fn exfat_path(path: &Path) -> lamexfat::Path<'_> {
 
 /// Translate `lamexfat::Error` into `FsError`. Stable `&'static str` tokens are
 /// preserved for trust-log emission.
+///
+/// `Error` and `VbrReason` are `#[non_exhaustive]`, so the last arm of each match
+/// catches a variant a later lamexfat adds, under a token of this crate's own.
+/// Tokens only grow: A token that has shipped keeps its meaning.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "called as a function pointer via .map_err; ExfatErr is a small enum \
@@ -207,6 +204,7 @@ pub(crate) fn translate_exfat_error(err: ExfatErr) -> FsError {
             VbrReason::BadBootSignature => FsError::Corrupt("exfat bad boot signature"),
             VbrReason::BadGeometry => FsError::Corrupt("exfat bad boot-sector geometry"),
             VbrReason::BadBootChecksum => FsError::Corrupt("exfat boot-region checksum mismatch"),
+            _ => FsError::Corrupt("exfat bad boot sector"),
         },
         ExfatErr::BadUpcaseTable => FsError::Corrupt("exfat bad up-case table"),
         // A bad entry-set checksum/structure and a structural inconsistency
@@ -217,6 +215,7 @@ pub(crate) fn translate_exfat_error(err: ExfatErr) -> FsError {
         | ExfatErr::Inconsistent { token }
         | ExfatErr::Io { token, .. } => FsError::Corrupt(token),
         ExfatErr::OutOfMemory { .. } => FsError::Unsupported("out_of_memory"),
+        _ => FsError::Unsupported("exfat_unknown_error"),
     }
 }
 
@@ -244,12 +243,11 @@ pub(crate) fn translate_metadata(md: &lamexfat::Metadata) -> Metadata {
     }
 }
 
-/// Map a lamexfat directory-entry kind to a `FileKind` (the fallback when a
-/// per-entry metadata read fails during `read_dir`).
+/// Map a lamexfat directory-entry kind to a `FileKind`.
 fn kind_from_entry(kind: lamexfat::EntryKind) -> FileKind {
     match kind {
         lamexfat::EntryKind::Regular => FileKind::Regular,
         lamexfat::EntryKind::Directory => FileKind::Directory,
-        lamexfat::EntryKind::Other => FileKind::Other,
+        _ => FileKind::Other,
     }
 }

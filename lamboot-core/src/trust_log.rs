@@ -61,7 +61,7 @@ impl TrustLog {
     /// to `EspWriter::true_append` (SetPosition(u64::MAX) + Write of
     /// new bytes only). The overwrite pattern triggered a firmware
     /// FAT-driver hang after ~14 cumulative full-file rewrites per
-    /// boot on real Proxmox hosts (observed on pve2 / ASUS G10AJ),
+    /// boot on real Proxmox hosts (observed on an ASUS G10AJ),
     /// freezing LamBoot mid-kernel-handoff. True append keeps per-flush
     /// cost O(new-bytes) instead of O(cumulative-bytes), bounding the
     /// ESP-write work per boot and matching the BLS-spec expectation
@@ -78,6 +78,7 @@ impl TrustLog {
             return;
         }
 
+        let first_of_boot = self.committed_events().is_empty();
         let buf = self.serialize_pending();
         let cumulative = self.committed_events().len();
 
@@ -89,6 +90,12 @@ impl TrustLog {
             log::warn!("trust-log write skipped: log path failed canonicalization");
             return;
         };
+        // An earlier boot may have lost power in the middle of a line.
+        if first_of_boot {
+            if let Err(e) = writer.end_torn_line(path.as_path()) {
+                log::warn!("trust-log: couldn't check the last line: {e}");
+            }
+        }
         let mut result = writer.true_append(path.as_path(), buf.as_bytes());
         // An ESP with no /loader directory (entries read in place from /boot,
         // or an ESP nothing else has used) gave NOT_FOUND here on every

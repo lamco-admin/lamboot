@@ -42,15 +42,31 @@ UMBRELLA_SITES=(
     # tools/lamboot-install — readonly LAMBOOT_VERSION="..."
     "tools/lamboot-install|^readonly LAMBOOT_VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"|s|^readonly LAMBOOT_VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"|readonly LAMBOOT_VERSION=\"%VERSION%\"|"
 
+    # The two Proxmox tools lamboot-tools mirrors carry the umbrella version
+    # in a constant too, for their --version.
+    "tools/lamboot-monitor.py|^MONITOR_VERSION = \"[0-9]+\.[0-9]+\.[0-9]+\"|s|^MONITOR_VERSION = \"[0-9]+\.[0-9]+\.[0-9]+\"|MONITOR_VERSION = \"%VERSION%\"|"
+    "tools/build-ovmf-vars.sh|^OVMF_VARS_VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"|s|^OVMF_VARS_VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"|OVMF_VARS_VERSION=\"%VERSION%\"|"
     # tools/lamboot_inspect — __version__ = "..." (the tool carries the
     # umbrella version; the entry script compares it across installed copies)
     "tools/lamboot_inspect/__init__.py|^__version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"|s|^__version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"|__version__ = \"%VERSION%\"|"
 
-    # AUR is intentionally NOT swept here — packaging is decoupled
-    # (PACKAGING.md §4): per-channel revisions + the publish-time render from
-    # packaging/release.toml own the packaged version, not the umbrella sweep.
-    # The 2026-06 restructure moved aur/lamboot -> aur/lamboot-bin; re-coupling
-    # a per-pkgrel channel to this sweep would contradict the decoupled model.
+    # Every recipe in the tree names the release it packages, so a bump moves
+    # them all and none goes stale. No checksum is involved: The publish step
+    # stamps those, and a channel's own package number stays in its recipe.
+    "packaging/aur/lamboot-bin/PKGBUILD|^pkgver=[0-9]+\.[0-9]+\.[0-9]+|s|^pkgver=[0-9]+\.[0-9]+\.[0-9]+|pkgver=%VERSION%|"
+    "packaging/aur/lamboot-archinstall/PKGBUILD|^pkgver=[0-9]+\.[0-9]+\.[0-9]+|s|^pkgver=[0-9]+\.[0-9]+\.[0-9]+|pkgver=%VERSION%|"
+    "packaging/nix/lamboot.nix|^  version = \"[0-9]+\.[0-9]+\.[0-9]+\";|s|^  version = \"[0-9]+\.[0-9]+\.[0-9]+\";|  version = \"%VERSION%\";|"
+    "packaging/opensuse/lamboot.spec|^Version:        [0-9]+\.[0-9]+\.[0-9]+|s|^Version:        [0-9]+\.[0-9]+\.[0-9]+|Version:        %VERSION%|"
+    "packaging/opensuse/_service|/tags/v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz<|s|(/tags/v)[0-9]+\.[0-9]+\.[0-9]+(\.tar\.gz<)|\1%VERSION%\2|"
+    "packaging/opensuse/_service|lamboot-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz<|s|(lamboot-)[0-9]+\.[0-9]+\.[0-9]+(\.tar\.gz<)|\1%VERSION%\2|g"
+    "packaging/aur/lamboot/PKGBUILD|^pkgver=[0-9]+\.[0-9]+\.[0-9]+|s|^pkgver=[0-9]+\.[0-9]+\.[0-9]+|pkgver=%VERSION%|"
+    "packaging/aur/lamboot/.SRCINFO|^[[:space:]]pkgver = [0-9]+\.[0-9]+\.[0-9]+\$|s|^([[:space:]]pkgver = )[0-9]+\.[0-9]+\.[0-9]+\$|\1%VERSION%|"
+    "packaging/aur/lamboot/.SRCINFO|^[[:space:]]provides = lamboot=[0-9]+\.[0-9]+\.[0-9]+\$|s|^([[:space:]]provides = lamboot=)[0-9]+\.[0-9]+\.[0-9]+\$|\1%VERSION%|"
+    "packaging/aur/lamboot/.SRCINFO|^[[:space:]]source = lamboot-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz::|s|^([[:space:]]source = lamboot-)[0-9]+\.[0-9]+\.[0-9]+(\.tar\.gz::)|\1%VERSION%\2|"
+    "packaging/aur/lamboot/.SRCINFO|/tags/v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz\$|s|(/tags/v)[0-9]+\.[0-9]+\.[0-9]+(\.tar\.gz)\$|\1%VERSION%\2|"
+
+    # The Proxmox first-boot script names the release it fetches.
+    "packaging/installers/proxmox/lamboot-first-boot.sh|^VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"|s|^VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"|VERSION=\"%VERSION%\"|"
 
     # archinstall plugin — __plugin_version__ = "..."
     "packaging/installers/archinstall/lamboot_plugin.py|^__plugin_version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"|s|^__plugin_version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"|__plugin_version__ = \"%VERSION%\"|"
@@ -58,13 +74,6 @@ UMBRELLA_SITES=(
     # Calamares plugin — __plugin_version__ = "..."
     "packaging/installers/calamares/lamboot/main.py|^__plugin_version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"|s|^__plugin_version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"|__plugin_version__ = \"%VERSION%\"|"
 )
-
-# VESTIGIAL (2026-06: packaging decoupled — PACKAGING.md §4). The AUR .SRCINFO
-# is no longer umbrella-swept; the regenerate_srcinfo/check_srcinfo helpers
-# below are retained but unreferenced. Do NOT re-wire them into the umbrella
-# sweep — packaging versions are owned by packaging/release.toml + the
-# publish-time render. Kept (not deleted) so the recipe survives a policy revert.
-SRCINFO_PATH="packaging/aur/lamboot/.SRCINFO"
 
 # ============================================================================
 # Protocol version sites (just one — single source of truth)
@@ -86,7 +95,11 @@ Usage:
     tools/sync-versions.sh                  # alias for --sync
     tools/sync-versions.sh --check          # verify; exit 1 on drift
     tools/sync-versions.sh --sync           # rewrite all sites to match Cargo.toml
-    tools/sync-versions.sh --bump X.Y.Z     # set Cargo.toml AND all sites to X.Y.Z
+    tools/sync-versions.sh --bump X.Y.Z     # set Cargo.toml AND all sites to X.Y.Z;
+                                            # every channel's package number goes to 1
+    tools/sync-versions.sh --revision CHANNEL "TEXT"
+                                            # a recipe changed: raise one channel's
+                                            # package number (tools/package-revision.py)
     tools/sync-versions.sh --bump-protocol N  # set protocol version to N
     tools/sync-versions.sh --bump-sbat-generation  # increment SBAT generation (revocation; rare)
     tools/sync-versions.sh --dry-run --bump X.Y.Z  # preview without writing
@@ -149,14 +162,14 @@ check_sites() {
             continue
         fi
         local current_line
-        current_line=$(grep -E "$grep_pat" "$full" | head -1 || true)
+        current_line=$(grep -oE "$grep_pat" "$full" | head -1 || true)
         if [[ -z "$current_line" ]]; then
             warn "[${label}] no version line found in ${path}"
             DRIFT_COUNT=$((DRIFT_COUNT+1))
             DRIFT_FILES+=("$path")
             continue
         fi
-        if ! grep -qE "${expected//./\\.}" <<< "$current_line"; then
+        if ! grep -qE "(^|[^0-9.])${expected//./\\.}([^0-9]|\$)" <<< "$current_line"; then
             note "[${label}] DRIFT ${path}: '${current_line//[[:space:]]/ }' (expected ${expected})"
             DRIFT_COUNT=$((DRIFT_COUNT+1))
             DRIFT_FILES+=("$path")
@@ -185,42 +198,36 @@ rewrite_sites() {
     done
 }
 
-regenerate_srcinfo() {
-    local full="${REPO_ROOT}/${SRCINFO_PATH}"
-    [[ -f "$full" ]] || { warn "missing: ${SRCINFO_PATH}"; return; }
-    local new_ver="$1"
-
+# check_ebuild VERSION | rename_ebuild VERSION
+readonly EBUILD_DIR="packaging/gentoo/sys-boot/lamboot"
+check_ebuild() {
+    [[ ! -d "${REPO_ROOT}/${EBUILD_DIR}" ]] && return 0
+    compgen -G "${REPO_ROOT}/${EBUILD_DIR}/lamboot-${1}.ebuild" >/dev/null && return 0
+    compgen -G "${REPO_ROOT}/${EBUILD_DIR}/lamboot-${1}-r*.ebuild" >/dev/null && return 0
+    note "[umbrella] DRIFT ${EBUILD_DIR}: no ebuild for ${1}"
+    return 1
+}
+rename_ebuild() {
+    check_ebuild "$1" 2>/dev/null && return 0
+    local old
+    old=$(compgen -G "${REPO_ROOT}/${EBUILD_DIR}/lamboot-*.ebuild" | head -1)
+    [[ -n "$old" ]] || { warn "[umbrella] no ebuild in ${EBUILD_DIR}"; return 0; }
     if (( DRY_RUN )); then
-        note "[srcinfo] [dry-run] would regenerate ${SRCINFO_PATH} with pkgver=${new_ver}"
-        return
-    fi
-
-    # Try makepkg first; fall back to in-place rewrite if unavailable.
-    if command -v makepkg >/dev/null 2>&1; then
-        ( cd "${REPO_ROOT}/packaging/aur/lamboot" && makepkg --printsrcinfo > .SRCINFO )
-        note "[srcinfo] regenerated ${SRCINFO_PATH} via makepkg"
+        note "[umbrella] [dry-run] would rename ${old##*/} to lamboot-${1}.ebuild"
     else
-        # .SRCINFO uses literal-tab indentation; sed -E lets us match it directly
-        sed -i -E \
-            -e "s|^	pkgver = [0-9]+\.[0-9]+\.[0-9]+\$|	pkgver = ${new_ver}|" \
-            -e "s|^	provides = lamboot=[0-9]+\.[0-9]+\.[0-9]+\$|	provides = lamboot=${new_ver}|" \
-            -e "s|/v[0-9]+\.[0-9]+\.[0-9]+/lamboot-[0-9]+\.[0-9]+\.[0-9]+-|/v${new_ver}/lamboot-${new_ver}-|g" \
-            "$full"
-        note "[srcinfo] rewrote ${SRCINFO_PATH} -> ${new_ver} (makepkg not on PATH; fallback in-place)"
+        mv -- "$old" "${REPO_ROOT}/${EBUILD_DIR}/lamboot-${1}.ebuild"
+        note "[umbrella] renamed ${old##*/} -> lamboot-${1}.ebuild"
     fi
 }
 
-check_srcinfo() {
-    local expected="$1"
-    local full="${REPO_ROOT}/${SRCINFO_PATH}"
-    [[ -f "$full" ]] || { warn "missing: ${SRCINFO_PATH}"; DRIFT_COUNT=$((DRIFT_COUNT+1)); return; }
-    local line
-    # .SRCINFO uses literal-tab indentation, not "\t" escape
-    line=$(grep -E "^	pkgver = " "$full" | head -1 || true)
-    if [[ -z "$line" ]] || ! grep -qE "${expected//./\\.}" <<< "$line"; then
-        note "[srcinfo] DRIFT ${SRCINFO_PATH}: '${line//[[:space:]]/ }' (expected ${expected})"
-        DRIFT_COUNT=$((DRIFT_COUNT+1))
-        DRIFT_FILES+=("$SRCINFO_PATH")
+# release.toml, the RPM spec, the OBS _service, the apt changelog and the
+# package numbers.
+readonly PACKAGE_REVISION="${REPO_ROOT}/tools/package-revision.py"
+stamp_recipes() {
+    if (( DRY_RUN )); then
+        note "[dry-run] would stamp ${1} into release.toml, the spec, _service and the apt changelog"
+    else
+        "$PACKAGE_REVISION" --stamp "$1"
     fi
 }
 
@@ -243,6 +250,8 @@ mode_check() {
 
     check_sites "$cargo_ver" "umbrella" UMBRELLA_SITES
     total_drift=$((total_drift + DRIFT_COUNT))
+    check_ebuild "$cargo_ver" || total_drift=$((total_drift + 1))
+    "$PACKAGE_REVISION" --check "$cargo_ver" || total_drift=$((total_drift + 1))
 
     # Re-run for protocol (single-site check)
     local saved_drift=$total_drift
@@ -335,7 +344,9 @@ mode_sync() {
     [[ -n "$cargo_ver" ]] || die "could not read version from Cargo.toml"
 
     note "syncing all sites to Cargo.toml version: ${cargo_ver}"
+    stamp_recipes "$cargo_ver"
     rewrite_sites "$cargo_ver" "umbrella" UMBRELLA_SITES
+    rename_ebuild "$cargo_ver"
     note "sync complete"
 }
 
@@ -346,7 +357,10 @@ mode_bump() {
     local cur_ver
     cur_ver=$(read_cargo_version)
     note "bumping umbrella version: ${cur_ver} -> ${new_ver}"
+    # Before the rewrite: A recipe's old pkgver tells that its number restarts.
+    stamp_recipes "$new_ver"
     rewrite_sites "$new_ver" "umbrella" UMBRELLA_SITES
+    rename_ebuild "$new_ver"
     sync_cargo_lock "$new_ver"
     note "bump complete"
 }
@@ -463,6 +477,7 @@ while [[ $# -gt 0 ]]; do
         --sync)             MODE="sync"; shift ;;
         --bump)             MODE="bump"; BUMP_VER="${2:?--bump requires a version}"; shift 2 ;;
         --bump=*)           MODE="bump"; BUMP_VER="${1#*=}"; shift ;;
+        --revision)         shift; exec "${REPO_ROOT}/tools/package-revision.py" "$@" ;;
         --bump-protocol)    MODE="bump-protocol"; PROTOCOL_VER="${2:?--bump-protocol requires N}"; shift 2 ;;
         --bump-protocol=*)  MODE="bump-protocol"; PROTOCOL_VER="${1#*=}"; shift ;;
         --bump-sbat-generation) MODE="bump-sbat-generation"; shift ;;

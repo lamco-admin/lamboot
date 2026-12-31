@@ -11,15 +11,22 @@ RemainAfterExit=yes
 # LamBoot vendor GUID: 4c414d42-4f4f-5400-0000-000000000001
 # Attributes: 0x07 = NV | BS_ACCESS | RT_ACCESS
 # efivarfs marks variables immutable — must remove flag before writing
+# Where Linux can't change EFI variables (U-Boot), a file on the ESP says it, and
+# LamBoot deletes it at the next start. ($$ is systemd's way to write $.)
+ExecStart=/bin/bash -c 'test ! -w /sys/firmware/efi/efivars || exit 0; for e in /boot/efi /efi /boot; do test -d $$e/EFI/LamBoot/reports || continue; : > $$e/EFI/LamBoot/reports/good-start && sync -f $$e/EFI/LamBoot/reports/good-start; exit; done'
 # Write BootedOK (0x02) to LamBootState
-ExecStart=/usr/bin/chattr -i /sys/firmware/efi/efivars/LamBootState-4c414d42-4f4f-5400-0000-000000000001
-ExecStart=/bin/bash -c 'printf "\\x07\\x00\\x00\\x00\\x02" > /sys/firmware/efi/efivars/LamBootState-4c414d42-4f4f-5400-0000-000000000001'
+ExecStart=/bin/bash -c 'test ! -w /sys/firmware/efi/efivars || exec /usr/bin/chattr -i /sys/firmware/efi/efivars/LamBootState-4c414d42-4f4f-5400-0000-000000000001'
+ExecStart=/bin/bash -c 'test ! -w /sys/firmware/efi/efivars || printf "\\x07\\x00\\x00\\x00\\x02" > /sys/firmware/efi/efivars/LamBootState-4c414d42-4f4f-5400-0000-000000000001'
 # Clear crash counter to 0
-ExecStart=/usr/bin/chattr -i /sys/firmware/efi/efivars/LamBootCrashCount-4c414d42-4f4f-5400-0000-000000000001
-ExecStart=/bin/bash -c 'printf "\\x07\\x00\\x00\\x00\\x00" > /sys/firmware/efi/efivars/LamBootCrashCount-4c414d42-4f4f-5400-0000-000000000001'
+ExecStart=/bin/bash -c 'test ! -w /sys/firmware/efi/efivars || exec /usr/bin/chattr -i /sys/firmware/efi/efivars/LamBootCrashCount-4c414d42-4f4f-5400-0000-000000000001'
+ExecStart=/bin/bash -c 'test ! -w /sys/firmware/efi/efivars || printf "\\x07\\x00\\x00\\x00\\x00" > /sys/firmware/efi/efivars/LamBootCrashCount-4c414d42-4f4f-5400-0000-000000000001'
 # Keep the trust log on the ESP bounded: older boots move to /var/log/lamboot.
 # The leading "-" means a missing tool or a failed rotation never fails the unit.
 ExecStartPost=-/usr/local/bin/lamboot-trust-rotate --quiet
+# Once per start: After a restore of an older state (Timeshift, snapper-rollback)
+# the boot entries name kernels that aren't there. Does nothing otherwise, and
+# nothing on a start from a snapshot.
+ExecStartPost=-/usr/local/bin/lamboot-kernel-hook start-check
 
 [Install]
 WantedBy=multi-user.target

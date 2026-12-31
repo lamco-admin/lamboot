@@ -83,3 +83,28 @@ pub fn pe_image_base(data: &[u8]) -> Option<u64> {
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
     ]))
 }
+
+/// systemd's tag for `loader.conf` in an `EV_EVENT_TAG` event
+pub const LOADER_CONF_EVENT_TAG_ID: u32 = 0xf5bc_582a;
+
+/// What goes into each of LamBoot's PCRs when the policy turns measuring off.
+pub const MEASUREMENT_OFF: &[u8] = b"LamBoot: Measured boot off";
+
+/// A command line as PCR 12 takes it: UTF-16LE with the terminating NUL.
+pub fn load_options_bytes(line: &str) -> Vec<u8> {
+    line.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// The event data of an `EV_EVENT_TAG` event, `TCG_PCClientTaggedEvent`: the
+/// tag, the length of what follows, and a description in UTF-16LE.
+pub fn tagged_event(tag: u32, description: &str) -> Vec<u8> {
+    let text = load_options_bytes(description);
+    let mut out = Vec::with_capacity(8 + text.len());
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&text);
+    out
+}

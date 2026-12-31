@@ -45,6 +45,9 @@ pub(crate) type BackendTag = &'static str;
 ///   * Traversal above the filesystem root rejected with `PathError::AboveRoot`
 ///   * Empty input rejected with `PathError::Empty`
 ///   * Non-absolute input rejected with `PathError::NotAbsolute`
+///   * A NUL byte rejected with `PathError::Nul`. No filesystem has such a name,
+///     and ext4-view's path type panics on one, which would end the boot on a
+///     config line that holds it
 ///
 /// This type is intentionally not `std::path::PathBuf` (we are `no_std`) and
 /// not `String` (the newtype lets the compiler enforce the contract).
@@ -58,6 +61,9 @@ impl PathBuf {
         }
         if !s.starts_with('/') {
             return Err(PathError::NotAbsolute);
+        }
+        if s.contains('\0') {
+            return Err(PathError::Nul);
         }
 
         let mut stack: Vec<&str> = Vec::new();
@@ -194,6 +200,7 @@ pub(crate) enum PathError {
     Empty,
     NotAbsolute,
     AboveRoot,
+    Nul,
 }
 
 impl fmt::Display for PathError {
@@ -202,6 +209,7 @@ impl fmt::Display for PathError {
             PathError::Empty => f.write_str("path is empty"),
             PathError::NotAbsolute => f.write_str("path is not absolute"),
             PathError::AboveRoot => f.write_str("path traverses above root"),
+            PathError::Nul => f.write_str("path holds a NUL byte"),
         }
     }
 }

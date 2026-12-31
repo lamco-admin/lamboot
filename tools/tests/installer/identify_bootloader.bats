@@ -47,6 +47,14 @@ setup() {
     [ "$(identify_bootloader "$f")" = "grub" ]
 }
 
+@test "flex: a GRUB with the shim_lock verifier is GRUB, and a shim known only by its SBAT row is shim" {
+    local f="${BATS_TEST_TMPDIR}/x.efi"
+    printf 'shim_lock\ngrub_efi_init\n' > "$f"
+    [ "$(identify_bootloader "$f")" = "grub" ]
+    printf 'sbat,1,x\nshim,4,UEFI shim,shim,1\n' > "$f"
+    [ "$(identify_bootloader "$f")" = "shim" ]
+}
+
 @test "sec: a missing file classifies as none (never misread as a loader)" {
     [ "$(identify_bootloader "${BATS_TEST_TMPDIR}/does-not-exist.efi")" = "none" ]
 }

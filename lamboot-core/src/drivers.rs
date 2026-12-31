@@ -22,7 +22,7 @@ use alloc::format;
 
 use uefi::{boot::LoadImageSource, prelude::*, proto::media::fs::SimpleFileSystem};
 
-use crate::{fs::Volume, policy::DriversLegacyMode, security_override, tpm::TpmContext, trust_log};
+use crate::{fs::Volume, policy::DriversLegacyMode, security_override, trust_log};
 
 const DRIVERS_DIR: &str = "/EFI/LamBoot/drivers";
 
@@ -96,7 +96,6 @@ fn has_extension_ignore_case(filename: &str, ext: &str) -> bool {
 pub(crate) fn load_drivers(
     image: Handle,
     esp: &mut Volume,
-    tpm: &TpmContext,
     trust: &mut trust_log::TrustLog,
     policy_mode: DriversLegacyMode,
 ) -> usize {
@@ -171,7 +170,7 @@ pub(crate) fn load_drivers(
 
         log::info!("Loading driver: {path}");
 
-        match load_single_driver(image, esp, &path, tpm) {
+        match load_single_driver(image, esp, &path) {
             Ok(()) => {
                 loaded += 1;
                 log::info!("Driver loaded successfully: {filename}");
@@ -209,17 +208,14 @@ pub(crate) fn load_drivers(
 }
 
 /// Load and start a single EFI driver binary
-fn load_single_driver(
-    parent_image: Handle,
-    esp: &mut Volume,
-    path: &str,
-    tpm: &TpmContext,
-) -> uefi::Result {
+fn load_single_driver(parent_image: Handle, esp: &mut Volume, path: &str) -> uefi::Result {
     // Read the driver file into memory
     let driver_data = esp.read_str(path)?;
 
-    // Measure driver into TPM PCR 4 before execution
-    tpm.measure_driver(&driver_data, path);
+    // LamBoot measures nothing here: LoadImage has the firmware measure a
+    // boot service driver into PCR 2, where the TCG PC Client Platform
+    // Firmware Profile puts it, and an image shim verified is measured by shim.
+    // An event of LamBoot's own would count the driver twice.
 
     // Under shim < v16 (Ubuntu 25.10, Debian 13, current Fedora), shim does
     // NOT hook BS->LoadImage. If we call load_image on a MOK-signed driver,

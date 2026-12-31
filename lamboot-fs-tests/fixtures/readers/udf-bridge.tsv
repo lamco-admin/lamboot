@@ -1,0 +1,5 @@
+# type	path	size	sha256 (files) or target (symlinks)
+f	/A Long Mixed-Case Name.txt	36	839853bf6d95c34de92613bbc996d036808f1621ac6a3e372cdd1d1af606491f
+f	/readme.txt	19	1bc878a25ee6ad6d9b1f6e6cdd0a5800fcbbcf61533dd3510d10851c5a1ccdc5
+d	/sources	0	-
+f	/sources/install.bin	300000	efcb4213a3d3ae0a906665ef316b5ed4947871d618b22989a5a91530e99e56a2

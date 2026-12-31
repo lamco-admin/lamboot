@@ -1,7 +1,7 @@
 # LamBoot Configuration Guide
 
-**Version:** 0.17.0
-**Updated:** 2026-10-19
+**Version:** 0.18.0
+**Updated:** 2026-12-30
 
 ---
 
@@ -15,7 +15,7 @@ LamBoot is configured through several mechanisms:
 | **manifest.toml** | `\EFI\LamBoot\modules\manifest.toml` on ESP | Diagnostic module display names |
 | **SMBIOS OEM Strings** | QEMU/hypervisor config | VM identity (VMID, fleet ID) |
 | **fw_cfg** | QEMU host config | Host-injected runtime data |
-| **BLS Entries** | `\loader\entries\*.conf` on ESP | Boot entry definitions |
+| **BLS Entries** | `/loader/entries/*.conf` on the ESP, XBOOTLDR or `/boot` | Boot entry definitions |
 
 All configuration is optional. LamBoot works with sensible defaults out of the box.
 
@@ -25,7 +25,7 @@ All configuration is optional. LamBoot works with sensible defaults out of the b
 
 The policy file is at `\EFI\LamBoot\policy.toml` on the ESP. All fields are optional — missing fields use defaults. The file uses TOML syntax with `[section]` headers.
 
-When updating LamBoot via `lamboot-install --update`, the existing policy.toml is preserved. New defaults are written to `policy.toml.new` for reference.
+When updating LamBoot via `lamboot-install --update`, a policy.toml that was never edited is replaced with the new version's. An edited one is preserved, and the new defaults are written to `policy.toml.new` for reference.
 
 ### Root-Level Options
 
@@ -33,23 +33,48 @@ When updating LamBoot via `lamboot-install --update`, the existing policy.toml i
 |-----|------|---------|-------------|
 | `version` | integer | `1` | Config format version. Always `1`. |
 | `default_timeout_ms` | integer | `5000` | Auto-boot delay in milliseconds. Set to `0` for no auto-boot (wait forever). |
-| `default_entry` | string | _(none)_ | Entry ID to auto-boot. If unset, the first entry by sort order is selected. |
-| `default_pattern` | string | _(none)_ | Glob over entry `id`. When set, the default selector picks the highest-version entry whose `id` matches the pattern, across all sort-key cohorts. Wins over `default_entry` when both are set and the pattern matches at least one entry. Mirrors sd-boot's escape hatch for distros that emit `sort-key` inconsistently (see Bug 22 / the cohort-split note below). |
-| `bls_ignore_sort_key` | boolean | `false` | When `true`, the sort comparison ignores the BLS `sort-key` field entirely and orders by version + filename. Mirrors Fedora bootupd's choice; fixes both menu order and the default cursor when a distro mixes sort-key presence across kernels mid-upgrade. Spec deviation when on. |
+| `default_entry` | string | _(none)_ | Entry ID to auto-boot. If unset, and `default_pattern` matches nothing, the [newest kernel of the default installation](#which-entry-starts-by-itself) starts. |
+| `default_pattern` | string | _(none)_ | Glob over entry `id`. When set, the default selector picks the highest-version entry whose `id` matches the pattern, across all sort-key cohorts. Wins over `default_entry` when both are set and the pattern matches at least one entry. Mirrors sd-boot's escape hatch for distros that emit `sort-key` inconsistently (see the note on mixed `sort-key` below). |
+| `bls_ignore_sort_key` | boolean | `false` | When `true`, the menu order ignores the BLS `sort-key` field and goes by machine ID, version and file name. Mirrors Fedora bootupd's choice. It changes menu order, and with it which of two installations is listed first; it doesn't change which kernel of an installation is the default. Spec deviation when on. |
 
-> **The OS can override these.** As with systemd-boot, an entry or timeout set through the Boot Loader Interface wins over `policy.toml`: `bootctl set-default` (`LoaderEntryDefault`), `bootctl set-preferred` (`LoaderEntryPreferred`, which skips an entry out of boot-count tries), `bootctl set-timeout` (`LoaderConfigTimeout`), and for one boot `systemctl reboot --boot-loader-entry=` (`LoaderEntryOneShot`) and `--boot-loader-menu=` (`LoaderConfigTimeoutOneShot`). These name entries as `bootctl list` does: a BLS entry by its file name without `.conf`, a UKI by its file name without `.efi`, and anything LamBoot found on its own with an `auto-` prefix. Each one taken is recorded in the trust log (`bli_entry_requested`, `bli_timeout_requested`).
+> **The OS can override these.** As with systemd-boot, an entry or timeout set through the Boot Loader Interface wins over `policy.toml`: `bootctl set-default` (`LoaderEntryDefault`), `bootctl set-preferred` (`LoaderEntryPreferred`, which skips an entry out of boot-count tries), `bootctl set-timeout` (`LoaderConfigTimeout`), and for one boot `systemctl reboot --boot-loader-entry=` (`LoaderEntryOneShot`) and `--boot-loader-menu=` (`LoaderConfigTimeoutOneShot`). These name entries [by their published identifiers](#entry-identifiers). Each one taken is recorded in the trust log (`bli_entry_requested`, `bli_timeout_requested`).
 
-**Entry IDs** are derived from BLS filenames: `fedora-6.19.9.conf` → entry ID `bls-fedora-6.19.9`. For ESP-discovered entries: `windows`, `grub`, `refind`, `fallback`. For tools: `tool-diag-shell`, `tool-pci-inventory`, etc.
+#### Entry identifiers
 
-> **Cohort-split escape hatches.** `default_pattern` and
-> `bls_ignore_sort_key` exist for one real failure mode: a distro that
-> emits `sort-key` on some kernels but not others (observed mid-upgrade
-> on Debian forky/sid and Pop!_OS), which strands the wrong kernel at
-> the top of the menu. Fresh v0.11.0+ installs ship the template with
-> `bls_ignore_sort_key = true`; existing installs are left as-is and the
-> new template lands at `policy.toml.new`. Either knob resolves it; the
-> runtime also surfaces a cohort-split notice when it detects the
-> condition.
+LamBoot publishes identifiers as systemd-boot does: the file name in lower case, with `.conf` or `.efi`, without the boot counter. A multi-profile UKI's first profile is `name.efi` and the others are `name.efi@<ID>`. What LamBoot finds on its own is `auto-<id>`. `default_entry`, `[security] fallback_order` and the three `LoaderEntry*` requests take these, the same names without `.conf` or `.efi` (what LamBoot published before 0.18) and LamBoot's own ids below.
+
+`bootctl list` shows `name.efi@<ID>` for a first profile that has an `ID=`, where systemd-boot and LamBoot publish `name.efi`. `bootctl set-default` accepts both.
+
+With `@saved` as the default or preferred entry (`bootctl set-default @saved`), LamBoot starts the entry it started last (`LoaderEntryLastBooted`).
+
+**Entry IDs** are derived from BLS filenames: `fedora-6.19.9.conf` → entry ID `bls-fedora-6.19.9`. For other loaders: `windows`, `systemd-boot`, `grub`, `refind`, `limine`, `fallback`, a distribution's own GRUB as `grub-ubuntu`, and with the start of the partition's GUID behind it where another disk has a second one ([User Guide](USER-GUIDE.md#left-column--boot-entries)). For tools: `tool-diag-shell`, `tool-pci-inventory`, etc.
+
+> **Mixed `sort-key`.** A distribution that writes `sort-key` on some kernels
+> and not on others splits the menu in two, and LamBoot shows a notice. The
+> default is still the newest kernel. For a single menu order, set
+> `bls_ignore_sort_key = true`. New installs ship `false`; a `policy.toml`
+> that says `true` keeps working.
+
+#### Which entry starts by itself
+
+The first of these that names an entry:
+
+1. A request through the Boot Loader Interface (`bootctl`, `systemctl reboot --boot-loader-entry=`)
+2. `default_pattern`
+3. `default_entry`
+4. The `default` line of `loader/loader.conf` on the ESP, as the newest kernel of the kind it names: With `default arch-7.3.10-arch1-1.conf` a 7.3.11 of the same installation starts, but a file for an LTS kernel stays on LTS. `*` stands for any characters. A line that names Windows, a rescue entry or a UKI profile is followed as it is, and so is a kernel pinned with `proxmox-boot-tool kernel pin`. `@saved` isn't.
+5. The newest kernel of the default installation. With none that can start, the first other entry that isn't a tool, a named boot loader before `fallback` (`EFI Fallback`)
+
+For the fifth:
+
+- An **installation** is told apart by `root=` on the kernel command line, with the btrfs `subvol=` or `subvolid=` from `rootflags=`. Without `root=`, the machine ID counts. Under one machine ID, two names that can't be compared (a device path against `UUID=`, or `UUID=` against `PARTUUID=` or `LABEL=`) are one installation, if the subvolume is the same or one entry names none; two different values of one kind aren't. An entry with neither (many UKIs) joins the installation when there's only one and the distribution names don't disagree.
+- The **default installation** is the one whose entry the menu lists first. A new kernel in another installation doesn't take the default, as long as the order of the two doesn't rest on a version: entries told apart by `sort-key`, machine ID or different file name prefixes are stable, and two UKI-only installations, whose menu order is by version, aren't.
+- Versions are compared across the ESP, `/boot` and UKIs.
+- Rescue, recovery and fallback entries, non-default UKI profiles and entries out of boot-count tries are never picked over a normal kernel. An entry whose kernel file is gone is passed over.
+- An entry without a version that's listed first stays the default (kernelstub's `Pop_OS-current` names whatever kernel is newest).
+- After a crash loop or a failed start, with no `fallback_order`, the same rule picks among the entries that haven't failed.
+
+A choice in the menu lasts for one boot. To make it stick, press `d` on the entry in the menu, or use `bootctl set-default` or `default_entry`; either names one entry, so it stays on that version after an update. `default_pattern` follows updates. LamBoot reads nothing but `default` from `loader.conf`.
 
 #### Example
 
@@ -63,11 +88,11 @@ default_entry = "bls-fedora-6.19.9"
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `secure_boot_required` | boolean | `false` | When `true` and Secure Boot is off, nothing boots automatically: The menu waits with a notice instead of counting down, crash-loop fallback included, and the trust log records `secure_boot_required_unmet`. An operator at the machine can still pick an entry. |
-| `measured_boot` | boolean | `true` | Informational flag indicating TPM measurement is desired. _(TPM measurement always runs when a TPM is present, regardless of this setting; it defaults on because it is free when a TPM exists and a no-op when it does not.)_ |
+| `measured_boot` | boolean | `true` | With a TPM, LamBoot measures what it starts into PCR 4, 5 and 12, a UKI's system extensions into PCR 13, and SMBIOS into PCR 1 (see the [Security Guide](SECURITY-GUIDE.md)). `false` stops that: One "measured boot off" event goes into PCR 1, 4, 5, 12 and 13, and nothing more of LamBoot's. A secret sealed to any of them then doesn't unseal, and `lamboot-pcrlock` describes nothing. The firmware's and a UKI stub's own measurements aren't affected. |
 | `crash_threshold` | integer | `3` | Number of failed boot attempts before crash loop fallback triggers. |
-| `fallback_order` | array | `[]` | Entry IDs to try during a crash loop, or after an entry fails to start, in priority order. An entry that has failed this boot is skipped. If empty or none match, the menu counts down 8 seconds to the first bootable entry that passed preflight. |
-| `allowlist` | array | `[]` | Allowed EFI paths. If empty, all paths are allowed. Supports `*` wildcards. |
-| `denylist` | array | `[]` | Denied EFI paths. Overrides the allowlist. Supports `*` wildcards. |
+| `fallback_order` | array | `[]` | Entry IDs to try during a crash loop, or after an entry fails to start, in priority order. An entry that has failed this boot is skipped. If empty or none match, the menu counts down 8 seconds to the newest kernel that hasn't failed. |
+| `allowlist` | array | `[]` | Allowed paths of kernels, UKIs and boot loaders, on whatever volume they are. If empty, all paths are allowed. **Everything it doesn't name disappears from the menu, your kernels included.** Supports `*` wildcards. |
+| `denylist` | array | `[]` | Denied paths. Overrides the allowlist. Supports `*` wildcards. |
 
 #### Crash Loop Example
 
@@ -77,20 +102,42 @@ crash_threshold = 3
 fallback_order = ["bls-fedora-6.17.1", "fallback"]
 ```
 
-If the system fails to boot 3 times in a row (without `lamboot-mark-success.service` running), LamBoot selects `bls-fedora-6.17.1`. If that entry doesn't exist, it tries `fallback`. If neither matches, the menu counts down 8 seconds to the first bootable entry that passed preflight. The same order is used at once when an entry fails to start, skipping entries that have already failed in that boot.
+If the system fails to boot 3 times in a row (without `lamboot-mark-success.service` running), LamBoot selects `bls-fedora-6.17.1`. If that entry doesn't exist, it tries `fallback`. If neither matches, the menu counts down 8 seconds to the newest kernel that hasn't failed. The same order is used at once when an entry fails to start, skipping entries that have already failed in that boot.
 
 #### Path Filtering Example
 
 ```toml
 [security]
-# Only kernels, Unified Kernel Images and Windows
+# Only kernels, Unified Kernel Images and Windows. The first pattern covers
+# \vmlinuz-6.12.0 and \boot\vmlinuz-6.12.0; without it no .conf entry is listed.
 allowlist = ["*\\vmlinuz*", "\\EFI\\Linux\\*", "\\EFI\\Microsoft\\*"]
 
 # Hide one bad kernel
 denylist = ["*\\vmlinuz-6.18.0-broken"]
 ```
 
-Everything the list doesn't name disappears from the menu, your kernels included. Path matching is case-insensitive. Wildcards match any substring when placed at the start (`*suffix`), end (`prefix*`), or both (`*middle*`).
+A path is the one in the entry's `linux` or `uki` line, or the loader's on its EFI partition, written with `\`. Matching is case-insensitive, and `*` stands for any characters anywhere in the pattern. Kernels named otherwise (`\<machine-id>\6.12.0\linux`, Pop!_OS's `\EFI\Pop_OS-...\vmlinuz.efi`) need a pattern of their own.
+
+### `[menu]` Section
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `editor` | string | `"without-secure-boot"` | Whether `e` in the menu opens a Linux entry's command line for one start: `"off"`, `"without-secure-boot"` or `"always"`. Any other value turns the editor off. |
+| `snapshots` | boolean | `true` | Whether the menu offers the [btrfs snapshots](USER-GUIDE.md#btrfs-snapshots) of the installed system. Only `false` turns it off. |
+| `console_mode` | string | `"keep"` | `"native"` switches to the [resolution the display prefers](#screen-resolution); `"keep"` leaves the firmware's mode. Any other value keeps it. |
+
+`"always"` also offers the editor under Secure Boot (or when `secure_boot_required` is set), except for a UKI, whose stub ignores a passed command line there. See [the security guide](SECURITY-GUIDE.md#the-command-line-editor) before using it.
+
+```toml
+[menu]
+editor = "off"
+```
+
+### `[discovery]` Section
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `other_disks` | bool | `true` | Search every other EFI System Partition for Windows and other boot loaders. `false` leaves out whatever is on other ESPs. The allowlist and denylist apply to their paths either way. |
 
 ### `[modules]` Section
 
@@ -102,38 +149,43 @@ Everything the list doesn't name disappears from the menu, your kernels included
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `true` | The firmware watchdog resets the machine if LamBoot, or the image it starts, hangs for longer than `grace_seconds`. It's armed at start and paused while a menu waits for the operator. `false` turns it off once the policy has been read, and the trust log records `watchdog_disabled`. |
+| `enabled` | boolean | `true` | The firmware watchdog resets the machine if LamBoot, or the image it starts, hangs for longer than `grace_seconds`. It's armed at start, off while LamBoot waits for a person (a held menu, a menu after a key or click, a confirmation prompt, a diagnostic tool), and armed again before an entry is loaded. `false` turns it off once the policy has been read, and the trust log records `watchdog_disabled`. |
 | `grace_seconds` | integer | `300` | The watchdog's period in seconds, from `120` to `300`. A value outside the range is brought to the nearer end, and the trust log records the clamp for `watchdog_grace_seconds`. The floor is there because the period covers reading kernels and initrds through firmware I/O, which takes tens of seconds on slow media. |
 
 Until 0.17 this key had no effect, and the example policy shipped `grace_seconds = 15`. `lamboot-install --update` rewrites that shipped line to `300`; any other value below 120 is left in the file and treated as 120. A `[ui]` section with `theme` and `font_size` in an older file is ignored.
 
-### `[loader]` Section (SDS-3, v0.9.0+)
+### `[loader]` Section
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `native_pe` | enum string | `"auto"` | Controls whether UKIs and Linux kernels are loaded via LamBoot's native Rust PE loader or firmware's `BS->LoadImage` + `BS->StartImage`. Values: `"auto"`, `"always"`, `"never"` (case-insensitive). |
+| `windows_start` | enum string | `"auto"` | How Windows Boot Manager is started. `"auto"`: By the firmware when the machine has a TPM, otherwise directly. `"bootnext"`: Always by the firmware. `"direct"`: Always directly. When the firmware has no entry for Windows, LamBoot writes one, as `Windows Boot Manager (LamBoot)`, outside `BootOrder`; `lamboot-install --remove` deletes it. |
 
 #### Values
 
 | Value | Behavior |
 |-------|----------|
-| `"auto"` (default) | Native loader when Secure Boot is off, or when it's on and `ShimLock::Verify` accepted the image bytes. With Secure Boot on and no shim, the firmware loads the kernel so its `db` check runs. A kernel shim rejects isn't booted. |
-| `"always"` | The native loader whenever that's safe: Secure Boot off, or on with shim verifying the bytes. With Secure Boot on and no shim, LamBoot ignores it and the firmware's `db` check runs, recording `native_pe_always_refused` in the trust log: `policy.toml` is a plain file on the ESP, so a setting there can't switch off verification. |
-| `"never"` | Always use `BS->LoadImage`. v0.8.3 behavior. One-flag rollback if the native loader ever hits an unexpected firmware quirk. |
+| `"auto"` (default) | Native loader when Secure Boot is off, or when it's on and `ShimLock::Verify` accepted the image bytes. With Secure Boot on and no shim, the firmware loads the kernel so its `db` check runs. A Unified Kernel Image under shim 16 or later is loaded by shim, which then accepts the kernel inside it. A kernel shim rejects isn't booted. |
+| `"always"` | The native loader whenever that's safe: Secure Boot off, or on with shim verifying the bytes. With Secure Boot on and no shim, LamBoot ignores it and the firmware's `db` check runs, recording `native_pe_always_refused` in the trust log: `policy.toml` is a plain file on the ESP, so a setting there can't switch off verification. Under shim 16 a Unified Kernel Image then starts only if the kernel inside has a signature of its own. |
+| `"never"` | Always use `BS->LoadImage`. One-flag rollback if the native loader ever hits an unexpected firmware quirk. |
+
+#### Starting Windows
+
+BitLocker's key is bound to what the TPM measured, and that covers every program the firmware ran before Windows. Started from LamBoot's menu, Windows would see LamBoot there and ask for the recovery key. So on a machine with a TPM, LamBoot names Windows' own firmware entry for the next start (`BootNext`) and restarts. The screen goes dark once more, and Windows then starts as if it had been picked in the firmware's own menu. This holds for one start: The next one brings LamBoot's menu again.
+
+When the firmware has no entry for Windows, LamBoot writes one first. Windows starts directly, without the restart, only when that entry can't be written or when the firmware doesn't follow the request. The trust log says which: `windows_boot_next` or `windows_boot_next_skipped` with the reason.
 
 #### Why this exists
 
-Firmware's `BS->LoadImage` invokes the Security2Arch hook for every image. Under shim 15.8, that hook depends on `ShimLock` being installed. Shim 15.8 uninstalls `ShimLock` after `LoadImage`-ing any child binary (e.g. a legacy UEFI FS driver). On stock Ubuntu/Debian/Fedora, that sequence meant LamBoot under Secure Boot could not verify kernels after having loaded an ext4 driver — the v0.8.3 VM 122 failure mode.
+Firmware's `BS->LoadImage` invokes the Security2Arch hook for every image. Under shim 15.8, that hook depends on `ShimLock` being installed. Shim 15.8 uninstalls `ShimLock` after `LoadImage`-ing any child binary (e.g. a legacy UEFI FS driver). On stock Ubuntu/Debian/Fedora, that sequence meant LamBoot under Secure Boot could not verify kernels after having loaded an ext4 driver.
 
-Post-SDS-3, the native loader reads PE bytes, validates against §5.1 of `SPEC-NATIVE-PE-LOADER.md`, allocates UEFI pages, applies relocations, installs `LoadedImageProtocol`, and transfers control via a raw function-pointer cast — zero `BS->LoadImage` calls. `ShimLock::Verify` runs ONCE on the bytes before any of this, stamping the trust verdict that the `image_loaded_native` trust-log event records with the image's SHA-256.
+The native loader reads and validates the PE bytes, allocates UEFI pages, applies relocations, installs `LoadedImageProtocol`, and transfers control via a raw function-pointer cast — zero `BS->LoadImage` calls. `ShimLock::Verify` runs ONCE on the bytes before any of this, stamping the trust verdict that the `image_loaded_native` trust-log event records with the image's SHA-256.
 
-The Chainload path (Windows Boot Manager, GRUB, EFI Fallback) stays on the firmware path because those binaries may have imports that the native loader rejects by design (spec §5.2). Chainload's shim interaction is a different surface and not SDS-3's target.
-
-See `docs/specs/SPEC-NATIVE-PE-LOADER.md` for the full spec.
+The Chainload path (Windows Boot Manager, GRUB, EFI Fallback) stays on the firmware path because those binaries may have imports that the native loader rejects by design.
 
 ---
 
-### `[drivers]` Section (SDS-6, v0.9.0+)
+### `[drivers]` Section
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -143,15 +195,13 @@ See `docs/specs/SPEC-NATIVE-PE-LOADER.md` for the full spec.
 
 | Value | Behavior |
 |-------|----------|
-| `"auto"` (default) | Load drivers only for filesystems LamBoot does **not** natively support. Skips `ext4_*.efi`, `ext2_*.efi`, `ext3_*.efi`, `btrfs_*.efi`, `xfs_*.efi`, and `zfs_*.efi` because the native in-binary readers (ext4/btrfs via SDS-2, plus XFS via `lamxfs` and ZFS via `lamzfs` in v0.16.0) cover those filesystems read-only. A driver for one of them isn't loaded even when present, because it would shadow the native backend. Drivers for filesystems without a native skip entry (`ntfs`, `f2fs`, `iso9660`) load if their `.efi` binary is present. LamBoot ships no drivers from 0.17.0 on, so these are drivers you added. |
-| `"always"` | Load every driver in `\EFI\LamBoot\drivers\`, regardless of native coverage. v0.8.3 behavior. Useful for A/B debugging; preserves the shim-15.8 interaction pattern. Loading a natively-covered driver emits a `legacy_driver_redundant` trust event. |
+| `"auto"` (default) | Load drivers only for filesystems LamBoot does **not** natively support. Skips `ext4_*.efi`, `ext2_*.efi`, `ext3_*.efi`, `btrfs_*.efi`, `xfs_*.efi`, and `zfs_*.efi` because the native in-binary readers cover those filesystems read-only. A driver for one of them isn't loaded even when present, because it would shadow the native backend. Drivers for filesystems without a native skip entry (`ntfs`, `f2fs`, `iso9660`) load if their `.efi` binary is present. LamBoot ships no drivers from 0.17.0 on, so these are drivers you added. |
+| `"always"` | Load every driver in `\EFI\LamBoot\drivers\`, regardless of native coverage. Useful for A/B debugging; preserves the shim-15.8 interaction pattern. Loading a natively-covered driver emits a `legacy_driver_redundant` trust event. |
 | `"never"` | Load no legacy drivers. Skip all, regardless of coverage. Security-conscious posture for systems whose filesystems are all natively covered — asserts LamBoot will never `LoadImage` a third-party UEFI binary at boot. If a required filesystem has no native backend, the boot enumerating that volume will fail. |
 
 #### Why this exists
 
-LamBoot v0.8.x loaded every driver in the drivers directory at every boot, via `LoadImage`+`StartImage` under `SecurityOverride`. Each such load triggers shim 15.8 to uninstall `ShimLock`, preventing LamBoot from verifying kernels afterward. With the native ext4 reader (SDS-2) in v0.9.x, the ext4 driver is no longer needed for the 95%-of-users case — Auto mode removes it from the load path entirely, closing the shim-uninstall window for ext4-on-/boot systems. As of v0.16.0 the same applies to XFS and ZFS: the native `lamxfs` and `lamzfs` readers cover those filesystems read-only, so Auto mode skips `xfs_x64.efi` and `zfs_x64.efi` drivers entirely. From 0.17.0 LamBoot ships no third-party drivers at all; the policy now governs drivers you add yourself. The native XFS, exFAT, and ZFS readers are read-only by construction; ZFS coverage is single-disk, mirror, and single-parity RAIDZ1 only.
-
-See `docs/specs/SPEC-UEFI-FSDRV-DEPRECATION.md` for the full deprecation schedule.
+Loading any driver makes shim 15.8 uninstall `ShimLock`, and LamBoot could then no longer verify kernels through it. The built-in readers make drivers unnecessary for ext4, btrfs, XFS, ZFS and exFAT, so `"auto"` leaves them out. From 0.17.0 LamBoot ships no third-party drivers at all; the policy governs drivers you add yourself.
 
 ---
 
@@ -159,7 +209,7 @@ See `docs/specs/SPEC-UEFI-FSDRV-DEPRECATION.md` for the full deprecation schedul
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `verbose` | boolean | `false` | When `true`, LamBoot writes a full breadcrumb trace of the boot path to the audit log for troubleshooting. Default off — no breadcrumbs are written. Turn on only to investigate a boot problem; on firmware with the `conout_fat_coupling` quirk the breadcrumbs are coalesced in RAM and flushed once before kernel handoff so enabling this never adds FAT-write churn to the hang-prone band. |
+| `verbose` | boolean | `false` | When `true`, LamBoot writes a detailed trace of the boot path to `reports/audit.log` on the ESP. Turn it on only to investigate a boot problem. |
 
 ```toml
 [diagnostics]
@@ -206,7 +256,7 @@ self_install = false
 
 ## Module Manifest
 
-The file `\EFI\LamBoot\modules\manifest.toml` provides friendly display names for diagnostic modules. Without it, modules are shown as "Tool: _filename_".
+The file `\EFI\LamBoot\modules\manifest.toml` provides friendly display names for diagnostic modules. Without it, a module is shown under its file name.
 
 ### Format
 
@@ -239,7 +289,7 @@ LamBoot reads SMBIOS Type 11 (OEM Strings) to get host-injected identity informa
 | `lamboot.vmid` | GUI header, boot.json | VM identifier (e.g., Proxmox VMID). Displayed prominently in the boot menu header. |
 | `lamboot.fleet-id` | boot.json | Fleet or cluster identifier for grouping VMs in monitoring. |
 
-Additional keys (e.g., `lamboot.role`, `lamboot.monitor`) are stored in SMBIOS but not currently read by LamBoot. They can be used by host-side tooling like `lamboot-monitor.py`.
+Other keys (e.g., `lamboot.role`, `lamboot.monitor`) aren't read from SMBIOS by LamBoot. A VM's role and host come through [fw_cfg](#fw_cfg-data-channel), whose values also win over the two above.
 
 ### Setting OEM Strings
 
@@ -267,16 +317,20 @@ On QEMU/KVM (x86_64 only), LamBoot reads the QEMU fw_cfg device for host-injecte
 
 | fw_cfg File | Description |
 |-------------|-------------|
-| `opt/lamboot/config` | Arbitrary configuration string from the host |
+| `opt/lamboot/config` | JSON from the host, with the VM's identity. The Proxmox hookscript writes it |
 | `etc/vmgenid_guid` | VM Generation ID (used for snapshot detection) |
 
 ### Injecting fw_cfg Data
 
 ```bash
-qemu-system-x86_64 ... -fw_cfg name=opt/lamboot/config,string="key1=value1;key2=value2"
+qemu-system-x86_64 ... -fw_cfg name=opt/lamboot/config,file=lamboot.json
 ```
 
-The `opt/lamboot/config` file is logged at boot time. Its contents are available in the boot log but are not currently parsed for configuration — this is a data channel for host-side integration.
+```json
+{"vmid": "201", "fleet_id": "web", "role": "frontend", "hostname": "pve-node1"}
+```
+
+LamBoot reads these four keys and reports them in `boot.json` (`hostname` as `host_node`). `vmid` shows in the menu's header too. Other keys are ignored, and nothing in the file changes how LamBoot boots.
 
 The VM Generation ID (`etc/vmgenid_guid`) is read automatically to detect snapshot restores and reset the crash counter.
 
@@ -284,7 +338,7 @@ The VM Generation ID (`etc/vmgenid_guid`) is read automatically to detect snapsh
 
 ## BLS Entry Format
 
-LamBoot discovers boot entries from BLS (Boot Loader Specification) Type 1 files at `\loader\entries\*.conf` on the ESP.
+LamBoot discovers boot entries from BLS (Boot Loader Specification) Type 1 files in `/loader/entries/` on the ESP, on XBOOTLDR and on every other volume it reads, such as `/boot`.
 
 ### Recognized Fields
 
@@ -294,13 +348,41 @@ LamBoot discovers boot entries from BLS (Boot Loader Specification) Type 1 files
 | `version` | No | Kernel version (used for sorting) |
 | `machine-id` | No | Machine identifier |
 | `sort-key` | No | Sort priority prefix (e.g., distro name) |
-| `linux` | Yes* | Kernel path (relative to ESP root) |
+| `linux` | Yes* | Kernel path (relative to the root of the entry's volume) |
 | `initrd` | No | Initrd path(s), one per line. Multiple initrds supported. |
 | `efi` | Yes* | EFI application path (alternative to `linux`) |
-| `options` | No | Kernel command line arguments. Multiple `options` lines are concatenated. |
+| `uki` | Yes* | A Unified Kernel Image on the entry's volume, checked and started like one in `\EFI\Linux`. It doesn't go with `linux` or `efi`. |
+| `profile` | No | The UKI profile to start, counted from 0. A profile the UKI doesn't have breaks the entry. |
+| `extra` | No | On a `uki` entry: A file passed to the UKI's stub. See [Extra files](#extra-files). Ignored on other entries (`bls_keys_ignored` in the trust log). |
+| `uki-url` | No | Not supported and ignored. |
+| `options` | No | Kernel command line arguments. Multiple `options` lines are concatenated. On a `uki` entry they replace the image's command line, which the UKI's stub honors only with Secure Boot off or without a `.cmdline` section. |
 | `architecture` | No | Target architecture (e.g., `x64`, `aa64`). Entries for other architectures are hidden. |
 
-*Either `linux` or `efi` is required.
+*One of `linux`, `efi` and `uki` is required.
+
+A `uki` entry whose file is missing, or whose `profile` the UKI lacks, is listed as broken and never starts by itself. A profile after the first is never picked automatically. A UKI in `\EFI\Linux` that an entry names isn't listed a second time. `initrd` lines on a `uki` entry aren't passed on.
+
+### Extra files
+
+`extra` works as in systemd-boot 263. It can appear several times, names a file on the entry's volume, and the file name's suffix says what it is.
+
+| Suffix | How it reaches the system | Stub needed | Measured |
+|---|---|---|---|
+| `.addon.efi` | Offered to the stub, which loads it: Its command line is appended, and it can add a devicetree, initrd or microcode | systemd 263 | By the stub |
+| `.cred`, `.confext.raw` | An initrd LamBoot builds, in `/.extra/credentials` and `/.extra/confext` | systemd 261 | By LamBoot, PCR 12 |
+| `.sysext.raw` | The same, in `/.extra/sysext` | systemd 261 | By LamBoot, PCR 13 |
+
+The version is the one in the UKI's own stub, not the system's.
+
+An add-on can change the command line, so an entry doesn't start when one of its add-ons can't be applied: The stub is too old or isn't systemd's, the file is missing, it isn't a PE add-on, its `.uname` is another kernel's, or it isn't signed and Secure Boot is on. The first two show on the menu entry, "Needs an add-on that can't be passed on", and no setting starts it. The others are found when the entry is started, and the trust log names the reason (`uki_entry_refused`). systemd-boot starts such an entry without the add-on.
+
+A credential or extension that's missing, empty or named otherwise is left out and the entry starts (`uki_extra_skipped`). So are all of them when the stub is older than 261, which would fail to start its kernel.
+
+An add-on signed by a key the firmware and shim don't trust can't be told apart before the stub checks it: The stub ignores it and the system starts without it.
+
+### Files beside a UKI
+
+A UKI started by LamBoot knows the file it came from, so its stub finds what it would find under systemd-boot: `NAME.efi.extra.d/` next to the UKI, and `/loader/addons`, `/loader/credentials` and `/loader/extensions` on the UKI's volume. This holds for every UKI, from `\EFI\Linux`, a `uki` entry or a chainload. The stub verifies add-ons itself and ignores unsigned ones under Secure Boot; LamBoot neither reads nor verifies them, and lists them in the trust log (`uki_companions`). On a volume the firmware has no file system for, such as ext4, the stub can't read them, and it gets the ESP's `/loader` files on the native loader and none on the firmware route.
 
 ### Boot Counting
 
@@ -314,7 +396,7 @@ LamBoot decrements the counter on each boot attempt. When tries reach 0, the ent
 
 ### Sort Order
 
-Entries are sorted using the UAPI.10 algorithm:
+The menu is listed in this order, one volume after another (ESP first) and then the UKIs. It isn't the rule for the [default](#which-entry-starts-by-itself). Entries are sorted using the UAPI.10 algorithm:
 
 1. `sort-key` (lexicographic, entries without sort-key come last)
 2. Machine ID grouping
@@ -323,7 +405,46 @@ Entries are sorted using the UAPI.10 algorithm:
 
 ### GRUB Variable Stripping
 
-BLS entries written by GRUB may contain `$kernelopts` or `${variable}` syntax in the `options` field. LamBoot strips these and falls back to `/proc/cmdline` (via the installer) for the actual kernel command line.
+BLS entries written for GRUB may contain `$kernelopts`, `$tuned_params` or the like in the `options` field. LamBoot leaves out every word that starts with `$`, since only GRUB knows its value. Where the whole command line is in such a variable, `lamboot-install` writes entries with the real one on the ESP.
+
+---
+
+## Boot Loader Interface
+
+### Random seed
+
+Before a Linux entry starts, LamBoot mixes `\loader\random-seed`, the `LoaderSystemToken` variable, the firmware's random number generator and any seed an earlier loader left, as systemd-boot does, writes a new seed file and hands the kernel a seed of its own. The first boot creates the file when the firmware has a random number generator. A seed that can't be written isn't passed on, and the boot goes on. Set the file's read-only attribute to turn it off, for example in an image that's copied to many machines. The trust log records `random_seed_passed` or `random_seed_skipped`.
+
+LamBoot reads `LoaderSystemToken` and never writes it; `bootctl random-seed` does. Without a firmware random number generator, LamBoot passes a seed only with Secure Boot off, a token of 32 bytes or more and an existing seed file.
+
+On ASUS G10AJ-class firmware the seed is processed before the menu, for whichever entry starts.
+
+### Console mode
+
+`LoaderConfigConsoleMode`, which systemd-boot's menu stores, selects the text console mode for LamBoot's text menu and confirmation prompt. The graphical menu doesn't use it. While `console_mode = "native"` is in use it isn't applied, because a text mode can bring a resolution of its own.
+
+### Screen resolution
+
+```toml
+[menu]
+console_mode = "native"
+```
+
+LamBoot reads the display's EDID from the firmware, takes its preferred timing and switches to the graphics mode of exactly that size. The menu is drawn in it, and the system that starts gets the same framebuffer, as with any mode a boot loader sets; a driver in the system may change it later. The mode stays as it is when the firmware gives no EDID (many virtual machines don't), when the EDID is damaged, when displays prefer different sizes, when the firmware has no mode of that size, or when it's smaller than 640x480. The log then says why, and the trust log records `screen_resolution_kept`; a switch is recorded as `screen_resolution_native`.
+
+The default leaves the firmware's mode, which every firmware is known to show. Turn `"native"` on where you can reach the ESP if the screen stays dark.
+
+### Failed firmware updates
+
+When the firmware's EFI System Resource Table says that the last system firmware update failed, LamBoot starts the entry that `bootctl set-sysfail ID` stored in `LoaderEntrySysFail`, over a one-shot or default entry, and puts the reason in `LoaderSysFailReason`. systemd clears the request once the system is up (`systemd-boot-clear-sysfail.service`).
+
+### Factory reset
+
+A factory reset of the system (`systemd-factory-reset request`) asks the boot loader to erase its EFI variables. LamBoot then shows a question and waits, however long it takes. `y` erases the Boot Loader Interface's variables and systemd's own, except `FactoryResetRequest`, which the system reads at its next start, and restarts. `n` or Escape keeps them, drops the request and goes on. LamBoot's own variables and the firmware's boot entries stay.
+
+### Keyboard layout
+
+When the firmware has a keyboard layout set, LamBoot passes its language tag, such as `de-DE`, in `LoaderKeyboardLayout`.
 
 ---
 

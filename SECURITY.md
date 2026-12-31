@@ -32,8 +32,8 @@ Only the latest released LamBoot version receives security updates during v0.x; 
 
 | Version | Supported |
 |---|---|
-| 0.17.x (current) | ✅ |
-| 0.16.x and earlier | ❌ Upgrade to the current release |
+| 0.18.x (current) | ✅ |
+| 0.17.x and earlier | ❌ Upgrade to the current release |
 
 ## Signing keys
 

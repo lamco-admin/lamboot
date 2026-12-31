@@ -253,6 +253,8 @@ EOF
     grep -qx 'ConditionPathExists=/etc/lamboot/bootorder-guard.conf' "$unit"
     grep -qx 'ConditionFirmware=uefi' "$unit"
     grep -qx 'Type=oneshot' "$unit"
+    # The first-boot service requests a missed key again before the guard looks.
+    grep -q '^After=.*lamboot-first-boot.service' "$unit"
 }
 
 @test "sec: the apt hook can't fail an apt run" {
@@ -281,6 +283,7 @@ guard_env() {
     printf 'ESP=%s\nLABEL=LamBoot\nMANIFEST=EFI/LamBoot/.install-manifest\nLOADERS=EFI/LamBoot/shimx64.efi EFI/LamBoot/grubx64.efi\n' \
         "$G_ESP" > "$LAMBOOT_GUARD_CONF"
     export LAMBOOT_GUARD_EFIVARS="${BATS_TEST_TMPDIR}/efivars"
+    export LAMBOOT_GUARD_PENDING="${BATS_TEST_TMPDIR}/no-pending.der"
     mkdir -p "$LAMBOOT_GUARD_EFIVARS"
     export EBM_ORDER="${BATS_TEST_TMPDIR}/bootorder" EBM_LOG="${BATS_TEST_TMPDIR}/ebm.log"
     printf '0002,0003,0000,0001' > "$EBM_ORDER"
@@ -288,7 +291,7 @@ guard_env() {
     cat > "${MOCK_BIN}/efibootmgr" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1" = --bootorder ]; then echo "$*" >> "$EBM_LOG"; printf '%s' "$2" > "$EBM_ORDER"; exit 0; fi
-echo "BootCurrent: 0003"
+echo "BootCurrent: ${EBM_CURRENT:-0003}"
 echo "BootOrder: $(cat "$EBM_ORDER")"
 printf 'Boot0000* BootManagerMenuApp\tFvVol(7cb8)/FvFile(eec2)\n'
 printf 'Boot0002* Ubuntu\tHD(1,GPT,ee4f,0x800,0x219800)/\\EFI\\ubuntu\\shimx64.efi\n'
@@ -371,6 +374,92 @@ echo "BootOrder: 0002,0003"
 printf 'Boot0003* LamBoot\tHD(1)/\\EFI\\LamBoot\\shimx64.efi\n'
 EOF
     "$GUARD" --apt 2>/dev/null
+}
+
+# ===========================================================================
+# A missed MOK enrollment
+# ===========================================================================
+
+# A staged request's certificate, and a mokutil that says what became of it.
+# EBM_CURRENT names the entry that started the system, LamBoot's unless set.
+enrollment_env() {
+    guard_env
+    export LAMBOOT_GUARD_PENDING="${BATS_TEST_TMPDIR}/pending.der"
+    export LAMBOOT_GUARD_NOTICE="${BATS_TEST_TMPDIR}/motd.d/lamboot"
+    printf 'cert' > "$LAMBOOT_GUARD_PENDING"
+    export MOK_STATE="is not enrolled" MOK_WAITING=""
+    cat > "${MOCK_BIN}/mokutil" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    # mokutil 0.7.2's texts: "is not enrolled", "is already enrolled", and "is
+    # already in the enrollment request" while a request waits.
+    --test-key) echo "$2 $MOK_STATE" ;;
+    --list-new) [ -z "$MOK_WAITING" ] || echo "$MOK_WAITING" ;;
+esac
+EOF
+    chmod +x "${MOCK_BIN}/mokutil"
+    printf '0003,0002,0000,0001' > "$EBM_ORDER"
+}
+
+@test "flex: a missed enrollment puts the loader that did start first" {
+    enrollment_env
+    export EBM_CURRENT=0002
+    out=$("$GUARD" --boot 2>&1)
+    [ "$(cat "$EBM_ORDER")" = "0002,0003,0000,0001" ]
+    [[ "$out" == *"shim doesn't trust LamBoot's certificate"* ]]
+    grep -qF "again: install the lamboot package, then sudo lamboot-install --update" "$LAMBOOT_GUARD_NOTICE"
+    printf '#!/bin/sh\n' > "${MOCK_BIN}/lamboot-install"
+    chmod +x "${MOCK_BIN}/lamboot-install"
+    "$GUARD" --boot 2>/dev/null
+    grep -qF "again: sudo lamboot-install --update" "$LAMBOOT_GUARD_NOTICE"
+}
+
+@test "flex: after a missed enrollment the loader that did start goes ahead of LamBoot, and a disc stays ahead of both" {
+    enrollment_env
+    export EBM_CURRENT=0002
+    printf '0000,0003,0001,0002' > "$EBM_ORDER"
+    "$GUARD" --boot 2>/dev/null
+    [ "$(cat "$EBM_ORDER")" = "0000,0002,0003,0001" ]
+    : > "$EBM_LOG"
+    "$GUARD" --boot 2>/dev/null
+    [ ! -s "$EBM_LOG" ]
+}
+
+@test "flex: after a missed enrollment LamBoot isn't moved back to the front" {
+    enrollment_env
+    printf '0002,0003,0000,0001' > "$EBM_ORDER"
+    "$GUARD" --apt 2>/dev/null
+    [ ! -s "$EBM_LOG" ]
+}
+
+@test "sec: the order stays when LamBoot itself started the system" {
+    enrollment_env
+    "$GUARD" --boot 2>/dev/null
+    [ ! -s "$EBM_LOG" ]
+    [ ! -e "$LAMBOOT_GUARD_NOTICE" ]
+}
+
+@test "flex: once the certificate is enrolled LamBoot goes back to the front" {
+    enrollment_env
+    printf '0002,0003,0000,0001' > "$EBM_ORDER"
+    export MOK_STATE="is already enrolled"
+    out=$("$GUARD" --boot 2>&1)
+    [ "$(cat "$EBM_ORDER")" = "0003,0002,0000,0001" ]
+    [ ! -e "$LAMBOOT_GUARD_PENDING" ]
+    [[ "$out" == *"key is enrolled"* && "$out" != *"had been moved"* ]]
+}
+
+@test "sec: a request still waiting for MokManager isn't a missed one, and LamBoot stays first" {
+    enrollment_env
+    export EBM_CURRENT=0002 MOK_WAITING="[key 1]" MOK_STATE="is already in the enrollment request"
+    "$GUARD" --boot 2>/dev/null
+    [ ! -s "$EBM_LOG" ]
+    [ -e "$LAMBOOT_GUARD_PENDING" ]
+    [ ! -e "$LAMBOOT_GUARD_NOTICE" ]
+    # As after an update of GRUB between the request and the restart.
+    printf '0002,0003,0000,0001' > "$EBM_ORDER"
+    "$GUARD" --apt 2>/dev/null
+    [ "$(cat "$EBM_ORDER")" = "0003,0002,0000,0001" ]
 }
 
 # ===========================================================================
@@ -518,3 +607,42 @@ EOF
     "$GUARD" --apt 2>/dev/null
     [ "$(cat "$EBM_ORDER")" = "0003,0002,0001" ]
 }
+
+# Two entries named LamBoot: The guard promotes the one that loads this ESP's
+# recorded loader, not the first of that name.
+two_lamboot_entries() {
+    guard_env
+    cat > "${MOCK_BIN}/efibootmgr" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = --bootorder ]; then echo "$*" >> "$EBM_LOG"; printf '%s' "$2" > "$EBM_ORDER"; exit 0; fi
+echo "BootOrder: $(cat "$EBM_ORDER")"
+printf 'Boot0001* LamBoot\tHD(1,GPT,%s,0x800,0x100000)/File(%s)\n' "$OTHER_UUID" "$OTHER_PATH"
+printf 'Boot0002* Ubuntu\tHD(1,GPT,aaaa,0x800,0x100000)/\\EFI\\ubuntu\\shimx64.efi\n'
+printf 'Boot0003* LamBoot\tHD(1,GPT,aaaa,0x800,0x100000)/\\EFI\\LamBoot\\shimx64.efi\n'
+EOF
+    printf '0002,0001,0003' > "$EBM_ORDER"
+    printf '#!/usr/bin/env bash\necho aaaa\n' > "${MOCK_BIN}/findmnt"
+    chmod +x "${MOCK_BIN}/findmnt"
+    export OTHER_UUID=aaaa OTHER_PATH='\EFI\LamBoot\shimx64.efi.bak'
+}
+
+@test "sec: a LamBoot entry that loads another file isn't promoted" {
+    two_lamboot_entries
+    "$GUARD" --apt 2>/dev/null
+    [ "$(cat "$EBM_ORDER")" = "0003,0002,0001" ]
+}
+
+@test "sec: a LamBoot entry on another partition isn't promoted" {
+    two_lamboot_entries
+    export OTHER_UUID=bbbb OTHER_PATH='\EFI\LamBoot\shimx64.efi'
+    "$GUARD" --apt 2>/dev/null
+    [ "$(cat "$EBM_ORDER")" = "0003,0002,0001" ]
+}
+
+@test "sec: with only other disks' LamBoot entries, BootOrder is left alone" {
+    two_lamboot_entries
+    printf '#!/usr/bin/env bash\necho cccc\n' > "${MOCK_BIN}/findmnt"
+    "$GUARD" --apt 2>/dev/null
+    [ "$(cat "$EBM_ORDER")" = "0002,0001,0003" ]
+}
+

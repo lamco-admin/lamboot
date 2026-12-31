@@ -18,6 +18,25 @@ publish = false
 # The re-hosted code is byte-identical to the lamboot-core originals via
 # `#[path = "..."]` module declarations — no duplication, no drift risk.
 
+# The reader features mirror lamboot-core's: `block_source.rs` has an impl per
+# reader crate behind the same feature names, and is included here by path.
+# Only `media` is on by default so far; the others come in as each reader's
+# tests are added.
+[features]
+default = ["media", "xfs", "exfat", "zfs"]
+xfs = ["dep:lamxfs"]
+exfat = ["dep:lamexfat"]
+zfs = ["dep:lamzfs"]
+media = [
+    "dep:lamfold",
+    "dep:lamfold-erofs",
+    "dep:lamfold-iso",
+    "dep:lamfold-cramfs",
+    "dep:lamfold-romfs",
+    "dep:lamfold-squash",
+    "dep:lamfold-udf",
+]
+
 [dependencies]
 # SDS-3 PR-2: the pe_loader_pure module we verbatim-include via #[path]
 # imports sha2. Version-pin MUST match lamboot-core/Cargo.toml so the
@@ -28,6 +47,28 @@ sha2 = { version = "0.11.0", default-features = false }
 # SDS-4 PR-4: trust_log_pure uses log::info! in TrustLog::record(). Same
 # workspace version as lamboot-core.
 log.workspace = true
+
+# The reader wrappers are included by path (see lib.rs), so these are the
+# versions and features lamboot-core builds them with. `uefi` compiles on the
+# host; it is not given the allocator or panic-handler features here, which
+# would clash with std.
+uefi = { version = "0.41", default-features = false, features = ["alloc"] }
+embedded-io = { version = "0.6", default-features = false, features = ["alloc"] }
+ext4-view = { version = "1.0.0", default-features = false }
+lambutter = { version = "0.6.0", default-features = false, features = ["zstd", "zlib", "lzo"] }
+lamlvm = { version = "0.2.0", default-features = false }
+fatfs = { package = "lamfat", version = "0.5.0", default-features = false, features = ["alloc", "lfn"] }
+lamxfs = { version = "0.1.4", default-features = false, optional = true }
+lamexfat = { version = "0.2.0", default-features = false, optional = true }
+lamzfs = { version = "0.2.0", default-features = false, features = ["lz4", "zstd", "gzip", "lzjb", "mirror", "sha512", "blake3"], optional = true }
+lamfold = { version = "0.2.0", default-features = false, features = ["verify"], optional = true }
+# The frontends lamboot-core builds with the `media` feature, with its features.
+lamfold-erofs = { version = "0.2.0", default-features = false, features = ["verity", "lz4", "deflate", "zstd", "lzma"], optional = true }
+lamfold-iso = { version = "0.2.0", default-features = false, features = ["zisofs"], optional = true }
+lamfold-cramfs = { version = "0.2.0", default-features = false, optional = true }
+lamfold-romfs = { version = "0.2.0", default-features = false, optional = true }
+lamfold-squash = { version = "0.2.0", default-features = false, features = ["gzip", "xz", "zstd", "lz4", "lzo"], optional = true }
+lamfold-udf = { version = "0.2.0", default-features = false, optional = true }
 
 [dev-dependencies]
 # SDS-2 host tests: decompress the bundled ext4 test disk and exercise

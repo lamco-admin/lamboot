@@ -17,10 +17,10 @@
 use std::{fs, path::PathBuf};
 
 use lamboot_fs_tests::pe_loader_pure::{
-    apply_relocations_to_slice, expected_machine, hex_encode_32, parse_headers, place_aligned,
-    placement_alignment, placement_slack_pages, plan_wx, sha256_of, validate_headers, PeLoadError,
-    Placement, WxPlan, DLLCHAR_NX_COMPAT, MAX_IMAGE_SIZE, MAX_PLACEMENT_ALIGNMENT, MAX_SECTIONS,
-    PE32_MAGIC, PE32_PLUS_MAGIC, REL_DIR64,
+    apply_relocations_to_slice, expected_machine, header_copy_len, hex_encode_32, lay_out_image,
+    parse_headers, place_aligned, placement_alignment, placement_slack_pages, plan_wx, sha256_of,
+    validate_headers, PeLoadError, Placement, WxPlan, DLLCHAR_NX_COMPAT, MAX_IMAGE_SIZE,
+    MAX_PLACEMENT_ALIGNMENT, MAX_SECTIONS, PE32_MAGIC, PE32_PLUS_MAGIC, REL_DIR64,
 };
 
 // ---------------------------------------------------------------------------
@@ -458,6 +458,7 @@ fn build_pe(
     b[opt + 0x10..opt + 0x14].copy_from_slice(&0x1000u32.to_le_bytes()); // entry_rva
     b[opt + 0x18..opt + 0x20].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // image_base
     b[opt + 0x38..opt + 0x3C].copy_from_slice(&0x2000u32.to_le_bytes()); // size_of_image
+    b[opt + 0x3C..opt + 0x40].copy_from_slice(&0x200u32.to_le_bytes()); // size_of_headers
     b[opt + 0x44..opt + 0x46].copy_from_slice(&10u16.to_le_bytes()); // subsystem = EFI app
     b[opt + 0x6C..opt + 0x70].copy_from_slice(&declared_n_rva.to_le_bytes());
     if let Some((va, size)) = tls_at_9 {
@@ -724,4 +725,93 @@ fn placement_always_stays_inside_the_slack() {
             assert_eq!(p.head_pages + p.tail_pages, placement_slack_pages(align));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Headers at the image base. systemd-stub finds its own sections by walking
+// the PE headers at LoadedImage.ImageBase; a loader that copies only the
+// sections hands it zeros ("Unable to locate PE section table").
+// ---------------------------------------------------------------------------
+
+#[test]
+fn size_of_headers_is_read_from_the_optional_header() {
+    let img = build_pe(0x40, PE32_PLUS_MAGIC, 16, None);
+    let s = parse_headers(&img).expect("must parse");
+    assert_eq!(s.size_of_headers, 0x200);
+    assert_eq!(header_copy_len(&s, img.len()).expect("valid"), 0x200);
+}
+
+fn with_size_of_headers(mut img: Vec<u8>, value: u32) -> Vec<u8> {
+    let opt = 0x40 + 4 + 20;
+    img[opt + 0x3C..opt + 0x40].copy_from_slice(&value.to_le_bytes());
+    img
+}
+
+#[test]
+fn a_zero_size_of_headers_is_refused() {
+    let img = with_size_of_headers(build_pe(0x40, PE32_PLUS_MAGIC, 16, None), 0);
+    let s = parse_headers(&img).expect("must parse");
+    assert!(matches!(
+        validate_headers(&s, &img),
+        Err(PeLoadError::ParseFailed(_))
+    ));
+}
+
+#[test]
+fn size_of_headers_past_the_image_or_the_file_is_refused() {
+    let past_image = with_size_of_headers(build_pe(0x40, PE32_PLUS_MAGIC, 16, None), 0x3000);
+    let s = parse_headers(&past_image).expect("must parse");
+    assert!(matches!(
+        validate_headers(&s, &past_image),
+        Err(PeLoadError::ParseFailed(_))
+    ));
+
+    let past_file = with_size_of_headers(build_pe(0x40, PE32_PLUS_MAGIC, 16, None), 0x800);
+    let s = parse_headers(&past_file).expect("must parse");
+    assert!(matches!(
+        validate_headers(&s, &past_file),
+        Err(PeLoadError::ParseFailed(_))
+    ));
+}
+
+#[test]
+fn the_laid_out_image_has_headers_a_section_walk_can_read() {
+    let mut img = build_pe(0x40, PE32_PLUS_MAGIC, 16, None);
+    img[0x200] = 0xC3;
+    let s = parse_headers(&img).expect("must parse");
+    let mut dst = vec![0u8; s.size_of_image as usize];
+    lay_out_image(&mut dst, &img, &s).expect("lays out");
+
+    assert_eq!(
+        &dst[..0x200],
+        &img[..0x200],
+        "headers sit at the image base"
+    );
+    assert_eq!(dst[0x1000], 0xC3, "section data sits at its RVA");
+
+    let walked = parse_headers(&dst).expect("the loaded image must parse as a PE");
+    assert_eq!(walked.num_sections, s.num_sections);
+    assert_eq!(walked.sections[0].virt_addr, 0x1000);
+    assert_eq!(walked.entry_rva, s.entry_rva);
+}
+
+#[test]
+fn bss_tail_and_inter_section_gaps_stay_zero() {
+    let mut img = build_pe(0x40, PE32_PLUS_MAGIC, 16, None);
+    for b in &mut img[0x200..0x400] {
+        *b = 0xAA;
+    }
+    let s = parse_headers(&img).expect("must parse");
+    let mut dst = vec![0u8; s.size_of_image as usize];
+    lay_out_image(&mut dst, &img, &s).expect("lays out");
+    assert!(dst[0x200..0x1000].iter().all(|b| *b == 0));
+    assert!(dst[0x1200..].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn laying_out_refuses_headers_longer_than_the_file() {
+    let img = with_size_of_headers(build_pe(0x40, PE32_PLUS_MAGIC, 16, None), 0x800);
+    let s = parse_headers(&img).expect("must parse");
+    let mut dst = vec![0u8; s.size_of_image as usize];
+    assert!(lay_out_image(&mut dst, &img, &s).is_err());
 }

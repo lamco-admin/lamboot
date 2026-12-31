@@ -120,3 +120,44 @@ entry() { printf 'Boot%s* LamBoot\tHD(1,GPT,%s,0x800,0x96000)/\\EFI\\LamBoot\\sh
     lbq remove_entries_for_missing_partitions
     [ "$status" -eq 0 ]
 }
+
+# The first-boot service of an installation from outside (archinstall,
+# Calamares) looks for an entry before the installer runs, so it has the check
+# itself. The function is taken from the script the installer stages.
+first_boot_forgets() {
+    OPT_ROOT="${BATS_TEST_TMPDIR}/target"
+    ESP="${OPT_ROOT}/boot"
+    mkdir -p "$ESP"
+    stage_first_boot_script > /dev/null 2>&1
+    local body
+    body=$(awk '/^forget_dead_entries\(\) \{/,/^}/' "${OPT_ROOT}/etc/lamboot/first-boot-nvram.sh")
+    [ -n "$body" ]
+    # The installer's own run() hides the one from bats.
+    output=$(bash -c "_TAB=\$(printf '\t'); ${body}
+forget_dead_entries")
+}
+
+@test "sec: the first-boot service deletes the entry of an installation that was wiped" {
+    export MOCK_EBM="$(entry 0002 "$OLD")"$'\n'"$(entry 0004 "$OTHER")"
+    export MOCK_LSBLK="$NEW"$'\n'"$OTHER"
+    first_boot_forgets
+    [ "$(cat "$EBM_LOG")" = "delete 0002" ]
+    [[ "$output" == *"Boot0002 is an earlier installation's"* ]]
+}
+
+@test "sec: the first-boot service keeps this disk's entry, with a controller before HD() too" {
+    export MOCK_EBM=$'Boot0002* LamBoot\tPciRoot(0x0)/Pci(0x1,0x0)/SCSI(0,0)/HD(1,GPT,'"${NEW^^}"$',0x800,0x200000)/\\EFI\\LamBoot\\lambootx64.efi'
+    export MOCK_LSBLK="$NEW"
+    first_boot_forgets
+    [ ! -s "$EBM_LOG" ]
+}
+
+@test "sec: the first-boot service deletes nothing without partition GUIDs, and no look-alike" {
+    export MOCK_EBM="$(entry 0002 "$OLD")"
+    first_boot_forgets
+    [ ! -s "$EBM_LOG" ]
+    export MOCK_EBM=$'Boot0006* LamBoot Recovery\tHD(1,GPT,'"$OLD"$',0x800,0x96000)/\\EFI\\X\\x.efi'
+    export MOCK_LSBLK="$NEW"
+    first_boot_forgets
+    [ ! -s "$EBM_LOG" ]
+}

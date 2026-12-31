@@ -3,6 +3,7 @@
 //! TPM 2.0 measured boot via TCG2 protocol.
 //!
 //! Extends PCR registers with measurements of boot components:
+//!   - PCR 1: Platform configuration (SMBIOS)
 //!   - PCR 4: Boot loader code (kernel image)
 //!   - PCR 5: Boot loader configuration (policy, BLS entries)
 //!   - PCR 12: Kernel command line
@@ -15,23 +16,33 @@
 //! Gracefully degrades when TPM is not present — never blocks boot.
 
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use uefi::proto::tcg::{
     v2::{HashLogExtendEventFlags, Tcg},
     EventType, PcrIndex,
 };
 
-use crate::tpm_pure::image_load_event;
+use crate::{
+    smbios_measure_pure,
+    tpm_pure::{
+        image_load_event, load_options_bytes, tagged_event, LOADER_CONF_EVENT_TAG_ID,
+        MEASUREMENT_OFF,
+    },
+};
 
 /// PCR indices following the Linux TPM PCR Registry (UAPI Group)
+const PCR_PLATFORM_CONFIG: PcrIndex = PcrIndex(1);
 const PCR_BOOT_CODE: PcrIndex = PcrIndex(4);
 const PCR_BOOT_CONFIG: PcrIndex = PcrIndex(5);
 const PCR_KERNEL_CMDLINE: PcrIndex = PcrIndex(12);
+const PCR_SYSEXTS: PcrIndex = PcrIndex(13);
 
 /// TPM measurement context. Holds a reference to the TCG2 protocol.
 pub(crate) struct TpmContext {
-    _available: bool,
+    available: bool,
+    /// `[security] measured_boot = false` in policy.toml
+    off: Cell<bool>,
     /// The command line (as measured, UTF-16LE) already extended into PCR 12
     /// this boot. The selection block and the boot path both measure it;
     /// the second call must not extend the same string again.
@@ -48,9 +59,64 @@ impl TpmContext {
             log::info!("TPM 2.0: not available, measurements skipped");
         }
         Self {
-            _available: available,
+            available,
+            off: Cell::new(false),
             cmdline_measured: RefCell::new(None),
         }
+    }
+
+    /// Whether a TPM 2.0 is there.
+    pub(crate) fn is_available(&self) -> bool {
+        self.available
+    }
+
+    /// Whether LamBoot records what it starts: a TPM, and measured boot on.
+    pub(crate) fn measures(&self) -> bool {
+        self.available && !self.off.get()
+    }
+
+    /// Why a measurement wasn't made, for the trust log.
+    pub(crate) fn skip_reason(&self) -> &'static str {
+        if self.off.get() {
+            "measured_boot_off"
+        } else {
+            "no_tpm_or_tcg2_error"
+        }
+    }
+
+    /// Stop measuring, for the rest of this boot. One last event goes into
+    /// every PCR LamBoot extends: policy.toml is on an unprotected partition,
+    /// and without it whoever turns measuring off there could boot something
+    /// else and extend the expected values afterwards from that system.
+    pub(crate) fn switch_off(&self) {
+        for pcr in [
+            PCR_PLATFORM_CONFIG,
+            PCR_BOOT_CODE,
+            PCR_BOOT_CONFIG,
+            PCR_KERNEL_CMDLINE,
+            PCR_SYSEXTS,
+        ] {
+            let _ = self.measure(
+                pcr,
+                EventType::IPL,
+                HashLogExtendEventFlags::empty(),
+                MEASUREMENT_OFF,
+                MEASUREMENT_OFF,
+            );
+        }
+        self.off.set(true);
+    }
+
+    /// Measure `loader.conf` into PCR 5 as systemd-boot 257 and later does.
+    #[must_use]
+    pub(crate) fn measure_loader_conf(&self, content: &[u8]) -> bool {
+        self.measure(
+            PCR_BOOT_CONFIG,
+            EventType::EVENT_TAG,
+            HashLogExtendEventFlags::empty(),
+            content,
+            &tagged_event(LOADER_CONF_EVENT_TAG_ID, "loader.conf"),
+        )
     }
 
     /// The TCG2 active PCR bank bitmap (`EFI_TCG2_BOOT_HASH_ALG_*`), or 0 when
@@ -115,18 +181,20 @@ impl TpmContext {
         )
     }
 
-    /// Measure kernel command line into PCR 12 (UTF-16, no trailing NUL).
-    #[must_use]
+    /// Measure a kernel command line or a UKI's load options into PCR 12 as
+    /// systemd-boot does: UTF-16LE with the terminating NUL, which is also
+    /// what the kernel is passed.
     ///
     /// Returns `true` when this string is in PCR 12 for this boot, including
     /// when an earlier call already extended it (which then doesn't extend
     /// again): measuring the same command line twice would leave PCR 12 at a
     /// value nothing can predict.
+    #[must_use]
     pub(crate) fn measure_cmdline(&self, cmdline: &str) -> bool {
-        // Convert to UTF-16 without trailing NUL (per systemd convention)
-        let utf16: Vec<u16> = cmdline.encode_utf16().collect();
-        let bytes: Vec<u8> = utf16.iter().flat_map(|c| c.to_le_bytes()).collect();
+        self.extend_cmdline(load_options_bytes(cmdline))
+    }
 
+    fn extend_cmdline(&self, bytes: Vec<u8>) -> bool {
         if self.cmdline_measured.borrow().as_deref() == Some(bytes.as_slice()) {
             return true;
         }
@@ -143,15 +211,39 @@ impl TpmContext {
         extended
     }
 
-    /// Measure a loaded driver/module binary into PCR 4.
-    pub(crate) fn measure_driver(&self, data: &[u8], path: &str) -> bool {
+    /// Measure an initrd archive built of an entry's `extra` files, as
+    /// systemd-boot does: `EV_IPL`, described in UTF-16.
+    #[must_use]
+    pub(crate) fn measure_initrd(&self, pcr: u32, data: &[u8], description: &str) -> bool {
+        let description: Vec<u8> = description
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
         self.measure(
-            PCR_BOOT_CODE,
-            EventType::EFI_BOOT_SERVICES_APPLICATION,
-            HashLogExtendEventFlags::PE_COFF_IMAGE,
+            PcrIndex(pcr),
+            EventType::IPL,
+            HashLogExtendEventFlags::empty(),
             data,
-            &image_load_event(data, path),
+            &description,
         )
+    }
+
+    /// Measure SMBIOS types 1, 2 and 11 into PCR 1 as systemd-boot 261 and
+    /// later does. Returns `true` when at least one was there and every one
+    /// was measured.
+    pub(crate) fn measure_smbios(&self, table: &[u8]) -> bool {
+        let structures = smbios_measure_pure::measured_structures(table);
+        !structures.is_empty()
+            && structures.iter().all(|s| {
+                self.measure(
+                    PCR_PLATFORM_CONFIG,
+                    EventType::EVENT_TAG,
+                    HashLogExtendEventFlags::empty(),
+                    &s.bytes,
+                    &smbios_measure_pure::tagged_event(s.tag_id, s.description),
+                )
+            })
     }
 
     /// Measure a BLS entry file into PCR 5.
@@ -171,10 +263,6 @@ impl TpmContext {
     /// absent, the protocol won't open, or the extend call fails (all
     /// non-fatal — measured boot never blocks boot). The boolean lets callers
     /// record `kernel_measured` only when a real extend occurred.
-    #[expect(
-        clippy::unused_self,
-        reason = "TpmContext methods keep &self for API consistency — future implementations will use stored protocol handle"
-    )]
     fn measure(
         &self,
         pcr: PcrIndex,
@@ -183,6 +271,9 @@ impl TpmContext {
         data: &[u8],
         description: &[u8],
     ) -> bool {
+        if self.off.get() {
+            return false;
+        }
         let Ok(handle) = uefi::boot::get_handle_for_protocol::<Tcg>() else {
             return false; // No TPM — no extend happened.
         };

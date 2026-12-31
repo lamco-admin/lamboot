@@ -25,6 +25,7 @@ setup() {
     OPT_ROOT=""
     KERNEL_CMDLINE=""
     KERNEL_CMDLINE_PATH="${BATS_TEST_TMPDIR}/no-cmdline-here"
+    TARGET_GRUB_DEFAULT="${BATS_TEST_TMPDIR}/grub"
     FINDMNT_LOG="${BATS_TEST_TMPDIR}/findmnt.log"
     export FINDMNT_LOG
     # The target's root as findmnt reports it from inside the chroot, where the
@@ -65,11 +66,18 @@ EOF
     [ "$KERNEL_CMDLINE" = "root=UUID=${ROOT_UUID} rw" ]
 }
 
+@test "in a chroot, what the target's GRUB gives its kernels comes along, but no root of its own and nothing to expand" {
+    in_foreign_root() { return 0; }
+    printf 'GRUB_CMDLINE_LINUX="root=/dev/sdz1 resume=UUID=feed $(id)"\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash rw"\n' > "$TARGET_GRUB_DEFAULT"
+    lbq get_kernel_cmdline
+    [ "$KERNEL_CMDLINE" = "root=UUID=${ROOT_UUID} rw resume=UUID=feed quiet splash" ]
+}
+
 @test "in a chroot, a btrfs root keeps its subvolume" {
     in_foreign_root() { return 0; }
     MOCK_ROOT_MOUNT="/dev/vda2 ${ROOT_UUID} btrfs rw,noatime,compress=zstd:3,subvol=/@"
     lbq get_kernel_cmdline
-    [ "$KERNEL_CMDLINE" = "root=UUID=${ROOT_UUID} rw rootflags=subvol=/@" ]
+    [ "$KERNEL_CMDLINE" = "root=UUID=${ROOT_UUID} rw rootflags=subvol=@" ]
 }
 
 @test "in a chroot, the target's /etc/kernel/cmdline is used as written" {
@@ -92,8 +100,16 @@ EOF
     ! grep -q 'SOURCE,UUID,FSTYPE,OPTIONS' "$FINDMNT_LOG" 2>/dev/null
 }
 
+# up to 0.17.0 in_foreign_root ran stat on /proc/1/root without -L, which
+# describes the procfs link and not PID 1's root, so every host was a chroot.
 @test "in_foreign_root is false outside a chroot" {
-    [ "$(stat -c %d:%i /)" = "$(stat -c %d:%i /proc/1/root 2>/dev/null)" ] || skip "this test run is itself in a chroot, or can't read PID 1's root"
+    mock_stat_proc_root yes
     lbq in_foreign_root
     [ "$status" -ne 0 ]
+}
+
+@test "in_foreign_root is true in a chroot" {
+    mock_stat_proc_root no
+    lbq in_foreign_root
+    [ "$status" -eq 0 ]
 }

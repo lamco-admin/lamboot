@@ -2,9 +2,13 @@ name: Weekly checks
 
 # The slower checks, weekly and on demand, to keep the private repo's Actions
 # minutes for the per-push gates in ci.yml:
-#   - a release build of both targets, then LamBoot booted in OVMF, which
-#     catches a binary that doesn't link or load (the Rust 1.99.0 UEFI link
-#     failure compiled cleanly and only failed at link);
+#   - a release build of both targets, then LamBoot booted in OVMF (x86_64)
+#     and in AAVMF (aarch64, emulated), which catches a binary that doesn't
+#     link or load (the Rust 1.99.0 UEFI link failure compiled cleanly and
+#     only failed at link). The scenarios include a boot under strict-NX
+#     firmware, a boot under swtpm that checks what reached the PCRs, boots
+#     from ext4, btrfs, XFS, EROFS, SquashFS and cramfs partitions, and a
+#     Secure Boot boot with a key made for the run;
 #   - a short run of every fuzz target, since LamBoot parses untrusted disk
 #     and PE bytes.
 
@@ -22,26 +26,130 @@ jobs:
   build-and-boot:
     name: Release build and OVMF boot
     runs-on: ubuntu-latest
+    env:
+      # The ZFS boot pools can't be made without the ZFS kernel module and are too
+      # large for the repository: the runner holds them, under its own install
+      # folder, which outlives a rebuild of the runner's container.
+      LAMBOOT_ZFS_BOOT_IMAGES: /var/lib/ghrunner/runner/lamboot-ci/zfs-boot
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install QEMU, OVMF and mtools
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf mtools dosfstools xorriso cpio
+      - name: Install QEMU, OVMF, mtools and the filesystem and signing tools
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 swtpm swtpm-tools mtools dosfstools xorriso cpio debian-archive-keyring gdisk e2fsprogs lvm2 btrfs-progs xfsprogs squashfs-tools erofs-utils sbsigntool llvm openssl python3-virt-firmware busybox-static kmod zstd xz-utils curl gcc binutils systemd-ukify systemd-boot-efi grub-common grub-efi-amd64-bin
       - name: Build x86_64 and aarch64 (as build.sh does, unsigned)
         run: |
           cargo build --locked --release -p lamboot-core --target x86_64-unknown-uefi
           cargo build --locked --release -p lamboot-core --target aarch64-unknown-uefi
           cargo build --locked --release -p nvme-diag -p mem-quick -p pci-inventory -p diag-shell --target x86_64-unknown-uefi
           ls -l target/x86_64-unknown-uefi/release/*.efi target/aarch64-unknown-uefi/release/*.efi
+      - name: Fetch from Debian what the runner's distribution lacks
+        # Strict-NX firmware, a mkfs.btrfs with --subvol (6.12 or newer), test
+        # kernels with their modules and the arm64 EFI stub. A container runner
+        # runs on its host's kernel and has no image or modules of one.
+        run: |
+          deb="$RUNNER_TEMP/debian"
+          tools/ci/debian-packages.sh amd64 "$deb/amd64" linux-image-amd64 ovmf btrfs-progs \
+            libc6 libblkid1 libcap2 liblzo2-2 libudev1 libuuid1 libzstd1 zlib1g \
+            shim-signed shim-helpers-amd64-signed grub-efi-amd64-signed
+          tools/ci/debian-packages.sh arm64 "$deb/arm64" linux-image-arm64 qemu-efi-aarch64 systemd-boot-efi
+          # Debian's mkfs.btrfs on Debian's own loader and libraries.
+          lib="$deb/amd64/usr/lib/x86_64-linux-gnu"
+          printf '#!/bin/sh\nexec %s --library-path %s %s "$@"\n' "$lib/ld-linux-x86-64.so.2" "$lib" "$deb/amd64/usr/sbin/mkfs.btrfs" > "$deb/mkfs.btrfs"
+          chmod 755 "$deb/mkfs.btrfs"
+          "$deb/mkfs.btrfs" --version
+          # The runner's own bootctl, unpacked and not installed: The package's scripts set up a boot loader.
+          mkdir -p "$deb/bootctl.debs"
+          (cd "$deb/bootctl.debs" && { apt-get download systemd-boot-tools || apt-get download systemd-boot; })
+          dpkg-deb -x "$deb"/bootctl.debs/*.deb "$deb/bootctl"
+          "$deb/bootctl/usr/bin/bootctl" --version
+          # The last shim before 16, which Fedora and Ubuntu still ship.
+          curl -fsSL --retry 5 -o "$deb/shim-15.8.deb" "https://snapshot.debian.org/archive/debian/20261201T000000Z/pool/main/s/shim-signed/shim-signed_1.44~1+deb11u1+15.8-1~deb11u1_amd64.deb"
+          echo "51ac9dcb20de7a4d2e026d8849debd4647c130eecc6804227a72c87e2c943ae4  $deb/shim-15.8.deb" | sha256sum --check --strict
+          dpkg-deb -x "$deb/shim-15.8.deb" "$deb/shim-15.8"
+          curl -fsSL --retry 5 -o "$deb/mm-15.8.deb" "https://snapshot.debian.org/file/9dbab95475ad9a1f37098c96d14b72dec1f7e13c"
+          echo "4fe444d5f3037474547e22265a7d5acc20dee49a4664ad4bac90435b8a151532  $deb/mm-15.8.deb" | sha256sum --check --strict
+          dpkg-deb -x "$deb/mm-15.8.deb" "$deb/mm-15.8"
+          # The systemd stub that takes a .conf entry's own add-ons; the distribution's is older.
+          curl -fsSL --retry 5 -o "$deb/stub-263.deb" "https://snapshot.debian.org/archive/debian/20261217T204151Z/pool/main/s/systemd/systemd-boot-efi_263-1_amd64.deb"
+          echo "d67cd6017cd8d08a910b9d4d2a13b4a81447e72d23e65895b2b9203e0b7deb63  $deb/stub-263.deb" | sha256sum --check --strict
+          dpkg-deb -x "$deb/stub-263.deb" "$deb/stub-263"
+          # Its ukify, which knows UKI profiles; the distribution's doesn't.
+          curl -fsSL --retry 5 -o "$deb/ukify-263.deb" "https://snapshot.debian.org/archive/debian/20261217T204151Z/pool/main/s/systemd/systemd-ukify_263-1_all.deb"
+          echo "084fd9c1361710c9f9e88e8b2e146ba322a8ac098fda0696b0945f887846bf5a  $deb/ukify-263.deb" | sha256sum --check --strict
+          dpkg-deb -x "$deb/ukify-263.deb" "$deb/ukify-263"
+      - name: Check the ZFS boot images the runner holds
+        run: |
+          # A rebuilt runner without them is named here, not found out by three
+          # failed scenarios.
+          cd "$LAMBOOT_ZFS_BOOT_IMAGES" || { echo "::error::The runner has no $LAMBOOT_ZFS_BOOT_IMAGES: the three real_p22 ZFS boot images belong there (sizes and checksums are in this step)"; exit 1; }
+          sha256sum --check --strict - <<'SUMS' || { echo "::error::A ZFS boot image in $LAMBOOT_ZFS_BOOT_IMAGES is missing or differs from the recorded checksum"; exit 1; }
+          4575fd5300e80099f1dd5e0e3f8192dbd3813974b5b978a1ec445e82e9708ad1  real_p22_bootable.0.img.zst
+          0eb210551fa5ae30ecbe2e90e0d89323a94b084f542989eb9f0c96de4d2f88f7  real_p22_label0zeroed.0.img.zst
+          81034ec84050e934321d84c885999957d687952f5f1104f97984fa115342372d  real_p22_mirror.0.img.zst
+          SUMS
       - name: Boot the x86_64 binary in OVMF
         run: PATH="/usr/sbin:/sbin:$PATH" tools/ci/ovmf-smoke.sh target/x86_64-unknown-uefi/release/lambootx64.efi
-      - name: Run the OVMF scenarios (two entries on one kernel, exit trap, held menu, trust log, ISO)
+      - name: Run the OVMF scenarios (entries, exit trap, held menu, trust log, ISO, strict NX, swtpm, six filesystem readers, Secure Boot with a throwaway key, menu keys, host state)
+        env:
+          # A scenario that can't run here is a failure, not a quiet skip.
+          REQUIRE_ALL: "1"
+          FW_CODE_STRICTNX: ${{ runner.temp }}/debian/amd64/usr/share/OVMF/OVMF_CODE_4M.secboot.strictnx.fd
+          MKFS_BTRFS_SUBVOL: ${{ runner.temp }}/debian/mkfs.btrfs
         run: |
-          # The runner's own kernel is the test kernel. /boot isn't world-readable.
-          sudo install -m 0644 "/boot/vmlinuz-$(uname -r)" "$RUNNER_TEMP/vmlinuz"
+          deb="$RUNNER_TEMP/debian/amd64"
+          guest_kernel=("$deb"/boot/vmlinuz-*)
+          export LVM_GUEST_KERNEL="${guest_kernel[0]}"
+          export LVM_GUEST_MODULES="$deb/usr/lib/modules/${guest_kernel[0]##*/vmlinuz-}"
+          # Debian's signed chain, whatever the runner's distribution is.
+          export SHIM="$deb/usr/lib/shim/shimx64.efi.signed"
+          export OLD_SHIM="$RUNNER_TEMP/debian/shim-15.8/usr/lib/shim/shimx64.efi.signed"
+          export MOKMANAGER="$deb/usr/lib/shim/mmx64.efi.signed"
+          export OLD_MOKMANAGER="$RUNNER_TEMP/debian/mm-15.8/usr/lib/shim/mmx64.efi.signed"
+          export BOOTCTL="$RUNNER_TEMP/debian/bootctl/usr/bin/bootctl"
+          export SIGNED_GRUB="$deb/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed"
+          export SIGNED_KERNEL="${guest_kernel[0]}"
+          # The runner's own kernel is the test kernel when the runner has its
+          # image in /boot (which isn't world-readable); Debian's otherwise.
+          if sudo test -r "/boot/vmlinuz-$(uname -r)"; then
+            sudo install -m 0644 "/boot/vmlinuz-$(uname -r)" "$RUNNER_TEMP/vmlinuz"
+          else
+            cp "$LVM_GUEST_KERNEL" "$RUNNER_TEMP/vmlinuz"
+          fi
           # KVM, where the runner offers it, makes each boot a few seconds.
           sudo chmod o+rw /dev/kvm 2>/dev/null || true
           PATH="/usr/sbin:/sbin:$PATH" tools/ci/ovmf-scenarios.sh \
             target/x86_64-unknown-uefi/release/lambootx64.efi "$RUNNER_TEMP/vmlinuz"
+          # UKIs once more with the newer stub, which applies what the older one refuses.
+          s="$RUNNER_TEMP/debian/stub-263/usr/lib/systemd/boot/efi"
+          PATH="/usr/sbin:/sbin:$PATH" SCENARIOS="uki-addons uki-entry editor-uki" \
+            UKIFY="$RUNNER_TEMP/debian/ukify-263/usr/bin/ukify" UKI_STUB="$s/linuxx64.efi.stub" \
+            ADDON_STUB="$s/addonx64.efi.stub" SYSTEMD_BOOT="$s/systemd-bootx64.efi" tools/ci/ovmf-scenarios.sh \
+            target/x86_64-unknown-uefi/release/lambootx64.efi "$RUNNER_TEMP/vmlinuz"
+      - name: Run the same scenarios on aarch64 (AAVMF under emulation)
+        # Around twenty boots under emulation on an x86_64 runner, a minute or
+        # two each; the loader file name tells the script which architecture to
+        # boot, and the scenarios that need x86_64 say so and pass.
+        # It runs after a failed x86_64 step too, so one run reports both.
+        if: ${{ !cancelled() }}
+        timeout-minutes: 60
+        env:
+          REQUIRE_ALL: "1"
+          FW_CODE_STRICTNX: ${{ runner.temp }}/debian/arm64/usr/share/AAVMF/AAVMF_CODE.secboot.strictnx.fd
+          UKI_STUB: ${{ runner.temp }}/debian/arm64/usr/lib/systemd/boot/efi/linuxaa64.efi.stub
+          SYSTEMD_BOOT: ${{ runner.temp }}/debian/arm64/usr/lib/systemd/boot/efi/systemd-bootaa64.efi
+          MKFS_BTRFS_SUBVOL: ${{ runner.temp }}/debian/mkfs.btrfs
+        run: |
+          # The LVM guest runs on the runner's architecture, not the tested one.
+          deb="$RUNNER_TEMP/debian/amd64"
+          guest_kernel=("$deb"/boot/vmlinuz-*)
+          export LVM_GUEST_KERNEL="${guest_kernel[0]}"
+          export LVM_GUEST_MODULES="$deb/usr/lib/modules/${guest_kernel[0]##*/vmlinuz-}"
+          export BOOTCTL="$RUNNER_TEMP/debian/bootctl/usr/bin/bootctl"
+          # Debian's arm64 kernel is the test kernel: the runner's own is x86_64.
+          arm_kernel=("$RUNNER_TEMP"/debian/arm64/boot/vmlinuz-*)
+          cp "${arm_kernel[0]}" "$RUNNER_TEMP/arm64-vmlinuz"
+          cp target/aarch64-unknown-uefi/release/lambootx64.efi "$RUNNER_TEMP/lambootaa64.efi"
+          PATH="/usr/sbin:/sbin:$PATH" tools/ci/ovmf-scenarios.sh \
+            "$RUNNER_TEMP/lambootaa64.efi" "$RUNNER_TEMP/arm64-vmlinuz"
 
   fuzz:
     # The published repository carries no fuzz/, so this runs only where it exists.
@@ -55,6 +163,9 @@ jobs:
       - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-fuzz
+      - name: Seed the corpora
+        working-directory: fuzz
+        run: ./seed-corpus.sh
       - name: Run each target
         working-directory: fuzz
         run: |

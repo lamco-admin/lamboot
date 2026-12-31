@@ -20,7 +20,8 @@ const MAX_LOG_SIZE: usize = 64 * 1024; // 64 KB cap
 pub(crate) struct BootLog {
     buffer: String,
     write_through: bool,
-    /// Accumulated size written to ESP in this boot (for size cap)
+    /// How much of `buffer` is on the ESP. The rest is appended, never
+    /// rewritten, so a cut can't cost the lines already there.
     written: usize,
 }
 
@@ -36,14 +37,13 @@ impl BootLog {
     pub(crate) fn log(&mut self, esp: Option<&mut Volume>, level: &str, message: &str) {
         let timestamp = get_timestamp();
         let line = format!("[{timestamp}] {level}: {message}\n");
+        self.buffer.push_str(&line);
 
-        if self.write_through {
+        if self.write_through && self.buffer.len() <= MAX_LOG_SIZE {
             if let Some(esp) = esp {
-                self.append_to_esp(esp, &line);
+                self.append_pending(esp);
             }
         }
-
-        self.buffer.push_str(&line);
     }
 
     pub(crate) fn info(&mut self, esp: Option<&mut Volume>, message: &str) {
@@ -59,19 +59,7 @@ impl BootLog {
     }
 
     pub(crate) fn flush(&mut self, esp: &mut Volume) {
-        if self.buffer.is_empty() {
-            return;
-        }
-        let Some(mut writer) = EspWriter::new(esp) else {
-            log::warn!("bootlog flush skipped: target volume is not FAT");
-            return;
-        };
-        let Ok(path) = PathBuf::from_str(LOG_PATH) else {
-            return;
-        };
-        if let Err(e) = writer.write(path.as_path(), self.buffer.as_bytes()) {
-            log::warn!("Failed to write boot log: {e}");
-        }
+        self.append_pending(esp);
     }
 
     pub(crate) fn start(&mut self, esp: &mut Volume, version: &str, arch: &str) {
@@ -97,8 +85,9 @@ impl BootLog {
         self.written = header.len();
     }
 
-    fn append_to_esp(&mut self, esp: &mut Volume, line: &str) {
-        if self.written + line.len() > MAX_LOG_SIZE {
+    fn append_pending(&mut self, esp: &mut Volume) {
+        let pending = &self.buffer.as_bytes()[self.written..];
+        if pending.is_empty() {
             return;
         }
         let Some(mut writer) = EspWriter::new(esp) else {
@@ -107,8 +96,9 @@ impl BootLog {
         let Ok(path) = PathBuf::from_str(LOG_PATH) else {
             return;
         };
-        if writer.append(path.as_path(), line.as_bytes()).is_ok() {
-            self.written += line.len();
+        match writer.true_append(path.as_path(), pending) {
+            Ok(()) => self.written = self.buffer.len(),
+            Err(e) => log::warn!("Failed to write boot log: {e}"),
         }
     }
 }

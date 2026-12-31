@@ -13,24 +13,18 @@
 //! ext4 read-write in UEFI. The FAT ESP, in contrast, is a small workspace
 //! for trust logs, boot reports, and NVRAM mirrors.
 //!
-//! Crash-consistency caveat: the underlying FAT primitives are NOT atomic.
-//! `write` is delete-then-create (a crash between the two loses the file),
-//! and `append`/`rename` read-modify-write the whole file. A crash, power
-//! loss, or firmware hang (the ASUS G10AJ-class FAT-driver stall this code
-//! works around is a real interruption source) mid-write can truncate or
-//! lose the target. Treat these as best-effort. For the trust log, prefer
-//! [`EspWriter::true_append`] (positional `SetPosition(u64::MAX)` + write of
-//! the new tail only): it does not rewrite the existing file, so an
-//! interrupted append loses at most the new tail, never the prior log. A
-//! crash-consistent write-temp-then-atomic-replace primitive is future work
-//! (it must be validated against the quirky-firmware FAT path before
-//! replacing the delete-then-create `write`).
+//! Power cuts: `write` replaces a file through `esp_replace_pure`, so a whole
+//! old or new version is always there, except on firmware that can't rename.
+//! Logs only ever grow, with [`EspWriter::true_append`]: A cut loses at most the
+//! new tail, and
+//! [`EspWriter::end_torn_line`] keeps that tail from running into the next one.
+//! `rename_in_place` is one `SetInfo`, nothing copied.
 
 #![expect(
     dead_code,
-    reason = "EspWriter::delete and read_many are infrastructure for SDS-7 \
-              (lamboot-migrate) and diagnostic subcommands. Keeping them ready \
-              prevents a breaking API addition when those land."
+    reason = "read_many is infrastructure for SDS-7 (lamboot-migrate) and \
+              diagnostic subcommands. Keeping it ready prevents a breaking API \
+              addition when those land."
 )]
 
 use alloc::vec::Vec;
@@ -39,7 +33,8 @@ use crate::{
     fs::Volume,
     fs_backend::{FsError, Path},
     fs_backend_fat::{
-        fat_append, fat_delete, fat_ensure_dir, fat_rename, fat_true_append, fat_write, FatBackend,
+        fat_delete, fat_end_torn_line, fat_ensure_dir, fat_rename_in_place, fat_true_append,
+        fat_write, FatBackend,
     },
 };
 
@@ -67,11 +62,12 @@ pub(crate) struct EspWriter<'v> {
 impl<'v> EspWriter<'v> {
     /// Build an `EspWriter` on a volume whose backend is FAT.
     ///
-    /// Returns `None` if the backend is not FAT. This is the only place in
+    /// Returns `None` if the backend is not FAT, or the volume is one half of a
+    /// software RAID mirror, which nothing may write to by itself. This is the only place in
     /// Layer 2 that branches on backend identity — every other consumer is
     /// backend-agnostic. The branching is intentional and documented.
     pub(crate) fn new(volume: &'v mut Volume) -> Option<Self> {
-        if volume.backend_tag() != FatBackend::TAG {
+        if volume.backend_tag() != FatBackend::TAG || volume.is_mirror_half() {
             return None;
         }
         let handle = volume.fat_handle()?;
@@ -86,15 +82,6 @@ impl<'v> EspWriter<'v> {
         Ok(())
     }
 
-    /// Append `data` to `path`, creating if missing. Implemented as
-    /// read-existing + concat + overwrite for UEFI portability.
-    pub(crate) fn append(&mut self, path: &Path, data: &[u8]) -> Result<(), FsError> {
-        let sfs = sfs_or_err(self.volume)?;
-        fat_append(sfs, path, data)?;
-        self.volume.invalidate_path(path);
-        Ok(())
-    }
-
     /// True positional append via FileProtocol::SetPosition(u64::MAX) +
     /// Write. Writes ONLY `data` at the current EOF — no whole-file
     /// rewrite. Use for append-mode logs (trust_log, audit_log).
@@ -105,17 +92,25 @@ impl<'v> EspWriter<'v> {
         Ok(())
     }
 
-    /// Atomically rename `old_name` → `new_name` within `dir_path`.
-    /// Implemented as read-content → write-new → delete-old. Used by BLS
-    /// boot counting (`entry+3-0.conf` → `entry+2-1.conf`).
-    pub(crate) fn rename(
+    /// End a half-written last line in the log at `path`.
+    pub(crate) fn end_torn_line(&mut self, path: &Path) -> Result<(), FsError> {
+        let sfs = sfs_or_err(self.volume)?;
+        fat_end_torn_line(sfs, path)?;
+        self.volume.invalidate_path(path);
+        Ok(())
+    }
+
+    /// Rename `old_name` to `new_name` within `dir_path` without copying the
+    /// file: one `SetInfo` call, as systemd-boot does. For files too big to
+    /// read back and rewrite, such as a UKI.
+    pub(crate) fn rename_in_place(
         &mut self,
         dir_path: &Path,
         old_name: &str,
         new_name: &str,
     ) -> Result<(), FsError> {
         let sfs = sfs_or_err(self.volume)?;
-        fat_rename(sfs, dir_path, old_name, new_name)?;
+        fat_rename_in_place(sfs, dir_path, old_name, new_name)?;
         let old_full = dir_path.join(old_name)?;
         let new_full = dir_path.join(new_name)?;
         self.volume.invalidate_path(old_full.as_path());

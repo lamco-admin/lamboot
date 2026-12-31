@@ -8,6 +8,8 @@ use uefi::{
     system, Event, Handle,
 };
 
+use crate::terminal_keys_pure::{Push, Sequence, TerminalKey};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputEvent {
     KeyPress(Key),
@@ -31,15 +33,22 @@ pub(crate) enum Key {
     F1,
     F2,
     F12,
-    /// A special key the menus give no meaning to (End, Home, Page Up, the
-    /// other function keys). It is still a key press: the menu says any key
+    Home,
+    End,
+    Delete,
+    /// Delete as a serial terminal's own Delete key sends it. A plain
+    /// [`Self::Delete`] there may be its Backspace key, which sends DEL.
+    ForwardDelete,
+    /// Ctrl or Alt with an arrow, as a serial terminal sends it
+    WordLeft,
+    WordRight,
+    /// A special key the menus give no meaning to (Page Up, the other function
+    /// keys). It is still a key press: the menu says any key
     /// stops the countdown, and these used to be dropped before a menu saw
     /// them.
     Other,
     Char(char),
-    #[expect(dead_code, reason = "reserved for future editor/shell input")]
-    Backspace,
-    #[expect(dead_code, reason = "reserved for future editor/shell input")]
+    #[expect(dead_code, reason = "reserved for future shell input")]
     Tab,
 }
 
@@ -50,6 +59,31 @@ pub(crate) enum MouseButton {
     Right,
     #[expect(dead_code, reason = "reserved for middle-click paste")]
     Middle,
+}
+
+/// How long after an Escape the rest of a terminal's escape sequence may take.
+/// The firmware holds the Escape back until it has given up on the sequence, so
+/// the characters are already waiting when it arrives; this covers a slow line.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(100);
+
+impl From<TerminalKey> for Key {
+    fn from(key: TerminalKey) -> Self {
+        match key {
+            TerminalKey::Up => Self::Up,
+            TerminalKey::Down => Self::Down,
+            TerminalKey::Left => Self::Left,
+            TerminalKey::Right => Self::Right,
+            TerminalKey::Home => Self::Home,
+            TerminalKey::End => Self::End,
+            TerminalKey::Delete => Self::ForwardDelete,
+            TerminalKey::WordLeft => Self::WordLeft,
+            TerminalKey::WordRight => Self::WordRight,
+            TerminalKey::F1 => Self::F1,
+            TerminalKey::F2 => Self::F2,
+            TerminalKey::F12 => Self::F12,
+            TerminalKey::Unknown => Self::Other,
+        }
+    }
 }
 
 /// QEMU USB tablet HID report format (6 bytes):
@@ -88,7 +122,7 @@ pub(crate) struct InputManager {
     /// catches the real keyboard.
     keyboard_handles: alloc::vec::Vec<Handle>,
     /// All SimplePointer handles discovered at init. Same rationale
-    /// — pve2 shows 2 SimplePointer handles; the firmware default
+    /// — an ASUS G10AJ shows 2 SimplePointer handles; the firmware default
     /// path via get_handle_for_protocol picks only the first.
     pointer_handles: alloc::vec::Vec<Handle>,
     /// AbsolutePointer (UEFI 2.4+) handles. Many USB HID drivers
@@ -97,6 +131,8 @@ pub(crate) struct InputManager {
     absolute_pointer_handles: alloc::vec::Vec<Handle>,
     /// The timer `idle` sleeps on; `None` when the firmware wouldn't make one.
     idle_timer: Option<Event>,
+    /// A key read while looking for the rest of an escape sequence
+    held_key: Option<Key>,
 }
 
 impl InputManager {
@@ -188,6 +224,7 @@ impl InputManager {
             pointer_handles,
             absolute_pointer_handles,
             idle_timer: create_timer(),
+            held_key: None,
         }
     }
 
@@ -294,7 +331,68 @@ impl InputManager {
         None
     }
 
-    fn poll_keyboard(&self) -> InputEvent {
+    /// One key press, a terminal key's whole escape sequence counting as one.
+    fn poll_keyboard(&mut self) -> InputEvent {
+        let key = match self.held_key.take() {
+            Some(key) => key,
+            None => match self.read_keyboard() {
+                InputEvent::KeyPress(key) => key,
+                other => return other,
+            },
+        };
+        InputEvent::KeyPress(match key {
+            Key::Escape => self.read_sequence(),
+            key => key,
+        })
+    }
+
+    /// What an Escape that has just arrived stands for.
+    fn read_sequence(&mut self) -> Key {
+        let next = self.key_within(SEQUENCE_WAIT);
+        let started = match next {
+            Some(Key::Char(c)) => Sequence::start(c),
+            _ => None,
+        };
+        let Some(mut sequence) = started else {
+            self.held_key = next;
+            return Key::Escape;
+        };
+        loop {
+            match self.key_within(SEQUENCE_WAIT) {
+                Some(Key::Char(c)) => match sequence.push(c) {
+                    Push::More => {}
+                    Push::Done(key) => return key.into(),
+                    Push::NotPart => {
+                        self.held_key = Some(Key::Char(c));
+                        break;
+                    }
+                },
+                other => {
+                    self.held_key = other;
+                    break;
+                }
+            }
+        }
+        sequence.key().into()
+    }
+
+    /// The next key the firmware has, if one comes within `limit`.
+    fn key_within(&self, limit: Duration) -> Option<Key> {
+        const STEP: Duration = Duration::from_millis(10);
+        let mut waited = Duration::ZERO;
+        loop {
+            if let InputEvent::KeyPress(key) = self.read_keyboard() {
+                return Some(key);
+            }
+            if waited >= limit {
+                return None;
+            }
+            self.idle(STEP);
+            waited += STEP;
+        }
+    }
+
+    fn read_keyboard(&self) -> InputEvent {
         // ConIn first — works on QEMU/OVMF and most embedded firmware.
         let stdin_result = system::with_stdin(|stdin| stdin.read_key().ok().flatten());
         if let Some(ev) = stdin_result.and_then(uefi_key_to_event) {
@@ -306,7 +404,7 @@ impl InputManager {
         // LVM probe. GetProtocol just hands us the protocol pointer without
         // claiming or kicking off existing agents.
         //
-        // On ASUS G10AJ (pve2), firmware-default ConIn is not wired to the
+        // On an ASUS G10AJ, firmware-default ConIn is not wired to the
         // actual USB keyboard. The real key events arrive on one of the
         // other enumerated SimpleTextInput handles, hence the iteration.
         use uefi::{
@@ -717,6 +815,9 @@ fn uefi_key_to_event(key: uefi::proto::console::text::Key) -> Option<InputEvent>
             ScanCode::DOWN => Some(InputEvent::KeyPress(Key::Down)),
             ScanCode::LEFT => Some(InputEvent::KeyPress(Key::Left)),
             ScanCode::RIGHT => Some(InputEvent::KeyPress(Key::Right)),
+            ScanCode::HOME => Some(InputEvent::KeyPress(Key::Home)),
+            ScanCode::END => Some(InputEvent::KeyPress(Key::End)),
+            ScanCode::DELETE => Some(InputEvent::KeyPress(Key::Delete)),
             ScanCode::ESCAPE => Some(InputEvent::KeyPress(Key::Escape)),
             ScanCode::FUNCTION_1 => Some(InputEvent::KeyPress(Key::F1)),
             ScanCode::FUNCTION_2 => Some(InputEvent::KeyPress(Key::F2)),

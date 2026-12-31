@@ -10,7 +10,8 @@ Documentation=https://lamco.ai/products/lamboot/docs/
 ConditionFirmware=uefi
 ConditionPathExists=/etc/lamboot/bootorder-guard.conf
 ConditionFileIsExecutable=/usr/local/bin/lamboot-bootorder-guard
-After=local-fs.target
+# That service asks for a missed key again, which the guard has to know.
+After=local-fs.target lamboot-first-boot.service
 
 [Service]
 Type=oneshot

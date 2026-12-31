@@ -153,7 +153,7 @@ mock_file_reports() { export MOCK_FILE="$1"; mock_stdout_var file MOCK_FILE; }
     [ "$status" -eq 1 ]
 }
 
-@test "sec: systemd-boot is a loader but not a shim — rejected" {
+@test "sec: systemd-boot is a loader but not a shim, so it is rejected" {
     mock_file_reports 'PE32+ executable'
     load_installer
     build_pe "$BATS_TEST_TMPDIR/systemd-bootx64.efi"

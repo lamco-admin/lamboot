@@ -11,11 +11,19 @@ set -e
 echo "pre-commit: checking format..."
 rustup run nightly cargo fmt --check
 
+# lamboot-fs-tests is a std host crate that includes LamBoot's reader wrappers
+# by path, so it depends on `uefi` without the allocator and panic-handler
+# features lamboot-core turns on. Built in the same invocation, cargo unifies
+# the features and the two panic handlers collide. CI already builds it on its
+# own (`cd lamboot-fs-tests && cargo clippy`), and so does this hook.
 echo "pre-commit: running clippy..."
-cargo clippy
+cargo clippy --workspace --exclude lamboot-fs-tests
+# Debian's reduced build: what only an optional reader uses is unused there.
+cargo clippy --quiet -p lamboot-core --target x86_64-unknown-uefi --no-default-features -- -D warnings
+(cd lamboot-fs-tests && cargo clippy --locked --all-targets -- -D warnings)
 
 echo "pre-commit: checking x86_64 build..."
-cargo check --target x86_64-unknown-uefi
+cargo check --workspace --exclude lamboot-fs-tests --target x86_64-unknown-uefi
 
 echo "pre-commit: checking layer contract..."
 python3 tools/check-layers.py
@@ -41,7 +49,13 @@ fi
 
 # Installer dual-contract unit tests. Skipped (not failed) when bats is absent so
 # a contributor without it isn't blocked; CI installs bats and always enforces.
-if command -v bats >/dev/null 2>&1; then
+# Skipped too on a machine marked as not for tests (tools/tests/power_fence.bash):
+# the installer can restart a machine, so its tests run in a test VM before a merge.
+# shellcheck source=tools/tests/power_fence.bash
+source tools/tests/power_fence.bash
+if no_tests_why=$(lbt_no_tests_reason); then
+    echo "pre-commit: installer unit tests not run: this machine is marked as not for tests ($no_tests_why)"
+elif command -v bats >/dev/null 2>&1; then
     echo "pre-commit: running installer unit tests (bats)..."
     bats tools/tests/installer/
 else

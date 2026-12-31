@@ -218,11 +218,8 @@ unsafe extern "efiapi" fn hook_security2(
 }
 
 /// Call ShimLock::Verify on a buffer. Returns true iff shim trusts the image.
-/// Exposed crate-visible so preflight can mirror the runtime trust decision
-/// without re-implementing the ShimLock dance (otherwise preflight would
-/// false-warn "Not signed for Secure Boot" on MOK-chained distro kernels
-/// whose certs live in MOK rather than firmware `db`).
-pub(crate) fn shim_validate(buffer: &[u8]) -> bool {
+/// Only for an image that's about to start: Shim measures it into PCR 4.
+fn shim_validate(buffer: &[u8]) -> bool {
     let Ok(handle) = uefi::boot::get_handle_for_protocol::<ShimLock>() else {
         SHIMLOCK_NOT_FOUND.fetch_add(1, Ordering::Relaxed);
         return false;
@@ -245,22 +242,84 @@ pub(crate) fn shim_validate(buffer: &[u8]) -> bool {
 /// Reference: [rhboot/shim#444](https://github.com/rhboot/shim/issues/444),
 /// systemd-boot's `shim_retain_protocol()` in `src/boot/shim.c:127`.
 ///
-/// Call this once at LamBoot startup, before any driver or kernel load.
-/// Safe no-op if shim isn't present.
+/// Call this at LamBoot startup, before any driver or kernel load, and after a
+/// second shim came back (see [`release_shim_protocol`]). Safe no-op if shim
+/// isn't present.
 pub(crate) fn request_shim_retain_protocol() {
+    let shim_lock_vendor = VariableVendor(guid!("605dab50-e046-4300-abb6-3dd810dd8b23"));
+    let var_name = cstr16!("ShimRetainProtocol");
+    // Shim ignores the request if the variable is non-volatile, so that the OS
+    // can't set it. 0.17.1 and earlier wrote it that way, and the old one has
+    // to go before the firmware takes a volatile write.
+    let _ = runtime::delete_variable(var_name, &shim_lock_vendor);
     if uefi::boot::get_handle_for_protocol::<ShimLock>().is_err() {
         // No shim in this boot — nothing to retain.
         return;
     }
-    let shim_lock_vendor = VariableVendor(guid!("605dab50-e046-4300-abb6-3dd810dd8b23"));
-    let var_name = cstr16!("ShimRetainProtocol");
     let value = [1u8];
-    let attrs = VariableAttributes::BOOTSERVICE_ACCESS
-        | VariableAttributes::RUNTIME_ACCESS
-        | VariableAttributes::NON_VOLATILE;
+    let attrs = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
     match runtime::set_variable(var_name, &shim_lock_vendor, attrs, &value) {
         Ok(()) => log::info!("Requested shim to retain ShimLock protocol (ShimRetainProtocol=1)"),
         Err(e) => log::warn!("Failed to set ShimRetainProtocol: {e:?}"),
+    }
+}
+
+/// Take the request back before LamBoot starts another shim.
+///
+/// With both shims' `ShimLock` installed, that shim's GRUB asks the first one it
+/// finds, which is ours, to verify its kernel. The second shim never learns that
+/// anything was verified, and halts the machine when the kernel leaves boot
+/// services ("Bootloader has not verified loaded image"). Without the request,
+/// shim removes its protocol as it starts the image LamBoot loaded last.
+///
+/// Keep what this returns until that image is back.
+pub(crate) fn release_shim_protocol() -> Option<KeptShimHandle> {
+    let kept = keep_shim_handle();
+    let shim_lock_vendor = VariableVendor(guid!("605dab50-e046-4300-abb6-3dd810dd8b23"));
+    match runtime::delete_variable(cstr16!("ShimRetainProtocol"), &shim_lock_vendor) {
+        Ok(()) => log::info!("Another shim starts: This boot's shim may remove its protocol"),
+        Err(e) => log::warn!("Failed to delete ShimRetainProtocol: {e:?}"),
+    }
+    kept
+}
+
+/// Marks the handle that carries this boot's `ShimLock`. It holds no data and
+/// nothing looks it up.
+const SHIM_HANDLE_KEEPER: Guid = guid!("9b1f6c0e-6a2d-4f3b-9d55-2f7c1a84e0b3");
+
+/// The handle of this boot's `ShimLock`, kept in existence until dropped.
+///
+/// A handle goes away with its last protocol. Shim remembers the one it used
+/// and installs there again when the image it started comes back with an
+/// error: On a handle that's gone, the firmware answers "Invalid Parameter",
+/// and shim shows "Could not install security protocol" and turns the machine
+/// off (`install_shim_protocols` and `replacement_start_image` in shim 15.8).
+/// Fedora's GRUB comes back that way from `exit`.
+pub(crate) struct KeptShimHandle(Handle);
+
+fn keep_shim_handle() -> Option<KeptShimHandle> {
+    let handle = uefi::boot::get_handle_for_protocol::<ShimLock>().ok()?;
+    // SAFETY: The protocol is LamBoot's own, with no interface behind it, so
+    // nobody can read through the null pointer.
+    let installed = unsafe {
+        uefi::boot::install_protocol_interface(Some(handle), &SHIM_HANDLE_KEEPER, ptr::null())
+    };
+    installed
+        .inspect_err(|e| log::warn!("Failed to keep shim's handle: {e:?}"))
+        .ok()
+        .map(KeptShimHandle)
+}
+
+impl Drop for KeptShimHandle {
+    fn drop(&mut self) {
+        // SAFETY: Installed by `keep_shim_handle` with the same null
+        // interface, and never opened by anyone.
+        let removed = unsafe {
+            uefi::boot::uninstall_protocol_interface(self.0, &SHIM_HANDLE_KEEPER, ptr::null())
+        };
+        if let Err(e) = removed {
+            log::warn!("Failed to let shim's handle go: {e:?}");
+        }
     }
 }
 

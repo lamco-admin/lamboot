@@ -178,3 +178,18 @@ boots_in() { grep -c '"event":"boot_start"' "$1"; }
     [ -f "${OPT_ROOT}/var/log/lamboot/sampler.jsonl" ]
     [ ! -e "${OPT_ROOT}/var/log/lamboot/boot-trust.20260101T000000Z.log" ]
 }
+
+@test "sec: both copies are on disk before either takes its name" {
+    make_log 70
+    mkdir -p "${BATS_TEST_TMPDIR}/bin"
+    for c in sync mv; do
+        printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" %s "$*" >> "%s"\n' \
+            "$c" "${BATS_TEST_TMPDIR}/calls" > "${BATS_TEST_TMPDIR}/bin/$c"
+        [ "$c" = sync ] || printf 'exec /usr/bin/mv "$@"\n' >> "${BATS_TEST_TMPDIR}/bin/$c"
+        chmod +x "${BATS_TEST_TMPDIR}/bin/$c"
+    done
+    PATH="${BATS_TEST_TMPDIR}/bin:${PATH}" run "$TOOL"
+    [ "$status" -eq 0 ]
+    [[ "$(head -n 1 "${BATS_TEST_TMPDIR}/calls")" == "sync ${ARCH}/"*".tmp ${LOG}.rotate-tmp" ]]
+}
+

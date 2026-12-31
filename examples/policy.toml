@@ -12,46 +12,25 @@ default_timeout_ms = 5000
 # Default entry to boot when timeout expires, and the one the menu starts on.
 # This is the entry ID: "bls-" and the file name without .conf for BLS
 # entries (fedora-6.12.0.conf is "bls-fedora-6.12.0"), or "windows", "grub",
-# "refind", "fallback" for ESP entries.
-# If not specified, the first entry by sort order is selected.
+# "refind", "limine", "systemd-boot", "fallback" for other loaders.
+# If not specified, the newest kernel of the default installation starts.
+# The default installation is the one whose entry the menu lists first, told
+# apart by root= (and the btrfs subvolume), or by machine ID where there's no
+# root=. Rescue, recovery and fallback entries and entries out of boot-count
+# tries are never picked over a normal kernel. An entry with no version that
+# is listed first stays the default.
 # default_entry = "bls-fedora-6.12.0"
 
-# v0.10 — Bug 22 / BLS sort-key cohort split levers (both ROOT-level keys).
-#
-# When a distro's kernel-install plugin emits BLS entries with
-# inconsistent `sort-key` presence across kernel-install package
-# versions (the VM 100 / Debian forky-sid case), LamBoot's spec-
-# faithful sort leaves the newest-version kernel below older
-# kernels in the menu and default-selection. Two escape hatches:
-#
-# 1) default_pattern: glob over entry.id. The default-entry selector
-#    picks the highest-version match regardless of cohort. Mirrors
-#    sd-boot's `default <machine-id>*.conf` upstream workaround
-#    (keszybz, systemd#23669). Wins over default_entry when both
-#    are set and at least one entry matches.
+# Glob over entry id: the highest matching id is the default. Wins over
+# default_entry when both are set and at least one entry matches.
 # default_pattern = "bls-debian-*"
-#
-# 2) bls_ignore_sort_key (set below — TRUE by default in fresh installs
-#    from v0.11.0 onward). When true, collapses both BLS cohorts into
-#    a single ordering by (machine-id, version_compare, filename).
-#    Both menu order AND default-entry cursor honor the collapsed
-#    ordering. Fresh-install-default decision: Option D in CHANGELOG
-#    v0.11.0 — see rationale + decision matrix there.
-#
-#    Set to `false` to restore strict BLS §3.1 spec behavior (matches
-#    sd-boot). Useful on multi-OS systems where different distros'
-#    entries should remain grouped by sort-key.
-#
-#    NOTE: this key MUST live at the root of policy.toml, NOT inside a
-#    `[bls]` section. v0.10.0's parser is section-aware and looks up
-#    qualified keys like `section.key`; only the bare `bls_ignore_sort_key`
-#    at root matches. A future release may add `[bls]`-section parsing as
-#    an alias.
-bls_ignore_sort_key = true
-#
-# A runtime diagnostic detects the cohort-split condition and
-# surfaces a menu-footer notice with the recommended escape hatch;
-# no policy.toml setting needed to enable.
+
+# Menu order only, apart from which of two installations is listed first.
+# false follows the Boot Loader Specification, as systemd-boot does: entries
+# with sort-key come before those without. true ignores sort-key and orders by
+# machine ID, version and file name, for a system whose kernels carry sort-key
+# inconsistently. This key belongs at the root of the file, not in a section.
+bls_ignore_sort_key = false
 
 [security]
 # When true and Secure Boot is off, nothing boots automatically: the menu
@@ -59,7 +38,8 @@ bls_ignore_sort_key = true
 # machine can still pick an entry.
 secure_boot_required = false
 
-# Enable TPM measured boot (PCR 4/5/12)
+# Measure what's started into the TPM (PCR 1, 4, 5, 12 and 13). false makes LamBoot
+# measure nothing but the fact that it's off.
 measured_boot = true
 
 # Number of failed boots before entering CrashLoop state
@@ -71,13 +51,27 @@ crash_threshold = 3
 # fallback_order = ["fedora-6.11.0", "fallback"]
 fallback_order = []
 
-# Allowed EFI paths (wildcards supported with *).
-# If empty, all paths are allowed (unless denied).
-# allowlist = ["\\EFI\\fedora\\*", "\\EFI\\Microsoft\\*"]
+# Allowed paths of kernels, UKIs and boot loaders (wildcards with *). If empty,
+# all are allowed (unless denied). What it doesn't name isn't in the menu, your
+# kernels included, so keep the first pattern here.
+# allowlist = ["*\\vmlinuz*", "\\EFI\\Linux\\*", "\\EFI\\Microsoft\\*"]
 allowlist = []
 
-# Denied EFI paths (overrides allowlist).
+# Denied paths (overrides allowlist).
 denylist = []
+
+[menu]
+# The kernel command line editor (`e` in the menu), for one start:
+#   "off"                 never
+#   "without-secure-boot" (default) only with Secure Boot off
+#   "always"              also under Secure Boot, except for UKIs
+# editor = "without-secure-boot"
+# The "Snapshots" line for Snapper and Timeshift snapshots on btrfs:
+# snapshots = true
+# The screen's resolution, for the menu and on to the system that starts:
+#   "keep"   (default) the mode the firmware set
+#   "native" the one the display's EDID prefers, if the firmware offers it
+# console_mode = "keep"
 
 [modules]
 # Enable loading of diagnostic modules from \EFI\LamBoot\modules\
@@ -86,8 +80,8 @@ enabled = true
 
 [watchdog]
 # The firmware watchdog resets the machine if LamBoot or the image it
-# starts hangs for longer than grace_seconds. It's paused while a menu waits for the
-# operator. Set to false to turn it off once the policy is read.
+# starts hangs for longer than grace_seconds. It's off while LamBoot waits for a
+# person. Set to false to turn it off once the policy is read.
 enabled = true
 
 # The watchdog's period in seconds, from 120 to 300. A value outside that
@@ -95,12 +89,8 @@ enabled = true
 grace_seconds = 300
 
 [loader]
-# SDS-3: native PE loader policy.
-#
 # Controls whether LamBoot loads UKIs and Linux kernels via its own
-# Rust PE loader or via firmware's BS->LoadImage. The native loader
-# bypasses Security2Arch's shim-ShimLock dance — the root cause of
-# the v0.8.3 VM 122 kernel-load failure under Secure Boot.
+# Rust PE loader or via firmware's BS->LoadImage.
 #
 # Values:
 #   "auto"   (default) — native loader when Secure Boot is off, or when
@@ -112,32 +102,39 @@ grace_seconds = 300
 #                         no shim it's ignored and the firmware db check
 #                         runs: this file is plain text on the ESP, so a
 #                         setting here can't switch verification off.
-#   "never"           — firmware path (BS->LoadImage). v0.8.3 behavior,
-#                         kept as one-flag rollback.
+#   "never"           — firmware path (BS->LoadImage), kept as a
+#                         one-flag rollback.
 #
 # Chainload targets (Windows Boot Manager, GRUB, EFI Fallback) stay
 # on the firmware path regardless of this setting, because those
 # binaries may have imports that the native loader rejects by design.
 native_pe = "auto"
 
+# How Windows Boot Manager is started.
+#   "auto"     (default): With a TPM, LamBoot asks the firmware to start Windows
+#              next and restarts. BitLocker then finds the measurements it was
+#              set up with and doesn't ask for the recovery key. Without a TPM,
+#              Windows starts directly.
+#   "bootnext": Always through the firmware.
+#   "direct":  Always directly.
+windows_start = "auto"
+
+[discovery]
+# Whether the other disks' EFI System Partitions are searched for Windows and
+# other boot loaders. Those are listed last and never start by themselves.
+other_disks = true
+
 [drivers]
-# SDS-6: legacy UEFI filesystem driver load policy.
-#
-# LamBoot v0.9.x+ reads ext4 natively via a Rust crate (ext4-view); the
-# legacy \EFI\LamBoot\drivers\ext4_x64.efi is redundant and — because
-# LoadImage of any UEFI FS driver triggers shim 15.8 to uninstall
-# ShimLock — actively harmful under Secure Boot. This setting controls
-# whether LamBoot still loads legacy FS drivers.
+# Which of the UEFI file system drivers you put in \EFI\LamBoot\drivers\ are
+# loaded. LamBoot ships none: It reads ext4, btrfs, XFS, ZFS and exFAT itself,
+# and loading any driver makes shim 15.8 uninstall ShimLock.
 #
 # Values:
 #   "auto"    (default) — load drivers only for filesystems LamBoot does
-#                         NOT natively support. ext4/ext2 skipped;
-#                         btrfs/xfs/ntfs/zfs/f2fs/iso9660 still load if
-#                         their .efi is present.
+#                         NOT natively support (ntfs, f2fs, iso9660).
+#                         ext2/3/4, btrfs, xfs and zfs drivers are skipped.
 #   "always"            — load every driver in \EFI\LamBoot\drivers\,
-#                         regardless of native coverage. v0.8.3 behavior.
-#                         Useful for A/B debugging; leaves the shim
-#                         interaction pattern in place.
+#                         regardless of native coverage. For debugging.
 #   "never"             — load no legacy drivers. Security-conscious
 #                         posture for systems whose filesystems are all
 #                         natively covered. Asserts LamBoot will never

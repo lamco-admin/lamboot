@@ -1,16 +1,16 @@
 # LamBoot Quick Start
 
-**Version:** 0.17.0
+**Version:** 0.18.0
 
 ## From a release tarball (recommended)
 
 ```bash
 # Download
-curl -L -O https://github.com/lamco-admin/lamboot/releases/download/v0.17.0/lamboot-0.17.0-x86_64.tar.gz
-curl -L -O https://github.com/lamco-admin/lamboot/releases/download/v0.17.0/lamboot-0.17.0-x86_64.tar.gz.sha256
-sha256sum -c lamboot-0.17.0-x86_64.tar.gz.sha256
+curl -L -O https://github.com/lamco-admin/lamboot/releases/download/v0.18.0/lamboot-0.18.0-x86_64.tar.gz
+curl -L -O https://github.com/lamco-admin/lamboot/releases/download/v0.18.0/lamboot-0.18.0-x86_64.tar.gz.sha256
+sha256sum -c lamboot-0.18.0-x86_64.tar.gz.sha256
 
-tar xzf lamboot-0.17.0-x86_64.tar.gz && cd lamboot-0.17.0
+tar xzf lamboot-0.18.0-x86_64.tar.gz && cd lamboot-0.18.0
 
 # Install (Secure Boot off — homelab / dev)
 sudo ./lamboot-install
@@ -22,13 +22,16 @@ sudo ./lamboot-install --signed
 
 ## From a package
 
-Each package carries the same signed binaries as the tarball. Installing the
-package puts the files on the system; `sudo lamboot-install` (add `--signed`
-under Secure Boot) then deploys LamBoot to the ESP.
+Each package carries the same signed binaries as the tarball, except the AUR's
+`lamboot`, which is built on your machine. Installing the package puts the files
+on the system; `sudo lamboot-install` then deploys LamBoot to the ESP, with the
+signed loader where Secure Boot is on. From 0.18.0, upgrading the package
+updates LamBoot on the ESP too.
 
 **Debian, Ubuntu, Proxmox** (apt.lamco.ai):
 
 ```bash
+sudo apt install curl gpg
 curl -fsSL https://apt.lamco.ai/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/lamco.gpg
 echo "deb [signed-by=/usr/share/keyrings/lamco.gpg] https://apt.lamco.ai stable main" | \
   sudo tee /etc/apt/sources.list.d/lamco.list
@@ -37,8 +40,9 @@ sudo apt update && sudo apt install lamboot
 
 The companion toolkit installs beside it: `sudo apt install lamboot lamboot-tools`.
 
-**Arch** (AUR): `lamboot-bin`, and `lamboot-archinstall` for the guided
-installer. The same packages are in Lamco's signed repository:
+**Arch** (AUR): `lamboot-bin` with the release's signed binaries, `lamboot`
+built from source, and `lamboot-archinstall` for the guided installer.
+`lamboot-bin` and `lamboot-archinstall` are in Lamco's signed repository too:
 
 ```
 # /etc/pacman.conf
@@ -70,8 +74,8 @@ sudo dnf install lamboot
 # targets, so rustup installs what is needed on the first build.
 ./build.sh
 
-# Output: dist/EFI/LamBoot/lambootx64.efi (~1.18 MB, x86_64)
-#         dist/EFI/LamBoot/lambootaa64.efi (~1.0 MB, aarch64)
+# Output: dist/EFI/LamBoot/lambootx64.efi (~1.8 MB, x86_64)
+#         dist/EFI/LamBoot/lambootaa64.efi (~1.5 MB, aarch64)
 ```
 
 ## Test in QEMU
@@ -137,13 +141,16 @@ Debian/Ubuntu also get kernel hooks automatically via `lamboot-install`:
 
 | Input | Action |
 |---|---|
-| Up / Down arrows | Navigate entries |
+| Arrow keys | Move in the list, and between entries and tools |
 | Enter | Boot selected entry |
 | Mouse click | Select and boot entry |
 | F1 | Help screen |
 | F2 | Reboot to firmware setup (UEFI BIOS menu) |
 | F12 | Cold reboot |
-| Esc | Reset auto-boot timeout / back |
+| Esc | Stop the countdown; back from a sub-screen |
+| e | Edit the entry's command line for one start |
+| d | Make the entry the default; again to undo |
+| s | Btrfs snapshots, where there are some |
 
 ## Next steps
 

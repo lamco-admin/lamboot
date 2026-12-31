@@ -2,7 +2,7 @@
 
 **Audience:** system operators installing LamBoot on systems that may have UEFI Secure Boot enabled.
 **Scope:** every trust path LamBoot supports, end-to-end, with recovery procedures.
-**Version:** 0.16.5
+**Version:** 0.18.0
 
 ---
 
@@ -49,7 +49,7 @@ START
 sudo lamboot-install
 ```
 
-The install script detects SB-off state and deploys the unsigned `lambootx64.efi` directly. No shim, no MOK, no keys involved.
+The install script detects that Secure Boot is off and deploys the unsigned `lambootx64.efi` directly. No shim, no MOK, no keys involved.
 
 **When to use:** development VMs, airgapped systems, or platforms that never enabled SB. The simplest path.
 
@@ -92,11 +92,11 @@ Shim is Microsoft-signed, so firmware trusts it. Shim then checks whatever it's 
 
 3. **In MokManager:** choose *Enroll MOK* → *View key 0* (verify the fingerprint matches what you expect for LamBoot) → *Continue* → *Yes, enroll* → enter the password you chose in step 1 → *Reboot*.
 
-4. **After reboot:** shim now trusts LamBoot's key. Set LamBoot as boot default if it isn't already:
+4. **After reboot:** shim now trusts LamBoot's key, and LamBoot becomes the default. If it isn't:
    ```
-   sudo efibootmgr -o $(efibootmgr | awk '/LamBoot/{gsub(/\*/,"",$1); sub(/Boot/,"",$1); printf "%s,",$1}')$(efibootmgr | awk '/BootOrder/{print $2}' | tr -d ',' | tr -s ' ')
+   sudo lamboot-install --update --make-default
    ```
-   Or simply select LamBoot from the firmware boot menu (usually F12 or F11) on next reboot to test first.
+   Or select LamBoot from the firmware boot menu (usually F12 or F11) to try it first.
 
 5. **Verify LamBoot boots:** watch the console. LamBoot splash appears, followed by entry selection.
 
@@ -112,7 +112,7 @@ Should show our cert subject. If absent, repeat step 3 — sometimes the reboot 
 |---|---|---|
 | MokManager never appears on reboot | `mokutil --import` wasn't run, or a pending import was cancelled | `sudo mokutil --import /boot/efi/EFI/LamBoot/db.der` then reboot |
 | MokManager appears but key reverts | Password mismatch (MokManager is strict about entry) | Retry with the same password you gave `mokutil --import` |
-| LamBoot entry in firmware menu, but selecting it returns to firmware | Signed binary was missing or unsigned was shipped as `grubx64.efi` | Verify `sbverify --cert keys/db.crt /boot/efi/EFI/LamBoot/grubx64.efi` succeeds on the host. Reinstall with `--signed` |
+| LamBoot entry in firmware menu, but selecting it returns to firmware | Signed binary was missing or unsigned was shipped as `grubx64.efi` | Verify `sbverify --list /boot/efi/EFI/LamBoot/grubx64.efi` shows LamBoot's signature. Reinstall with `--signed` |
 | Boot hangs after shim | LamBoot's SBAT revocation metadata is newer than shim's | Update shim (`apt install --reinstall shim-signed`) or regenerate LamBoot with older SBAT level |
 
 **Recovery:** see §7.
@@ -132,13 +132,10 @@ LamBoot cert ──signed──→  grubx64.efi (= lambootx64-signed.efi renamed
 
 Mechanics: shim's verification order is firmware `db` first, MOK second, hash list third. Because LamBoot's cert is now in `db`, shim's first check succeeds — it never queries MOK, so there's nothing for MokManager to prompt the user about.
 
-**On evidence:** the v0.9.0 release binary writes a *summary*-format `boot.json` to `/boot/efi/EFI/LamBoot/reports/` that records the selected entry and timing but does **not** include a `verified_via` field. The cross-distro test results documented `verified_via=shim_mok`-style events from a richer trust-log path that runs only when SDS-3's native PE loader is exercised (entry_type `native_pe`). When the BLS entry resolves to firmware `LoadImage` instead (entry_type `linux_legacy`, observed on Debian 13 with ext2), no `verified_via` is emitted by LamBoot — verification still happens, but in shim itself (where LamBoot can't observe it).
-
-Practical observability for this path is therefore indirect:
-- **Boot succeeds** — shim accepted LamBoot's `grubx64.efi`, which only happens if the cert is in db or MOK; with the certificate only in db (not MOK), boot success is the trust-path proof.
-- **`BootCurrent`** post-boot should match LamBoot's `Boot####`; if it dropped to the distro shim entry, db trust failed and firmware fell through to the next BootOrder entry.
-
-For richer trust evidence, configure `policy.toml` to force native PE loader on this kernel and re-test (caveat: native PE loader requires LamBoot's own backend to read `/boot`, which currently means ext4-via-ext4-view; ext2 and other filesystems fall back to legacy LoadImage).
+**How to see that it worked:**
+- `\loader\boot-trust.log` has an `image_verified` event for the kernel with `verified_via` `shim_mok`: Shim accepted it. The log says the same whether shim found the key in `db` or in MOK.
+- The system started LamBoot without a MokManager screen, which means that shim found LamBoot's key in `db`.
+- `BootCurrent` (`efibootmgr`) names LamBoot's `Boot####`. If it names the distribution's entry, shim refused LamBoot and the firmware went on to the next entry.
 
 **When this helps:** fleet deployment, headless installs, scripted bring-up — anywhere a console-keyboard MokManager confirmation is inconvenient.
 
@@ -168,16 +165,16 @@ This optimization composes with Config 3, doesn't replace it. Skipping MokManage
 
 **Procedure varies by firmware.** The general shape:
 
-1. Copy `keys/db.der` to a FAT-formatted USB stick or mount it accessible from firmware setup.
+1. Copy the release's `lamboot-signing.der` to a FAT-formatted USB stick, or leave it on the ESP.
 2. Reboot into firmware setup (DEL/F2/F10 depending on vendor).
 3. Navigate to *Security → Secure Boot → Key Management* (wording varies).
 4. Enter *Custom* or *Setup* mode if not already.
-5. Append `db.der` to the `db` variable.
+5. Append `lamboot-signing.der` to the `db` variable.
 6. Save, exit, reboot.
 7. Run `sudo lamboot-install --signed` (default — deploys shim in the chain, no MokManager prompt needed because firmware already trusts LamBoot).
    * If your kernel is genuinely firmware-DB-signed (UKI + self-signed scenario), you may use `sudo lamboot-install --signed --no-shim --kernel-firmware-db-signed` instead.
 
-Vendor-specific guidance: see `docs/appendix/firmware-enrollment-per-vendor.md` (TBD — contribute examples as you test hardware).
+Menu names differ from vendor to vendor; reports of what worked on your hardware are welcome.
 
 **Verifying:**
 ```
@@ -204,7 +201,7 @@ If your use case is genuinely "no shim, kernel is firmware-DB-signed" (self-sign
 **When to use:** deploying LamBoot across a fleet of VMs where the operator controls the hypervisor and the guest is a stock Linux distro. The operator controls the trust via pre-enrolled VARS; the guest doesn't need MokManager at all.
 
 **Prerequisites:**
-- `OVMF_VARS_lamboot.fd` (ships in release tarball at `dist/OVMF_VARS_lamboot.fd`)
+- `OVMF_VARS_lamboot.fd` (at the top of the x86_64 release tarball)
 - Proxmox/libvirt operator privileges
 - VM is shut down before swapping VARS
 
@@ -212,7 +209,7 @@ If your use case is genuinely "no shim, kernel is firmware-DB-signed" (self-sign
 
 1. Copy the VARS file to the Proxmox node:
    ```
-   scp dist/OVMF_VARS_lamboot.fd root@pve:/var/lib/vz/snippets/
+   scp OVMF_VARS_lamboot.fd root@pve:/var/lib/vz/snippets/
    ```
 
 2. Shut down the target VM:
@@ -228,7 +225,7 @@ If your use case is genuinely "no shim, kernel is firmware-DB-signed" (self-sign
    qemu-img convert -O raw /var/lib/vz/snippets/OVMF_VARS_lamboot.fd \
        /dev/<ZFS or LVM path to vm-<VMID>-disk-N>
    ```
-   (Exact path depends on storage backend — see `docs/OVMF-VARS-PROXMOX.md` — TBD — for per-backend specifics.)
+   (Exact path depends on storage backend — see [OVMF-VARS-PROXMOX.md](OVMF-VARS-PROXMOX.md) for each backend.)
 
 4. Inside the guest (boot once with the old bootloader to reach Linux, OR use `qemu-nbd` from the host), install LamBoot:
    ```
@@ -255,7 +252,7 @@ qm set <VMID> --efidisk0 <STORAGE>:1,efitype=4m,pre-enrolled-keys=1
 
 ### If LamBoot entry exists but LamBoot fails to load
 
-The VM/system will fall through to the next `BootOrder` entry. You can still boot Linux, then:
+The VM/system will fall through to the next `BootOrder` entry. You can still boot Linux. Then `sudo lamboot-install --remove` takes LamBoot off. By hand:
 
 ```
 # Remove the LamBoot NVRAM entry
@@ -314,12 +311,14 @@ Only recoverable through firmware setup. Reboot into firmware, navigate to the s
 
 LamBoot supports **UKIs as first-class menu entries** in all four configurations. UKIs are single-file PE binaries that bundle a Linux kernel, initrd, cmdline, and (optionally) embedded signature per the [UAPI UKI specification](https://uapi-group.org/specifications/specs/unified_kernel_image/).
 
-LamBoot automatically discovers UKIs in `\EFI\Linux\*.efi` on the ESP. Its PE handling on the native path is a hand-rolled `no_std` PE/COFF reader (since v0.16.1) that parses only the load-bearing header fields — the third-party `goblin` parser was dropped from `lamboot-core`, keeping one fewer third-party parser on the boot trust surface. Each discovered UKI appears as a separate menu entry:
+LamBoot automatically discovers UKIs in `\EFI\Linux\*.efi` on the ESP and on an XBOOTLDR partition. Its PE handling on the native path is a hand-rolled `no_std` PE/COFF reader (since v0.16.1) that parses only the load-bearing header fields — the third-party `goblin` parser was dropped from `lamboot-core`, keeping one fewer third-party parser on the boot trust surface. Each discovered UKI appears as a separate menu entry:
 
 - **Display name** is extracted from the UKI's `.osrel` section (PRETTY_NAME + kernel version when present).
 - **Command line** is extracted from the `.cmdline` section — no distro-specific knowledge needed.
 - **Sort order**: newest kernel version first.
-- **Preflight**: LamBoot validates the PE header, verifies signature under Secure Boot, and flags missing entries with a red indicator.
+- **Preflight**: LamBoot validates the PE header, checks under Secure Boot that there's a signature, and flags missing entries with a red indicator. Whether the signature is a trusted one shows at the start.
+
+Add-ons beside a UKI (`NAME.efi.extra.d/`, `/loader/addons/`) are found, verified and measured by the UKI's stub, as under systemd-boot: Under Secure Boot an add-on needs a signature that the firmware or shim accepts, and an unsigned one changes nothing. See the `extra` key and "Files beside a UKI" in the [Configuration Guide](CONFIGURATION-GUIDE.md#extra-files).
 
 No LamBoot-side configuration required. If your distro writes UKIs (kernel-install with ukify on Arch, Fedora 41+, Debian with the `systemd-ukify` package, Ubuntu with opt-in configuration), LamBoot will discover them.
 
@@ -331,14 +330,14 @@ No LamBoot-side configuration required. If your distro writes UKIs (kernel-insta
 
 ## 8. Production-grade signing keys
 
-LamBoot's development tree ships with test keys labeled "LamBoot Dev" (see `keys/db.crt`). **These are not production signing keys.** A production release requires a distinct key hierarchy with:
+LamBoot's releases are signed with `LamBoot Release Signing Key 2026`; its certificate is in every release as `lamboot-signing.der`. If you build and sign LamBoot yourself, use keys of your own:
 
 - Proper organizational identity in the cert subject (CN, O, OU, C)
 - 10-year or longer validity for PK/KEK; 3-5 years for db (rotatable)
 - Private keys protected (offline, HSM, or minimum encrypted at rest)
 - A documented key-rotation plan
 
-Procedure for generating production keys is in `docs/KEY-GENERATION.md` (TBD). Until that document exists, LamBoot binaries signed with the dev keys should not be distributed to end users under the LamBoot name. Test builds signed with dev keys are fine for internal validation of the trust-path logic.
+The procedure is in [KEY-GENERATION.md](KEY-GENERATION.md).
 
 ---
 
@@ -346,7 +345,7 @@ Procedure for generating production keys is in `docs/KEY-GENERATION.md` (TBD). U
 
 Each row must pass end-to-end on a fresh VM:
 
-| VM | Config | Signed? | What it proves |
+| System | Config | Signed? | What it proves |
 |---|---|---|---|
 | A Fedora VM, Secure Boot off | 1 | No | Baseline unsigned install |
 | A Debian VM, Secure Boot off | 1 | No | Baseline cross-distro |
@@ -354,7 +353,7 @@ Each row must pass end-to-end on a fresh VM:
 | A Debian VM with SB forced on | 3 | Yes | Shim chain + MOK on Debian |
 | A Fedora VM with SB forced on | 3 | Yes | Shim chain + MOK on Fedora |
 | Any VM with `OVMF_VARS_lamboot.fd` swapped | 4 | Yes | Proxmox zero-touch |
-| At least one physical machine, manual db enrollment | 2 | Yes | Firmware db path |
+| A VM with the certificate enrolled in `db` by hand | 2 | Yes | Firmware db path |
 
 ---
 
@@ -387,7 +386,7 @@ the live-validated list.
 ## 10. Related documentation
 
 - `docs/SECURE-BOOT-AND-SIGNING-STRATEGY.md` — architectural rationale
-- `docs/MOK-ENROLLMENT-GUIDE.md` — step-by-step MOK walkthrough with screenshots (TBD)
-- `docs/OVMF-VARS-PROXMOX.md` — Proxmox-specific Config 4 procedures (TBD)
-- `docs/SECURITY-GUIDE.md` — full LamBoot security model
-- `docs/KEY-GENERATION.md` — production key-hierarchy generation (TBD)
+- `docs/MOK-ENROLLMENT-GUIDE.md` — step-by-step MOK walkthrough
+- `docs/OVMF-VARS-PROXMOX.md` — Proxmox-specific Config 4 procedures
+- `docs/SECURITY-GUIDE.md` — Secure Boot, TPM, crash recovery and policy
+- `docs/KEY-GENERATION.md` — production key-hierarchy generation

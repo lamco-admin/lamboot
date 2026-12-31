@@ -98,3 +98,27 @@ setup() {
     lb find_lamboot_entry
     [ "$output" = "0003" ]
 }
+
+# ---- the entry LamBoot writes for a Windows without one ----
+
+@test "flex: LamBoot's own entry for Windows is found, active or not, with or without a path" {
+    export MOCK_EBM=$'Boot0001* Windows Boot Manager (LamBoot)\tHD(1,GPT)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)\nBoot00A2  Windows Boot Manager (LamBoot)'
+    lb find_lamboot_windows_entries
+    [ "$output" = $'0001\n00A2' ]
+}
+
+@test "sec: Windows' own entry, and one that only resembles LamBoot's, are never taken" {
+    export MOCK_EBM=$'Boot0000* Windows Boot Manager\tHD(1,GPT)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)\nBoot0003* Windows Boot Manager (LamBoot) old\nBoot0004* My Windows Boot Manager (LamBoot)'
+    lb find_lamboot_windows_entries
+    [ -z "$output" ]
+}
+
+@test "sec: the label is the one the loader writes" {
+    grep -qF '"Windows Boot Manager (LamBoot)"' "${BATS_TEST_DIRNAME}/../../../lamboot-core/src/boot_next.rs"
+}
+
+@test "sec: LamBoot's entry for Windows isn't taken for LamBoot's own" {
+    export MOCK_EBM=$'Boot0001* Windows Boot Manager (LamBoot)'
+    lb find_lamboot_entry
+    [ -z "$output" ]
+}

@@ -1,7 +1,7 @@
 # LamBoot Troubleshooting Guide
 
-**Version:** 0.16.5
-**Updated:** 2026-06-08
+**Version:** 0.18.0
+**Updated:** 2026-12-30
 
 ---
 
@@ -25,6 +25,41 @@ sudo lamboot-diagnose
 
 ## Common Problems
 
+### The disk asks for its passphrase after an update
+
+A disk that the TPM unlocks is bound to measurements, and 0.18 changes some of them: PCR 1, 5 and 12, and PCR 4 with shim or where a driver is loaded. Give the passphrase or the recovery key once, then:
+
+- **With systemd-pcrlock:** The update refreshes the policy. Restart, then run `sudo lamboot-pcrlock generate` once more.
+- **With `systemd-cryptenroll --tpm2-pcrs=`:** Enroll again, after a start that went through the new LamBoot.
+
+The [pcrlock guide](PCRLOCK-GUIDE.md) has the details. A start with a command line edited in the menu, or from a btrfs snapshot, can ask for the passphrase too, for that start only.
+
+### `lamboot-install` says LamBoot can't read the kernels
+
+LamBoot reads the disk as the firmware presents it. It doesn't unlock LUKS, and of software RAID it reads only mirrors (RAID1), so kernels behind any other such layer can't be started. The message says which one it found:
+
+| What it found | What helps |
+|---|---|
+| `/boot` inside LUKS (with encryption, the usual "erase disk" layout) | Mount the ESP at `/boot`, use a separate unencrypted `/boot`, or a UKI on the ESP |
+| Software RAID other than RAID1 | Mount the ESP at `/boot`, or keep `/boot` on a RAID1 |
+| A logical volume that is thin, striped or spread over disks, or one with another name than `root`, `pve-root`, `system`, `ubuntu-lv` or `rootlv` that `root=` doesn't name by path | A separate `/boot` partition |
+| A btrfs subvolume that is neither the default one nor the one `rootflags=` names for the root, such as a separate `/boot` subvolume | A separate ext4 `/boot`, or the ESP at `/boot` |
+| Encrypted ZFS, bcachefs, f2fs | The ESP at `/boot`, or a UKI on the ESP |
+
+The ESP needs room for the kernels and initramfs images, so make it 1 GiB or larger. After changing the layout, run `lamboot-install` again. The exit codes are in the [install reference](INSTALL-REFERENCE.md#exit-codes).
+
+### `lamboot-install --update` exits 3 or 7
+
+Exit 3 means that nothing had to change. Exit 7 means that something is missing: Usually there's no LamBoot to update (run `sudo lamboot-install`), or, in an unattended run, shim doesn't trust LamBoot's key yet. The message says which.
+
+### LamBoot changed on the ESP though I only upgraded packages
+
+From 0.18, upgrading the LamBoot package updates the LamBoot that this system installed on the ESP. To switch that off, create `/etc/lamboot/no-update-on-upgrade`.
+
+### A new kernel has no entry in the menu
+
+If the kernel needs an initramfs and none was there when its hook ran, no entry was written. Build the initramfs, then run `sudo lamboot-kernel-hook sync`. If the kernel starts without one, list its version in `/etc/lamboot/no-initrd`.
+
 ### LamBoot doesn't appear after reboot
 
 **Symptoms**: System boots directly into GRUB, systemd-boot, or the OS.
@@ -39,7 +74,7 @@ sudo lamboot-diagnose
    Fix: `sudo lamboot-install --set-default` to move LamBoot to first in the boot order.
 
 2. **Other bootloader is first**: The UEFI boot order has another bootloader before LamBoot.
-   Fix: Use `efibootmgr -o` to reorder, or `lamboot-install --set-default`.
+   Fix: Use `efibootmgr -o` to reorder, or `lamboot-install --set-default`. Where LamBoot is the default, its [BootOrder guard](INSTALL-REFERENCE.md#bootorder-guard) puts it first again after a GRUB update.
 
 3. **Binary not on ESP**: Verify the file exists:
    ```bash
@@ -53,30 +88,30 @@ sudo lamboot-diagnose
 
 **Causes**:
 
-1. **No BLS entries on ESP**: LamBoot reads `\loader\entries\*.conf` on the ESP only.
+1. **No BLS entries**: LamBoot reads `/loader/entries/*.conf` on the ESP, on XBOOTLDR and on `/boot`, and Unified Kernel Images in `\EFI\Linux`.
    ```bash
-   ls /boot/efi/loader/entries/
+   ls /boot/efi/loader/entries/ /boot/loader/entries/ /boot/efi/EFI/Linux/
    ```
-   Fix: Run `lamboot-install` to generate BLS entries, or ensure your distro writes them to the ESP.
+   Fix: Run `lamboot-install` to generate BLS entries, or ensure your distro writes them there.
 
-2. **`/boot` on an unreadable filesystem**: As of v0.16.0 LamBoot reads ext4, btrfs, XFS, exFAT, ZFS (single-disk/mirror/RAIDZ1 boot pools), and FAT natively in-binary, read-only — no firmware driver required — so a separate ext4/btrfs/xfs `/boot` is mounted directly. LamBoot ships no filesystem drivers from 0.17.0 on; for f2fs, NTFS or a standalone ISO 9660 `/boot`, put a UEFI driver in `EFI/LamBoot/drivers/` on the ESP (signed by a key your firmware or shim trusts, under Secure Boot), or move `/boot` to ext4. If `/boot` is on an unsupported layout (e.g. an encrypted ZFS pool, RAIDZ2/3, or a multi-vdev pool), LamBoot rejects it cleanly rather than guessing.
+2. **`/boot` on an unreadable filesystem**: As of v0.16.0 LamBoot reads ext4, btrfs, XFS, exFAT, ZFS (single-disk/mirror/RAIDZ1 boot pools), and FAT natively in-binary, read-only — no firmware driver required — so a separate ext4/btrfs/xfs `/boot` is mounted directly. LamBoot ships no filesystem drivers from 0.17.0 on; for a `/boot` on f2fs or NTFS, put a UEFI driver in `EFI/LamBoot/drivers/` on the ESP (signed by a key your firmware or shim trusts, under Secure Boot), or move `/boot` to ext4. If `/boot` is on an unsupported layout (e.g. an encrypted ZFS pool, RAIDZ2/3, or a multi-vdev pool), LamBoot rejects it cleanly rather than guessing.
    ```bash
    ls /boot/efi/EFI/LamBoot/drivers/
    ```
    Fix: confirm `/boot`'s filesystem is one of the supported readers; check `boot.log` for the mount path the native backend took.
 
-3. **Policy filtering**: The `allowlist` or `denylist` in `policy.toml` may be hiding entries. Check the policy file.
+3. **Policy filtering**: The `allowlist` or `denylist` in `policy.toml` may be hiding entries. An `allowlist` hides everything it doesn't name, kernels included.
 
 ### Entry shows `!` (warning) or `X` (error) indicator
 
 **Symptoms**: An exclamation mark or X appears on the right side of a boot entry.
 
-These are **advisory only** — they never block booting. You can still select and boot the entry.
+You can still select and boot such an entry. One marked `X` never starts by itself.
 
 | Indicator | Meaning | Common cause |
 |-----------|---------|--------------|
-| `!` | Warning — potential issue detected | Missing initrd, no `root=` parameter, architecture mismatch |
-| `X` | Error — file not found | Kernel or EFI binary missing from ESP |
+| `!` | Warning — potential issue detected | Missing initrd, a kernel for another architecture, no signature under Secure Boot, a malformed `root=UUID=` |
+| `X` | Error — file not found | Kernel or EFI binary missing |
 
 To see the specific message, select the entry — the footer shows the preflight detail.
 
@@ -121,13 +156,48 @@ next boot entry. Enroll the certificate (`sudo mokutil --import
 unattended install or update no longer leaves a machine in this state: see
 "Unattended runs under Secure Boot" in the install reference.
 
+### A kernel starts with only `root=` and `rw` on its command line
+
+LamBoot 0.17.0 and 0.17.1 could write entries that lost the rest of the command
+line (`quiet`, console settings, anything you'd added). Run
+`sudo lamboot-install --update` with a later release. `--dry-run` shows what it
+would change.
+
+It repairs only entries that the installer or kernel hook wrote and that nobody
+has edited since, and keeps a copy in `EFI/LamBoot/entry-backup`. The line comes
+from, in this order:
+
+1. `/etc/kernel/cmdline`, when the file exists. Nothing else is consulted.
+2. The running command line, unless it's just as short or from a rescue boot.
+3. Another of LamBoot's entries for this installation.
+4. The first ordinary menu entry in `grub.cfg` for the same root.
+5. `/etc/default/grub`, when GRUB is set up and `default/grub.d` doesn't add to
+   the command line.
+6. The command line of one of the last ten boots, from the journal.
+
+If it finds none, it says so. Put the full line in `/etc/kernel/cmdline`, for
+example `root=UUID=... ro quiet`, and run the update again. If `root=... rw`
+really is your whole command line, writing that to the file stops the warning.
+
+After a repair, restart into a repaired entry before the next kernel update:
+The kernel hook copies the running command line into new entries.
+
 ### "'Entry' failed to start" on the menu
 
 **Symptoms**: The menu comes back with a line such as `'Debian 6.12' failed to start (INVALID_PARAMETER).` and counts down to another entry, or waits without a countdown.
 
-**What happened**: The kernel or UKI didn't boot. It failed to load, or its EFI stub gave up and came back, for example because an initrd it names isn't there. LamBoot skips that entry for the rest of the boot and goes on to `fallback_order`, or to the first bootable entry that passed preflight. When every bootable entry has failed, the menu waits for you. The trust log has a `kernel_load_failed` event with the same status, and the console log shows the kernel's own messages just before it.
+**What happened**: The kernel or UKI didn't boot. It failed to load, or its EFI stub gave up and came back, for example because an initrd it names isn't there. LamBoot skips that entry for the rest of the boot and goes on to `fallback_order`, or to the newest kernel that hasn't failed. When every bootable entry has failed, the menu waits for you. It also waits when Secure Boot refused the kernel on a system without shim; the line then says so, and the kernel has to be signed with a key in `db`. The trust log has a `kernel_load_failed` event with the same status, and the console log shows the kernel's own messages just before it.
 
 **Fixes**: Check the entry's `linux`, `initrd` and `options` lines against the files on the boot volume, then boot the entry again from the menu.
+
+### The menu has no "Snapshots" line, or it offers none
+
+Snapshots can start only on a btrfs system whose Snapper or Timeshift snapshots hold the kernel and the initrd. With a separate `/boot`, the ESP at `/boot` or an encrypted root they don't, and the menu says why it offers none. The [User Guide](USER-GUIDE.md#btrfs-snapshots) lists which systems it works on. `[menu] snapshots = false` turns it off.
+
+### `e` doesn't open the editor
+
+Under Secure Boot there's no editor unless `[menu] editor = "always"` is set in `policy.toml`, and never for a Unified Kernel Image. Other boot loaders, tools and ISOs have no command line to edit.
+
 ### Black screen after selecting an entry
 
 **Symptoms**: Screen goes black after choosing a boot entry. System may or may not be booting.
@@ -155,7 +225,11 @@ unattended install or update no longer leaves a machine in this state: see
 default_entry = "bls-fedora-6.19.9"
 ```
 
-Without `default_entry`, LamBoot selects the first boot entry by sort order (highest version, per UAPI.10 sorting).
+Pressing `d` on an entry in the menu does the same, and wins over `policy.toml`.
+
+Without `default_entry` or `default_pattern`, and with nothing set through `bootctl`, LamBoot starts the newest kernel of the default installation, which isn't always the first entry in the menu. See [which entry starts by itself](CONFIGURATION-GUIDE.md#which-entry-starts-by-itself).
+
+LamBoot 0.17.1 and earlier start the first entry in menu order, which can be an older kernel: a changed machine ID, an older entry on the ESP than on `/boot`, or an old `.conf` beside a newer UKI all do that. There, `default_pattern` set to your entries' common prefix (such as `bls-pop-*`) follows kernel updates.
 
 ### Named UEFI boot entry vanishes after reboot (Proxmox / OVMF, ESP on a separate disk)
 
@@ -274,17 +348,20 @@ If LamBoot is first in the boot order and you need to skip it:
 
 | Field | Description |
 |-------|-------------|
+| `schema_version` | Goes up when a field is renamed, removed or changes type |
 | `lamboot_version` | LamBoot binary version |
-| `lamboot_arch` | Architecture (x86_64 or aarch64) |
+| `lamboot_arch` | Build target, such as `x86_64-unknown-uefi` |
 | `timestamp` | ISO 8601 timestamp from UEFI RTC |
 | `entry_id` | Selected entry's identifier |
 | `entry_name` | Selected entry's display name |
-| `entry_type` | `linux_legacy`, `uki`, or `chainload` |
+| `entry_type` | `linux_legacy`, `uki`, `chainload`, or `iso` |
 | `path` | Kernel or EFI binary path |
+| `verified_via`, `loader` | How the image is to be verified and loaded; the trust log has the outcome |
+| `cmdline`, `cmdline_source`, `cmdline_edited` | The command line, where it comes from (`entry`, `edited`, `uki_image`, `uki_stub_decides`), and whether it was edited in the menu |
 | `system_manufacturer` | SMBIOS manufacturer (e.g., "QEMU") |
 | `system_product` | SMBIOS product name |
-| `fleet_id` | Fleet identifier from OEM strings |
-| `vmid` | VM ID from OEM strings |
+| `fleet_id`, `vmid` | Fleet and VM ID, from fw_cfg or OEM strings |
+| `role`, `host_node` | The VM's role and host, from fw_cfg |
 | `os_name` | Detected OS name (when available) |
 | `hypervisor` | Detected hypervisor (KVM, Hyper-V, etc.) |
 | `iommu` | IOMMU type (Intel VT-d or AMD-Vi) |
@@ -316,11 +393,19 @@ The [lamboot-tools](LAMBOOT-TOOLS-OVERVIEW.md) companion package provides automa
 | ESP filesystem issues | lamboot-esp | `sudo lamboot-esp check` |
 | Backup before changes | lamboot-backup | `sudo lamboot-backup save` |
 | Automated boot repair | lamboot-repair | `sudo lamboot-repair` |
-| Offline VM repair from host | lamboot-repair | `sudo lamboot-repair --offline /dev/pve/vm-201-disk-1` |
+| Offline VM repair from host | lamboot-repair | `sudo lamboot-repair --offline /dev/pve/vm-VMID-disk-N` |
 | Migrating from GRUB | lamboot-migrate | `sudo lamboot-migrate to-lamboot` |
 | BIOS to UEFI conversion | lamboot-migrate | `sudo lamboot-migrate to-uefi` |
 
 ---
+
+## Windows asks for the BitLocker recovery key
+
+LamBoot starts Windows through the firmware when the machine has a TPM, so that BitLocker finds what it expects. If Windows still asks:
+
+1. Look in `\loader\boot-trust.log` on the ESP. `windows_boot_next` means the firmware was asked. `windows_boot_next_skipped` gives the reason why Windows was started directly: `firmware_ignores_bootnext` (the machine came back without starting Windows), `nvram_write_failed` (the firmware took no new entry; Windows writes one with `bcdboot C:\Windows`), or `no_partition_guid` (the disk has no GPT).
+2. Enter the recovery key once. If Windows was last sealed after a direct start, it seals itself again, and the next start through the firmware is quiet.
+3. A changed Secure Boot setting, a new key in the firmware or a firmware update makes Windows ask as well, with any boot loader.
 
 ## See Also
 

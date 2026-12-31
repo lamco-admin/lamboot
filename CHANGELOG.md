@@ -4,6 +4,201 @@ All notable changes to LamBoot are documented here. Format inspired by Keep a Ch
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-31
+
+This release is about starting the right system, every time. The newest kernel starts unless you chose another entry,
+entries that 0.17 damaged are repaired, and Windows, GRUB and other boot loaders start as they should. New are btrfs
+snapshots in the menu, boot loaders on every disk, and an editor for the kernel's options.
+
+### Before you update
+
+- **A secret sealed to the TPM needs attention.** Measured values change in PCR 1, 5 and 12, and in PCR 4 with shim or
+  on a machine that loads drivers. Have the passphrase or recovery key at hand. With systemd-pcrlock, the update
+  refreshes the policy by itself; restart, then run `lamboot-pcrlock generate` once more. With
+  `systemd-cryptenroll --tpm2-pcrs=`, start once with the passphrase and enroll again. On a machine that starts Unified
+  Kernel Images, seal anything bound to PCR 12 again as well.
+- **Upgrading the package now updates LamBoot on the EFI partition**, where this system installed it there (Debian
+  packages, AUR, Fedora and openSUSE RPMs). The boot order stays, a failure never fails the upgrade, and installing a
+  package still installs nothing. `/etc/lamboot/no-update-on-upgrade` switches it off. Gentoo prints the command instead.
+- **`--update` no longer installs LamBoot where there is none.** It exits 7 and names the command. An update that
+  changes nothing exits 3.
+- **`LoaderEntries` and `LoaderEntrySelected` hold names as systemd-boot publishes them**, with `.conf` or `.efi` and in
+  lower case. A tool that compares them with its own stored name has to accept the suffix.
+
+### Added: The menu
+
+- Btrfs snapshots. A "Snapshots" line opens the Snapper and Timeshift snapshots of the installed system, newest first.
+  A snapshot is offered only when its kernel and initrd are inside it, so this works with `/boot` in the root
+  subvolume: openSUSE Leap, Debian on btrfs, Ubuntu up to 26.04 and Linux Mint. With a separate `/boot`, the EFI
+  partition at `/boot` or an encrypted root, the menu says why it doesn't. A snapshot is never the default.
+  `[menu] snapshots = false` turns it off.
+- Boot loaders on every disk: Windows, systemd-boot, GRUB, rEFInd, Limine and the removable fallback. They're listed
+  after the kernels, and none starts by itself. `[discovery] other_disks = false` limits the search to LamBoot's disk.
+- An entry for each distribution's own GRUB. Under Secure Boot it starts that distribution's shim.
+- An editor for the kernel's options: `e` opens the line, Enter starts it once as changed. Nothing is saved.
+  `[menu] editor` is `without-secure-boot` (the default), `always` or `off`. The changed line is measured and logged.
+- `d` makes the selected entry the default, as in systemd-boot; `d` again takes that back.
+- `[menu] console_mode = "native"` switches to the resolution the display prefers. It's off by default.
+
+### Added: Windows
+
+- On a machine with a TPM, Windows starts through the firmware: LamBoot names Windows' own entry for the next start and
+  restarts, so BitLocker finds the measurements it was set up with. `[loader] windows_start` is `"auto"`, `"bootnext"` or
+  `"direct"`. When Windows has no firmware entry, LamBoot writes one, outside the boot order, and
+  `lamboot-install --remove` deletes it.
+
+### Added: Unified Kernel Images
+
+- The boot entry keys `uki`, `profile` and `extra`. An entry whose file, profile or add-on is missing never starts by
+  itself. `uki-url` is ignored.
+- One menu entry for each profile of an image. A profile with `CONFIRM=` asks before it starts.
+- The image's stub finds its add-ons, credentials and system extensions, as under systemd-boot.
+- Boot counting in the file name (`name+3.efi`), as for `.conf` entries.
+- Images on the XBOOTLDR partition are listed too.
+
+### Added: Boot Loader Interface
+
+- A random seed for the kernel, `@saved`, `LoaderEntryLastBooted`, `LoaderConfigConsoleMode`, `LoaderKeyboardLayout`, and
+  `bootctl set-sysfail` after a failed firmware update.
+- A factory reset can have the loader's and systemd's variables erased. LamBoot asks at the screen first.
+
+### Added: Installing
+
+- Software RAID1 can hold `/boot`, the root file system, a volume group and the EFI partition. Each disk gets a firmware
+  entry, so the system starts when one is gone. LamBoot writes nothing to a mirrored EFI partition.
+- Proxmox VE with a ZFS or btrfs root works with no options, with Secure Boot too, and a pinned kernel is followed.
+  `lamboot-first-boot.sh` installs LamBoot from an automated installation; see `docs/PROXMOX-AUTOMATED-INSTALL.md`.
+- Fedora Atomic and other systems with a read-only `/usr`.
+- Firmware that Linux can't add a boot entry to, such as U-Boot: The installer says which options work, and LamBoot learns
+  from a file that a start went well.
+- An update keeps the loader it replaces as `lambootx64.efi.previous`. An older release doesn't replace a newer one
+  without `--allow-downgrade` (exit 4). Two runs at once are refused (exit 8).
+- `--allow-bios-boot`, `--kernel-cmdline`, and `--package-upgrade` for package scripts.
+- The options of an installation are kept in `/etc/lamboot/install-options`, and every update uses them again.
+- `lamboot-pcrlock` with a manual page in every package.
+- A guide for Ubuntu 26.04, which refuses the upgrade to 26.10 when `/boot` is on btrfs, XFS, ZFS or LVM
+  (`docs/UBUNTU-BOOT-GUIDE.md`).
+
+### Added: The build
+
+- The EFI binaries and the tarball build reproducibly. `tools/verify-reproducible.sh` checks a release against its source
+  (`docs/REPRODUCIBLE-BUILDS.md`). The manual pages take their date from `SOURCE_DATE_EPOCH`; Chris Lamb reported that and
+  sent the patch (Debian bug 1158683).
+- Each release comes with a list of its components, in SPDX 2.3 and CycloneDX 1.5.
+- Every parser of disk and firmware data has a fuzz target.
+
+### Changed
+
+- Without a choice of yours, the newest kernel of the default installation starts, across volumes and Unified Kernel
+  Images. Rescue entries and entries out of tries are never picked over a normal kernel.
+- The `default` line of `loader.conf` is followed when nothing was chosen in LamBoot. A newer kernel of the same kind takes
+  its place.
+- An update replaces `policy.toml` when nobody has edited it. An edited file stays, with the new one beside it as
+  `policy.toml.new`. `bls_ignore_sort_key` is now `false` in the shipped file.
+- A signed loader is never replaced by an unsigned one without `--force`. Where sbctl manages the loader, the new one is
+  signed with it first.
+- Measured boot follows systemd-boot: the command line in PCR 12 with its final NUL, `loader.conf` in PCR 5, the SMBIOS
+  tables in PCR 1, and a loaded driver measured once. `[security] measured_boot = false` now has an effect.
+- A Unified Kernel Image is no longer passed its own command line, which its stub then measured a second time.
+- After LamBoot's key is requested, only the next start goes through the distribution's own boot entry. Whoever misses the
+  enrollment screen still gets their system, and is asked again, three times in all.
+- Discs that carry both ISO 9660 and UDF, as Windows media do, are read through UDF.
+- The archinstall plugin installs the `lamboot-bin` or `lamboot` package, so updates arrive through pacman.
+
+### Fixed: Starting the right system
+
+- After a kernel update an older kernel could stay the default, for example on a cloned system.
+- `--update` repairs entries that 0.17 wrote without an initrd or with the kernel's options cut to `root=` and `rw`. A copy
+  of each changed entry is kept in `EFI/LamBoot/entry-backup`. Entries from anyone else are left alone.
+- GRUB, systemd-boot, rEFInd and Windows started from LamBoot find their own files. Leaving such a loader comes back to
+  the menu, which then waits, and starting one no longer counts as a failed start.
+- Under Secure Boot with shim 15.8, starting a distribution's GRUB no longer turns the machine off.
+- A signed Unified Kernel Image starts under shim 16 when the kernel inside has no signature, and LamBoot's own loader
+  starts images built with systemd's stub.
+- Btrfs with the system in a subvolume, as Ubuntu, Mint, Debian and Calamares set it up, starts. LamBoot follows the
+  entry's `rootflags=`.
+- A logical volume of any name is opened when an entry names it.
+- A Snapper snapshot never starts by itself.
+- The watchdog no longer resets a machine while someone is at the menu.
+- Function keys of a serial terminal no longer act as other keys. Delete used to start the fourth entry.
+
+### Fixed: Kernel updates and restores
+
+- openSUSE with GRUB: New kernels and changed options reach LamBoot, and `snapper rollback` takes its entries back too.
+  Run `lamboot-install --update` once to repair an earlier installation.
+- openSUSE with systemd-boot: LamBoot no longer adds an entry of its own beside openSUSE's.
+- Fedora: New kernels become GRUB's default again, the rescue image is listed once, and no wrong warning about kernel
+  updates appears.
+- CachyOS with Limine starts its current kernels. Kernels of Arch, CachyOS, EndeavourOS, Manjaro and Garuda go by their
+  real versions, so an LTS kernel no longer starts as the newest.
+- Arch: An old copy of `lamboot-install` can't undo an update any more.
+- After a restore with Timeshift, `snapper-rollback` or btrfs-assistant, the entries are brought in line.
+- Microcode images are loaded. The kernel hook used to join their path with the initramfs.
+- No entry is written for a kernel that needs an initramfs and has none. One that starts without can be listed in
+  `/etc/lamboot/no-initrd`.
+
+### Fixed: Installing and removing
+
+- An installation on a layout LamBoot can't read is refused before anything is changed (exit 9 for installers).
+- archinstall: Encrypted disks unlock again, saved configurations work, and installing on a wiped disk gets a boot entry
+  that works. Checked with archinstall 4.0 to 4.5.
+- `--root` never takes the build machine's root (exit 4 when none is known), and keeps another loader at the fallback path.
+- An owner who signs LamBoot with their own key is no longer told that the system won't start.
+- openSUSE under Secure Boot: LamBoot's shim has openSUSE's MokManager beside it. Without it the machine stopped at every
+  start while an enrollment was waiting.
+- `--remove` says so when nothing else can start the system, when Secure Boot will refuse the loader that starts next, and
+  that LamBoot's signing key stays enrolled, with the command that takes it off. It also removes entries that 0.17.1 left
+  behind.
+- Arch: `--remove` no longer deletes the pacman hook that belongs to the package. After a new installation, LamBoot
+  stopped following kernel updates. `lamboot-install` puts back a hook that 0.17.1 deleted.
+- `--remove` leaves a `policy.toml` you changed every time, and says so. After a second installation or an update it
+  deleted the file without a word.
+- `--remove` also takes the copy of LamBoot that shim starts, when you signed it with your own key. It used to stay.
+- The packages name an old `lamboot-install` in `/usr/local` once, with the command that removes it.
+- An upgrade that keeps a loader you signed no longer says that LamBoot is the new version.
+- No more warnings about boot entries left out of a TPM policy at every kernel update when there is no policy.
+- The User Guide says what follows a restore to a state from before LamBoot, and the quick start installs `curl` and `gpg` first.
+- `lamboot-inspect diagnose` no longer warns about a missing file system driver where the firmware has to verify the kernel (your own
+  Secure Boot keys, no shim).
+- No warning about `lamboot-pcrlock` at installation and kernel updates on systems without `systemd-pcrlock` (systemd before 255, as
+  on Debian 12).
+- openSUSE with systemd-boot: No warning that there are no kernels in `/boot`, where openSUSE has none after the first kernel update.
+- RHEL under Secure Boot: The installer finds Red Hat's shim in `EFI/redhat`, with its MokManager, so the key can be enrolled from
+  LamBoot's own boot entry.
+- The guides cancel an enrollment with `mokutil --revoke-import`. `mokutil --reset`, which they named, asks to clear every key.
+- `--dry-run` changes nothing and exits 0. `--root` without a path is a usage error.
+- The packages no longer say that LamBoot isn't installed when it is.
+
+### Fixed: Safety
+
+- A power cut no longer costs a file on the EFI partition: Files are written beside the old one, flushed and renamed.
+- A path with a NUL byte in a hostile boot entry is refused. On ext4 it stopped the boot loader.
+- A Unified Kernel Image's options come from the bytes that were verified, not from an earlier read.
+- `lamboot-pcrlock` covers shim, Unified Kernel Images and `loader.conf`, and a kernel update refreshes the policy where the
+  system writes the entry itself. Before, the disk stayed locked.
+- `--no-shim` under Secure Boot is refused without `--kernel-firmware-db-signed`, as documented.
+
+### Fixed: File systems
+
+- **ZFS** (lamzfs 0.2.0): A mirror with a disk missing starts. A pool's `bootfs` is opened alone, and links such as
+  `/vmlinuz` are followed.
+- **btrfs** (lambutter 0.6.0) and **XFS** (lamxfs 0.1.4): A symlink in the middle of a path is followed, as ostree and bootc
+  lay out `/loader`. A name that isn't UTF-8 no longer hides the entries beside it. An XFS volume that needs `xfs_repair`
+  says so.
+- **LVM** (lamlvm 0.2.0): The newest metadata is used when copies differ. Volumes whose bytes aren't their contents, such as
+  a cache origin, are skipped with the reason.
+- **FAT** (lamfat 0.5.0): A file cut short by damage is an error, where it was read as if it were whole.
+- **exFAT** (lamexfat 0.2.0): Large and damaged directories list all their files.
+- **Discs and images** (lamfold 0.2.0): Current EROFS images open.
+
+### For scripts that read the trust log
+
+- New events, among them `cmdline_edited`, `boot_counter_renamed`, `md_member_left_out`, `esp_on_raid_mirror`,
+  `crash_loop_entry_set_aside` and `volume_shorter_than_filesystem`.
+- `lvm_lv_open_failed` carries a `reason=`, and is written once when none of the usual volume names exists.
+- File system errors keep their cause: `zfs_label_*`, `zfs_unknown_error`, `xfs_needsrepair`, `feat_rtgroups`, `feat_zoned`
+  (both were `xfs_realtime_device`), `feat_extent_tree_v2`, `btrfs_unknown_error` and `exfat_unknown_error`.
+
 ## [0.17.1] - 2026-12-04
 
 The first LamBoot release for arm64. Beside the x86_64 tarball there's now an
@@ -2999,8 +3194,8 @@ the summary `boot.json`.
   who want strict BLS §3.1 spec behavior can set
   `bls_ignore_sort_key = false`; the cohort-split diagnostic (event
   + menu footer) fires regardless of the lever. Rationale logged in
-  the template's inline comment block. Default will be revisited if
-  Debian BTS #1137582 lands a root-cause fix in upstream systemd.
+  the template's inline comment block. Correction: The split came from
+  LamBoot's own kernel hook and installer, not from systemd.
 
 ### Added — release tooling
 
@@ -3159,10 +3354,6 @@ empirical data shows naive operators aren't reading the diagnostic.
 
 ### Companion workstreams (operator-side, independent of this release)
 
-- **Debian bug to be filed** against `systemd` or `linux-base`
-  describing the mid-upgrade sort-key emission flip surfaced on
-  VM 100. Draft preserved in this commit's referenced design doc;
-  filing is operator action.
 - **uapi-group BLS spec addendum** proposal — non-normative
   recommendation that bootloaders MAY treat machine-id-shared
   mixed-cohort entries as inheriting from the homogeneous neighbor

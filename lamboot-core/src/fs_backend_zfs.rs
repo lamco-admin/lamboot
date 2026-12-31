@@ -19,6 +19,15 @@
 //!    dataset — each a thin view that resolves its in-dataset path against the
 //!    shared pool.
 //!
+//! # Symlinks
+//!
+//! lamzfs reads a link's target with `read_link` but resolves a path without
+//! following links, so this backend follows a symlink at the final component of
+//! `read`, `read_at`, `metadata` and `read_dir`, as the XFS and btrfs backends
+//! do. Debian and Ubuntu root-on-ZFS keep `/vmlinuz` and `/initrd.img` as links
+//! to the versioned files, so the boot path depends on it. `exists` doesn't
+//! follow (it asks whether an entry is there).
+//!
 //! # Why this exists
 //!
 //! Ubuntu and Debian root-on-ZFS keep kernels and initrds in an unencrypted
@@ -52,64 +61,79 @@ use core::cell::RefCell;
 use lamzfs::{EntryKind, Zfs};
 
 use crate::{
-    block_source::{BlockIoSource, SourceReader},
+    block_source::{BlockSource, SourceReader},
     fs_backend::{
         checked_full_read_len, BackendTag, DirEntry, FileKind, FsBackend, FsError, Metadata, Path,
-        Uuid,
+        PathBuf, Uuid,
     },
 };
+
+/// Max symlink-resolution depth before we conclude the chain is a loop. Matches
+/// the XFS and btrfs backends (Linux's `SYMLOOP_MAX`, 40).
+const MAX_SYMLINK_DEPTH: u8 = 40;
 
 /// Backend tag surfaced via `FsBackend::tag()`. Update lockstep with the Cargo
 /// dep version — exact-pinned `=0.1.0`, same discipline as `EXFAT_BACKEND_TAG`.
 pub(crate) const ZFS_BACKEND_TAG: BackendTag = concat!("lamzfs@", env!("LAMBOOT_DEP_LAMZFS"));
 
-/// The reader under one ZFS member: a whole partition's `BlockIO`, bridged into
-/// `lamzfs::BlockRead` by the shared [`SourceReader`] (see `block_source.rs`).
-type ZfsReader = SourceReader<BlockIoSource>;
+/// The reader under one ZFS member: a [`BlockSource`] (a whole partition's
+/// `BlockIO` at boot), bridged into `lamzfs::BlockRead` by the shared
+/// [`SourceReader`] (see `block_source.rs`).
+type ZfsReader<S> = SourceReader<S>;
 
 /// One imported pool, shared by every dataset view cut from it. `Rc<RefCell<…>>`
 /// because the pool owns all members' exclusive `BlockIO` handles and is read by
 /// several `ZfsBackend`s (one per dataset) over the boot — the same shared
 /// single-threaded ownership `FileBlockSource` uses for a holding backend.
-type SharedPool = Rc<RefCell<Zfs<ZfsReader>>>;
+type SharedPool<S> = Rc<RefCell<Zfs<ZfsReader<S>>>>;
 
 /// A mounted ZFS *dataset*, presented as a single-rooted filesystem. Holds a
 /// shared handle to the imported pool and the dataset's path components within
 /// it (`[]` = the pool root dataset).
-pub(crate) struct ZfsBackend {
-    pool: SharedPool,
+pub(crate) struct ZfsBackend<S: BlockSource> {
+    pool: SharedPool<S>,
     dataset: Vec<String>,
     label: Option<String>,
 }
 
-impl ZfsBackend {
+impl<S: BlockSource + 'static> ZfsBackend<S> {
     /// Import the pool from its member devices and produce one backend per
     /// dataset that opens as a ZPL filesystem (zvols and unopenable datasets are
     /// skipped). The members must all belong to one pool — `main.rs` groups them
     /// by `lamzfs::peek_pool_id` first.
+    ///
+    /// A pool whose `bootfs` property names a dataset mounts that dataset alone.
+    /// The probe over every dataset is the fallback, for a pool with no `bootfs`
+    /// or a `bootfs` that doesn't open: a Proxmox host with thousands of zvols
+    /// would otherwise cost one read per dataset at every boot.
     pub(crate) fn mount_pool(
-        members: Vec<lamzfs::PoolMember<ZfsReader>>,
-    ) -> Result<Vec<ZfsBackend>, FsError> {
+        members: Vec<lamzfs::PoolMember<ZfsReader<S>>>,
+    ) -> Result<Vec<ZfsBackend<S>>, FsError> {
         let mut zfs = Zfs::import(members).map_err(translate_zfs_error)?;
         let pool_name = zfs.pool_name().to_string();
-        // A crafted/odd DSL tree must not abort the mount: fall back to just the
-        // root dataset if enumeration fails.
-        let datasets = zfs.datasets().unwrap_or_else(|_| alloc::vec![Vec::new()]);
+        let boot_dataset = match zfs.bootfs() {
+            Ok(path) => path,
+            Err(e) => {
+                log::warn!(
+                    "zfs_bootfs_unreadable: {}, probing every dataset",
+                    e.token()
+                );
+                None
+            }
+        };
         let pool = Rc::new(RefCell::new(zfs));
 
-        let mut backends = Vec::new();
-        for ds in datasets {
-            let ds_ref: Vec<&str> = ds.iter().map(String::as_str).collect();
-            // Only present datasets that actually open as a filesystem (a zvol or
-            // container without a ZPL root errors here and is skipped).
-            if pool.borrow_mut().read_dir(&ds_ref, &[]).is_err() {
-                continue;
-            }
-            backends.push(ZfsBackend {
-                label: Some(dataset_label(&pool_name, &ds)),
-                dataset: ds,
-                pool: Rc::clone(&pool),
-            });
+        let mut backends = boot_dataset.map_or_else(Vec::new, |ds| {
+            open_datasets(&pool, &pool_name, alloc::vec![ds])
+        });
+        if backends.is_empty() {
+            // A crafted/odd DSL tree must not abort the mount: fall back to just
+            // the root dataset if enumeration fails.
+            let datasets = pool
+                .borrow_mut()
+                .datasets()
+                .unwrap_or_else(|_| alloc::vec![Vec::new()]);
+            backends = open_datasets(&pool, &pool_name, datasets);
         }
         if backends.is_empty() {
             return Err(FsError::Unsupported("zfs_no_readable_datasets"));
@@ -121,9 +145,44 @@ impl ZfsBackend {
     fn dataset_ref(&self) -> Vec<&str> {
         self.dataset.iter().map(String::as_str).collect()
     }
+
+    /// Follow a symlink at the final component of `path`, up to
+    /// `MAX_SYMLINK_DEPTH` hops, and return the path of the entry it ends at.
+    /// Only the final component is followed: the distro `/boot` layouts put
+    /// links at the kernel-name leaf, the same scope as the XFS and btrfs
+    /// backends. An absolute target is taken from the dataset root, since the
+    /// mount point of the dataset isn't known here.
+    fn resolve_following(&mut self, path: &Path) -> Result<PathBuf, FsError> {
+        let mut current: PathBuf = Path::try_from_str(path.as_str())?;
+        for _ in 0..=MAX_SYMLINK_DEPTH {
+            let comps = components(current.as_path());
+            let ds = self.dataset_ref();
+            let stat = self
+                .pool
+                .borrow_mut()
+                .stat(&ds, &comps)
+                .map_err(translate_zfs_error)?;
+            if stat.kind != EntryKind::Symlink {
+                return Ok(current);
+            }
+            let target_bytes = self
+                .pool
+                .borrow_mut()
+                .read_link(&ds, &comps)
+                .map_err(translate_zfs_error)?;
+            let target = core::str::from_utf8(&target_bytes)
+                .map_err(|_| FsError::InvalidPath("non-utf8 symlink target"))?;
+            current = if target.starts_with('/') {
+                Path::try_from_str(target)?
+            } else {
+                current.parent().join(target)?
+            };
+        }
+        Err(FsError::Unsupported("symlink_chain_too_deep"))
+    }
 }
 
-impl FsBackend for ZfsBackend {
+impl<S: BlockSource + 'static> FsBackend for ZfsBackend<S> {
     fn tag(&self) -> BackendTag {
         ZFS_BACKEND_TAG
     }
@@ -138,7 +197,8 @@ impl FsBackend for ZfsBackend {
     }
 
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, FsError> {
-        let comps = components(path);
+        let resolved = self.resolve_following(path)?;
+        let comps = components(resolved.as_path());
         let ds = self.dataset_ref();
         // lamzfs caps the full-file allocation itself, but route through the
         // backend read-contract chokepoint too so the cap is uniform across
@@ -157,7 +217,8 @@ impl FsBackend for ZfsBackend {
     }
 
     fn read_at(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
-        let comps = components(path);
+        let resolved = self.resolve_following(path)?;
+        let comps = components(resolved.as_path());
         let ds = self.dataset_ref();
         self.pool
             .borrow_mut()
@@ -175,7 +236,8 @@ impl FsBackend for ZfsBackend {
     }
 
     fn metadata(&mut self, path: &Path) -> Result<Metadata, FsError> {
-        let comps = components(path);
+        let resolved = self.resolve_following(path)?;
+        let comps = components(resolved.as_path());
         let ds = self.dataset_ref();
         let stat = self
             .pool
@@ -186,7 +248,8 @@ impl FsBackend for ZfsBackend {
     }
 
     fn read_dir(&mut self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
-        let comps = components(path);
+        let resolved = self.resolve_following(path)?;
+        let comps = components(resolved.as_path());
         let ds = self.dataset_ref();
         let entries = self
             .pool
@@ -199,11 +262,19 @@ impl FsBackend for ZfsBackend {
         // siblings) — fall back to size 0. The child path is this directory's
         // components plus the entry name, built directly (no Path round-trip).
         let mut out = Vec::with_capacity(entries.len());
+        let mut skipped = 0usize;
         for entry in entries {
+            // A name that isn't UTF-8 can't be a `DirEntry` name or a `Path`, and
+            // altering it would make two names look alike, so the entry is left
+            // out and counted. One such name must not fail the whole directory.
+            let Some(name) = entry.name() else {
+                skipped += 1;
+                continue;
+            };
             let kind = kind_from_entry(entry.kind);
             let size = if kind == FileKind::Regular {
                 let mut child = comps.clone();
-                child.push(entry.name.as_str());
+                child.push(name);
                 self.pool
                     .borrow_mut()
                     .stat(&ds, &child)
@@ -212,10 +283,18 @@ impl FsBackend for ZfsBackend {
                 0
             };
             out.push(DirEntry {
-                name: entry.name,
+                name: name.to_string(),
                 kind,
                 size,
             });
+        }
+        if skipped > 0 {
+            log::warn!(
+                "zfs_name_not_utf8: skipped {skipped} entr{} of {} in {}",
+                if skipped == 1 { "y" } else { "ies" },
+                resolved.as_str(),
+                self.label.as_deref().unwrap_or("?"),
+            );
         }
         Ok(out)
     }
@@ -236,6 +315,28 @@ fn components(path: &Path) -> Vec<&str> {
         .collect()
 }
 
+/// One backend for each of `datasets` that opens as a filesystem. A zvol or a
+/// container without a ZPL root fails the root listing here and is skipped.
+fn open_datasets<S: BlockSource + 'static>(
+    pool: &SharedPool<S>,
+    pool_name: &str,
+    datasets: Vec<Vec<String>>,
+) -> Vec<ZfsBackend<S>> {
+    let mut backends = Vec::new();
+    for ds in datasets {
+        let ds_ref: Vec<&str> = ds.iter().map(String::as_str).collect();
+        if pool.borrow_mut().read_dir(&ds_ref, &[]).is_err() {
+            continue;
+        }
+        backends.push(ZfsBackend {
+            label: Some(dataset_label(pool_name, &ds)),
+            dataset: ds,
+            pool: Rc::clone(pool),
+        });
+    }
+    backends
+}
+
 /// The volume label for a dataset: the pool name for the root dataset, else the
 /// dataset path joined (e.g. `BOOT/ubuntu_x1`).
 fn dataset_label(pool_name: &str, dataset: &[String]) -> String {
@@ -249,12 +350,16 @@ fn dataset_label(pool_name: &str, dataset: &[String]) -> String {
 /// Translate a `lamzfs::Error` into `FsError`, preserving stable `&'static str`
 /// tokens for trust-log emission. A checksum mismatch becomes
 /// [`FsError::IntegrityFailed`] (a security status), never a generic parse error.
+///
+/// `lamzfs::Error` is `#[non_exhaustive]`, so the last arm catches a variant a
+/// later lamzfs adds, under a token of this crate's own. Tokens only grow: A
+/// token that has shipped keeps its meaning.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "called as a function pointer via .map_err; lamzfs::Error is a small \
               enum and the conversion semantically consumes it at the FsBackend boundary"
 )]
-fn translate_zfs_error(err: lamzfs::Error) -> FsError {
+pub(crate) fn translate_zfs_error(err: lamzfs::Error) -> FsError {
     use lamzfs::Error as E;
     match err {
         E::NotFound { .. } => FsError::NotFound,
@@ -280,9 +385,29 @@ fn translate_zfs_error(err: lamzfs::Error) -> FsError {
         E::Io { token, .. } | E::Inconsistent { token, .. } | E::BadCompression { token, .. } => {
             FsError::Corrupt(token)
         }
-        E::BadLabel(_) => FsError::Corrupt("zfs_bad_label"),
+        E::BadLabel(reason) => translate_label_reason(reason),
         E::NoValidUberblock => FsError::Corrupt("zfs_no_valid_uberblock"),
         E::OutOfMemory { site } => FsError::Unsupported(site),
+        _ => FsError::Unsupported("zfs_unknown_error"),
+    }
+}
+
+/// A label failure keeps its reason as a token of its own, so a trust log tells a
+/// zeroed member from a missing one. A missing or duplicated member isn't damage:
+/// The devices handed in can't make one pool, so those two are `Unsupported`.
+/// `zfs_bad_label` is the token this mapping used before the reasons were split,
+/// and it stays for a reason a later lamzfs adds.
+fn translate_label_reason(reason: lamzfs::LabelReason) -> FsError {
+    use lamzfs::LabelReason as R;
+    match reason {
+        R::BadMagic => FsError::Corrupt("zfs_label_bad_magic"),
+        R::BadChecksum => FsError::Corrupt("zfs_label_bad_checksum"),
+        R::NoLabels => FsError::Corrupt("zfs_label_none"),
+        R::PoolGuidMismatch => FsError::Corrupt("zfs_label_pool_guid_mismatch"),
+        R::NotAZfsMember => FsError::Corrupt("zfs_label_not_a_member"),
+        R::MemberMissing => FsError::Unsupported("zfs_label_member_missing"),
+        R::DuplicateMember => FsError::Unsupported("zfs_label_duplicate_member"),
+        _ => FsError::Corrupt("zfs_bad_label"),
     }
 }
 
@@ -311,6 +436,6 @@ fn kind_from_entry(kind: EntryKind) -> FileKind {
         EntryKind::Regular => FileKind::Regular,
         EntryKind::Directory => FileKind::Directory,
         EntryKind::Symlink => FileKind::Symlink,
-        EntryKind::Other => FileKind::Other,
+        _ => FileKind::Other,
     }
 }

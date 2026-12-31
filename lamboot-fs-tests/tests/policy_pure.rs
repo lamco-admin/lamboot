@@ -330,3 +330,38 @@ fn a_question_mark_is_an_ordinary_character() {
         "/EFI/debian/shimx6?.efi"
     ));
 }
+
+#[test]
+fn the_last_default_line_of_loader_conf_counts() {
+    use lamboot_fs_tests::policy_pure::loader_conf_default;
+    for (text, name) in [
+        ("timeout 3\ndefault  arch.conf \n", Some("arch.conf")),
+        ("default a.conf\n  default\tb-*\n", Some("b-*")),
+        ("#default a.conf\ntimeout 0\n", None),
+        ("default @saved\n", None),
+        ("default\n", None),
+        ("default a.conf\ndefault @saved\n", None),
+        ("defaults a.conf\r\n", None),
+        ("default a.conf\r\n", Some("a.conf")),
+        ("", None),
+    ] {
+        assert_eq!(loader_conf_default(text).as_deref(), name, "{text:?}");
+    }
+}
+
+#[test]
+fn snapshots_are_offered_unless_turned_off() {
+    assert!(parse_policy_toml("").snapshots);
+    assert!(!parse_policy_toml("[menu]\nsnapshots = false\n").snapshots);
+    assert!(parse_policy_toml("[menu]\nsnapshots = no\n").snapshots);
+}
+
+#[test]
+fn the_screen_mode_changes_only_when_native_is_asked_for() {
+    assert!(!parse_policy_toml("version = 1\n").native_resolution);
+    assert!(parse_policy_toml("[menu]\nconsole_mode = \"native\"\n").native_resolution);
+    for other in ["\"keep\"", "\"max\"", "\"Native\"", "true"] {
+        let text = format!("[menu]\nconsole_mode = {other}\n");
+        assert!(!parse_policy_toml(&text).native_resolution, "{other}");
+    }
+}

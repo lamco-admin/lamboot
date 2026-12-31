@@ -1,0 +1,438 @@
+{
+  "events": {
+    "aliases": {
+      "driver_loaded": "legacy_driver_loaded",
+      "driver_rejected": "legacy_driver_rejected"
+    },
+    "emitted": [
+      "addon_entry_refused",
+      "bli_default_cleared",
+      "bli_default_set",
+      "bli_entry_request_refused",
+      "bli_entry_request_unmatched",
+      "bli_entry_requested",
+      "bli_timeout_requested",
+      "bls_duplicate_filename",
+      "bls_entries_found",
+      "bls_entry_invalid",
+      "bls_entry_read_failed",
+      "bls_entry_unsupported",
+      "bls_keys_ignored",
+      "boot_attempt",
+      "boot_counter_renamed",
+      "boot_counter_skipped_ro",
+      "boot_entry_self_install_failed",
+      "boot_entry_self_install_skipped",
+      "boot_entry_self_installed",
+      "boot_start",
+      "chainload_measured",
+      "chainload_measurement_skipped",
+      "cmdline_edited",
+      "cmdline_measured",
+      "cmdline_measurement_skipped",
+      "cohort_split_detected",
+      "crash_counter_clear_failed",
+      "crash_loop_entry_set_aside",
+      "entries_discovered",
+      "entry_selected",
+      "esp_on_raid_mirror",
+      "factory_reset_declined",
+      "factory_reset_erased",
+      "factory_reset_request_invalid",
+      "firmware_quirks_applied",
+      "firmware_update_failed",
+      "image_chainloaded",
+      "image_load_failed",
+      "image_loaded_firmware",
+      "image_loaded_native",
+      "image_verified",
+      "input_subsystem",
+      "iso_mounted",
+      "iso_native_load_fallback",
+      "iso_optical_discovered",
+      "iso_optical_mounted",
+      "iso_path_a2_distro",
+      "iso_path_a_resolved",
+      "kernel_load_failed",
+      "kernel_load_phase",
+      "kernel_measured",
+      "kernel_measurement_skipped",
+      "kernel_native_load_fallback",
+      "kernel_sb_db_rejected",
+      "legacy_driver_loaded",
+      "legacy_driver_redundant",
+      "legacy_driver_rejected",
+      "legacy_driver_skipped_covered",
+      "legacy_driver_skipped_policy",
+      "legacy_loadimage_used",
+      "lvm_lv_open_failed",
+      "lvm_probe_pass_end",
+      "lvm_probe_pass_start",
+      "lvm_pv_probe",
+      "md_member_left_out",
+      "md_mirror_mount_failed",
+      "measured_boot_off",
+      "native_backend_preferred",
+      "native_pe_always_refused",
+      "policy_invalid",
+      "policy_loaded",
+      "preflight_issue",
+      "random_seed_passed",
+      "random_seed_skipped",
+      "screen_resolution_kept",
+      "screen_resolution_native",
+      "secure_boot_required_unmet",
+      "snapshot_boot",
+      "snapshots_listed",
+      "snapshots_unavailable",
+      "uki_addon_offered",
+      "uki_companions",
+      "uki_entry_refused",
+      "uki_extra_measured",
+      "uki_extra_skipped",
+      "uki_profile_confirmation_asked",
+      "uki_profile_confirmation_declined",
+      "volume_mounted",
+      "volume_shorter_than_filesystem",
+      "watchdog_disabled",
+      "windows_boot_next",
+      "windows_boot_next_skipped",
+      "wx_attributes_failed",
+      "xbootldr_mount_failed"
+    ],
+    "emitted_in": {
+      "addon_entry_refused": [
+        "main.rs"
+      ],
+      "bli_default_cleared": [
+        "menu_session.rs"
+      ],
+      "bli_default_set": [
+        "menu_session.rs"
+      ],
+      "bli_entry_request_refused": [
+        "bli.rs"
+      ],
+      "bli_entry_request_unmatched": [
+        "bli.rs"
+      ],
+      "bli_entry_requested": [
+        "bli.rs"
+      ],
+      "bli_timeout_requested": [
+        "bli.rs"
+      ],
+      "bls_duplicate_filename": [
+        "discovery.rs"
+      ],
+      "bls_entries_found": [
+        "bls.rs"
+      ],
+      "bls_entry_invalid": [
+        "bls.rs"
+      ],
+      "bls_entry_read_failed": [
+        "bls.rs"
+      ],
+      "bls_entry_unsupported": [
+        "bls.rs"
+      ],
+      "bls_keys_ignored": [
+        "main.rs"
+      ],
+      "boot_attempt": [
+        "main.rs"
+      ],
+      "boot_counter_renamed": [
+        "main.rs"
+      ],
+      "boot_counter_skipped_ro": [
+        "main.rs"
+      ],
+      "boot_entry_self_install_failed": [
+        "main.rs"
+      ],
+      "boot_entry_self_install_skipped": [
+        "main.rs"
+      ],
+      "boot_entry_self_installed": [
+        "main.rs"
+      ],
+      "boot_start": [
+        "main.rs"
+      ],
+      "chainload_measured": [
+        "boot.rs"
+      ],
+      "chainload_measurement_skipped": [
+        "boot.rs"
+      ],
+      "cmdline_edited": [
+        "main.rs"
+      ],
+      "cmdline_measured": [
+        "boot.rs"
+      ],
+      "cmdline_measurement_skipped": [
+        "boot.rs"
+      ],
+      "cohort_split_detected": [
+        "discovery.rs"
+      ],
+      "crash_counter_clear_failed": [
+        "main.rs"
+      ],
+      "crash_loop_entry_set_aside": [
+        "main.rs"
+      ],
+      "entries_discovered": [
+        "main.rs"
+      ],
+      "entry_selected": [
+        "main.rs"
+      ],
+      "esp_on_raid_mirror": [
+        "main.rs"
+      ],
+      "factory_reset_declined": [
+        "factory_reset.rs"
+      ],
+      "factory_reset_erased": [
+        "factory_reset.rs"
+      ],
+      "factory_reset_request_invalid": [
+        "factory_reset.rs"
+      ],
+      "firmware_quirks_applied": [
+        "main.rs"
+      ],
+      "firmware_update_failed": [
+        "main.rs"
+      ],
+      "image_chainloaded": [
+        "boot.rs"
+      ],
+      "image_load_failed": [
+        "boot.rs"
+      ],
+      "image_loaded_firmware": [
+        "boot.rs"
+      ],
+      "image_loaded_native": [
+        "boot.rs"
+      ],
+      "image_verified": [
+        "boot.rs"
+      ],
+      "input_subsystem": [
+        "main.rs"
+      ],
+      "iso_mounted": [
+        "boot.rs"
+      ],
+      "iso_native_load_fallback": [
+        "boot.rs"
+      ],
+      "iso_optical_discovered": [
+        "discovery.rs"
+      ],
+      "iso_optical_mounted": [
+        "boot.rs"
+      ],
+      "iso_path_a2_distro": [
+        "boot.rs"
+      ],
+      "iso_path_a_resolved": [
+        "boot.rs"
+      ],
+      "kernel_load_failed": [
+        "main.rs"
+      ],
+      "kernel_load_phase": [
+        "boot.rs"
+      ],
+      "kernel_measured": [
+        "boot.rs"
+      ],
+      "kernel_measurement_skipped": [
+        "boot.rs"
+      ],
+      "kernel_native_load_fallback": [
+        "boot.rs"
+      ],
+      "kernel_sb_db_rejected": [
+        "main.rs"
+      ],
+      "legacy_driver_loaded": [
+        "drivers.rs"
+      ],
+      "legacy_driver_redundant": [
+        "drivers.rs"
+      ],
+      "legacy_driver_rejected": [
+        "drivers.rs"
+      ],
+      "legacy_driver_skipped_covered": [
+        "drivers.rs"
+      ],
+      "legacy_driver_skipped_policy": [
+        "drivers.rs"
+      ],
+      "legacy_loadimage_used": [
+        "boot.rs"
+      ],
+      "lvm_lv_open_failed": [
+        "main.rs"
+      ],
+      "lvm_probe_pass_end": [
+        "main.rs"
+      ],
+      "lvm_probe_pass_start": [
+        "main.rs"
+      ],
+      "lvm_pv_probe": [
+        "main.rs"
+      ],
+      "md_member_left_out": [
+        "main.rs"
+      ],
+      "md_mirror_mount_failed": [
+        "main.rs"
+      ],
+      "measured_boot_off": [
+        "main.rs"
+      ],
+      "native_backend_preferred": [
+        "drivers.rs"
+      ],
+      "native_pe_always_refused": [
+        "boot.rs"
+      ],
+      "policy_invalid": [
+        "main.rs"
+      ],
+      "policy_loaded": [
+        "main.rs"
+      ],
+      "preflight_issue": [
+        "main.rs"
+      ],
+      "random_seed_passed": [
+        "random_seed.rs"
+      ],
+      "random_seed_skipped": [
+        "random_seed.rs"
+      ],
+      "screen_resolution_kept": [
+        "main.rs"
+      ],
+      "screen_resolution_native": [
+        "main.rs"
+      ],
+      "secure_boot_required_unmet": [
+        "main.rs"
+      ],
+      "snapshot_boot": [
+        "snapshot_shelf.rs"
+      ],
+      "snapshots_listed": [
+        "snapshot_shelf.rs"
+      ],
+      "snapshots_unavailable": [
+        "snapshot_shelf.rs"
+      ],
+      "uki_addon_offered": [
+        "uki_extras.rs"
+      ],
+      "uki_companions": [
+        "uki_extras.rs"
+      ],
+      "uki_entry_refused": [
+        "boot.rs"
+      ],
+      "uki_extra_measured": [
+        "uki_extras.rs"
+      ],
+      "uki_extra_skipped": [
+        "uki_extras.rs"
+      ],
+      "uki_profile_confirmation_asked": [
+        "main.rs"
+      ],
+      "uki_profile_confirmation_declined": [
+        "main.rs"
+      ],
+      "volume_mounted": [
+        "main.rs"
+      ],
+      "volume_shorter_than_filesystem": [
+        "trust_log_pure.rs"
+      ],
+      "watchdog_disabled": [
+        "main.rs"
+      ],
+      "windows_boot_next": [
+        "boot.rs"
+      ],
+      "windows_boot_next_skipped": [
+        "boot.rs"
+      ],
+      "wx_attributes_failed": [
+        "boot.rs"
+      ],
+      "xbootldr_mount_failed": [
+        "main.rs"
+      ]
+    },
+    "reserved_by_spec": [
+      {
+        "name": "tpm_absent",
+        "spec": "docs/specs/SPEC-NATIVE-TRUST-CHAIN.md section 6.1"
+      },
+      {
+        "name": "shimlock_acquired",
+        "spec": "docs/specs/SPEC-NATIVE-TRUST-CHAIN.md section 6.1"
+      },
+      {
+        "name": "shimlock_absent",
+        "spec": "docs/specs/SPEC-NATIVE-TRUST-CHAIN.md section 6.1"
+      },
+      {
+        "name": "shim_retain_requested",
+        "spec": "docs/specs/SPEC-NATIVE-TRUST-CHAIN.md section 6.1"
+      },
+      {
+        "name": "kernel_bytes_read",
+        "spec": "docs/specs/SPEC-NATIVE-TRUST-CHAIN.md section 6.1"
+      },
+      {
+        "name": "initrd_registered",
+        "spec": "docs/specs/SPEC-NATIVE-TRUST-CHAIN.md section 6.1"
+      }
+    ]
+  },
+  "format": 1,
+  "generated_by": "tools/gen-trust-events.py",
+  "source": "lamboot-core/src",
+  "verified_via": {
+    "emitted": [
+      "degraded_trust_sb_direct",
+      "degraded_trust_sb_off",
+      "firmware_db_fallback",
+      "firmware_loadimage",
+      "native_pe_loader",
+      "rejected",
+      "security_override",
+      "shim_mok",
+      "shim_rejected"
+    ],
+    "reserved_by_spec": [
+      "shim_vendor",
+      "shim_sbat_rejected",
+      "shim_not_enrolled",
+      "shim_absent_after_driver_load",
+      "firmware_db_rejected",
+      "sb_disabled"
+    ]
+  }
+}

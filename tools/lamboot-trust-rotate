@@ -65,7 +65,37 @@ find_log() {
     return 1
 }
 
-log=$(find_log) || { say "no trust log found; nothing to do"; exit 0; }
+# On a Proxmox host with a ZFS or btrfs root nothing mounts the ESPs that
+# proxmox-boot-tool keeps, so LamBoot's is mounted for the time this takes.
+own_mount=""
+tmp_keep="" tmp_arch=""
+cleanup() {
+    [ -z "$tmp_keep" ] || rm -f "$tmp_keep" "$tmp_arch"
+    [ -z "$own_mount" ] || { umount "$own_mount" && rmdir "$own_mount"; }
+}
+trap cleanup EXIT
+mount_pbt_esp() {
+    local uuid mp
+    while read -r uuid _; do
+        [[ "$uuid" =~ ^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$ ]] && [ -e "/dev/disk/by-uuid/$uuid" ] || continue
+        ! findmnt --source "/dev/disk/by-uuid/$uuid" >/dev/null || continue
+        mp=$(mktemp -d /run/lamboot-esp.XXXXXX) || return 1
+        if mount -t vfat "/dev/disk/by-uuid/$uuid" "$mp" 2>/dev/null; then
+            own_mount="$mp"
+            [ ! -f "$mp/loader/boot-trust.log" ] || return 0
+            umount "$mp"
+            own_mount=""
+        fi
+        rmdir "$mp"
+    done < /etc/kernel/proxmox-boot-uuids
+    return 1
+}
+
+if ! log=$(find_log); then
+    [ -s /etc/kernel/proxmox-boot-uuids ] && mount_pbt_esp \
+        || { say "no trust log found; nothing to do"; exit 0; }
+    log="${own_mount}/loader/boot-trust.log"
+fi
 [ -f "$log" ] || { say "no trust log at ${log}; nothing to do"; exit 0; }
 
 boots=$(grep -c '"event":"boot_start"' "$log" 2>/dev/null) || boots=0
@@ -90,7 +120,6 @@ fi
 mkdir -p "$ARCHIVE_DIR" || { echo "lamboot-trust-rotate: can't create ${ARCHIVE_DIR}" >&2; exit 1; }
 tmp_keep="${log}.rotate-tmp"
 tmp_arch="${archive}.tmp"
-trap 'rm -f "$tmp_keep" "$tmp_arch"' EXIT
 
 # One pass: lines before the first kept boot go to the archive, the rest stay.
 # Anything ahead of the first boot_start (a log whose start was cut) belongs
@@ -111,13 +140,15 @@ if [ "$total" -ne "$got" ] || [ ! -s "$tmp_arch" ] || [ ! -s "$tmp_keep" ]; then
     exit 1
 fi
 
+# Each copy is on disk before it takes a name that's relied on.
+sync "$tmp_arch" "$tmp_keep" 2>/dev/null || sync
 mv -f "$tmp_arch" "$archive" || { echo "lamboot-trust-rotate: can't write ${archive}; ${log} left as it is" >&2; exit 1; }
 chmod 0640 "$archive" 2>/dev/null || true
-sync "$archive" 2>/dev/null || sync
+sync "$archive" "$ARCHIVE_DIR" 2>/dev/null || sync
 
 mv -f "$tmp_keep" "$log" || { echo "lamboot-trust-rotate: archive written, but couldn't replace ${log}; it still holds every boot" >&2; exit 1; }
 sync "$log" 2>/dev/null || sync
-trap - EXIT
+tmp_keep="" tmp_arch=""
 
 say "moved ${moved} boots to ${archive}; ${log} keeps the last ${KEEP_BOOTS}"
 

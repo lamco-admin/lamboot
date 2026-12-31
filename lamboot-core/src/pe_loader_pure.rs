@@ -168,6 +168,11 @@ pub struct PeSummary {
     /// `NX_COMPAT` promises to run with its data non-executable.
     pub section_alignment: u32,
     pub dll_characteristics: u16,
+    /// `SizeOfHeaders`: the leading bytes of the file (DOS header, PE
+    /// headers, section table) that belong at the image base. Images read
+    /// their own section table from there, as systemd-stub does through
+    /// `LoadedImage.ImageBase`.
+    pub size_of_headers: u32,
 }
 
 /// Copy plan for a single section — the byte ranges the allocate+copy
@@ -211,7 +216,7 @@ pub struct DataDir {
 #[inline]
 fn rd_u16(b: &[u8], off: usize) -> Result<u16, PeLoadError> {
     let s = b
-        .get(off..off + 2)
+        .get(off..off.saturating_add(2))
         .ok_or(PeLoadError::ParseFailed("u16 read past end of image"))?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
@@ -219,7 +224,7 @@ fn rd_u16(b: &[u8], off: usize) -> Result<u16, PeLoadError> {
 #[inline]
 fn rd_u32(b: &[u8], off: usize) -> Result<u32, PeLoadError> {
     let s = b
-        .get(off..off + 4)
+        .get(off..off.saturating_add(4))
         .ok_or(PeLoadError::ParseFailed("u32 read past end of image"))?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
@@ -227,9 +232,11 @@ fn rd_u32(b: &[u8], off: usize) -> Result<u32, PeLoadError> {
 #[inline]
 fn rd_u64(b: &[u8], off: usize) -> Result<u64, PeLoadError> {
     let s = b
-        .get(off..off + 8)
+        .get(off..off.saturating_add(8))
         .ok_or(PeLoadError::ParseFailed("u64 read past end of image"))?;
-    Ok(u64::from_le_bytes(s.try_into().unwrap()))
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 
 /// Read PE data directory `idx`. Matches the getter semantics LamBoot
@@ -268,7 +275,7 @@ pub fn parse_headers(bytes: &[u8]) -> Result<PeSummary, PeLoadError> {
 }
 
 /// Diagnostic variant — accepts an optional callback invoked at major
-/// internal checkpoints. Added v0.11.0 for pve2/ASUS G10AJ freeze
+/// internal checkpoints. Added v0.11.0 for the ASUS G10AJ freeze
 /// investigation; release callers pass None.
 pub fn parse_headers_with_diag(
     bytes: &[u8],
@@ -349,6 +356,7 @@ pub fn parse_headers_with_diag(
             entry_in_executable_section: false,
             section_alignment: 0,
             dll_characteristics: 0,
+            size_of_headers: 0,
         });
     }
     diag!("PRH3 after_header_parse\n");
@@ -358,6 +366,7 @@ pub fn parse_headers_with_diag(
     //   0x18 image_base             (u64)
     //   0x20 section_alignment      (u32)
     //   0x38 size_of_image          (u32)
+    //   0x3C size_of_headers        (u32)
     //   0x44 subsystem              (u16)
     //   0x46 dll_characteristics    (u16)
     //   0x6C number_of_rva_and_sizes(u32)
@@ -367,6 +376,7 @@ pub fn parse_headers_with_diag(
     let preferred_base = rd_u64(bytes, opt_off + 0x18)?;
     let section_alignment = rd_u32(bytes, opt_off + 0x20)?;
     let size_of_image = u64::from(rd_u32(bytes, opt_off + 0x38)?);
+    let size_of_headers = rd_u32(bytes, opt_off + 0x3C)?;
     let subsystem = rd_u16(bytes, opt_off + 0x44)?;
     let dll_characteristics = rd_u16(bytes, opt_off + 0x46)?;
     let number_of_rva_and_sizes = rd_u32(bytes, opt_off + 0x6C)?;
@@ -404,13 +414,13 @@ pub fn parse_headers_with_diag(
     for i in 0..num_sections as usize {
         let base = sections_offset_start + i * 40;
         // Name (8 bytes at base) — skipped, we don't use it.
-        let virt_size = u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap());
-        let virt_addr = u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap());
-        let raw_size = u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap());
-        let raw_offset = u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap());
+        let virt_size = rd_u32(bytes, base + 8)?;
+        let virt_addr = rd_u32(bytes, base + 12)?;
+        let raw_size = rd_u32(bytes, base + 16)?;
+        let raw_offset = rd_u32(bytes, base + 20)?;
         // pointer_to_relocations [24..28], pointer_to_linenumbers [28..32],
         // number_of_relocations [32..34], number_of_linenumbers [34..36] — skipped.
-        let characteristics = u32::from_le_bytes(bytes[base + 36..base + 40].try_into().unwrap());
+        let characteristics = rd_u32(bytes, base + 36)?;
 
         let copy_len = raw_size.min(virt_size);
         let executable = (characteristics & 0x2000_0000) != 0;
@@ -448,6 +458,7 @@ pub fn parse_headers_with_diag(
         entry_in_executable_section,
         section_alignment,
         dll_characteristics,
+        size_of_headers,
     })
 }
 
@@ -644,6 +655,8 @@ pub fn validate_headers(s: &PeSummary, bytes: &[u8]) -> Result<(), PeLoadError> 
         }
     }
 
+    header_copy_len(s, bytes.len())?;
+
     // Entry point bounds + executable section.
     if (s.entry_rva as u64) >= s.size_of_image {
         return Err(PeLoadError::EntryPointOutOfBounds);
@@ -652,6 +665,61 @@ pub fn validate_headers(s: &PeSummary, bytes: &[u8]) -> Result<(), PeLoadError> 
         return Err(PeLoadError::EntryPointOutOfBounds);
     }
 
+    Ok(())
+}
+
+/// How many leading file bytes the loader copies to the image base.
+///
+/// The PE spec has `SizeOfHeaders` cover everything up to the first section's
+/// raw data, rounded up to `FileAlignment`, and `BS->LoadImage` maps exactly
+/// that range ahead of the sections. A loader that skips it leaves an image
+/// whose own header walk (systemd-stub's `find_sections` is one) reading zeros.
+pub fn header_copy_len(s: &PeSummary, file_len: usize) -> Result<usize, PeLoadError> {
+    let len = s.size_of_headers as usize;
+    if len == 0 {
+        return Err(PeLoadError::ParseFailed("SizeOfHeaders is zero"));
+    }
+    if u64::from(s.size_of_headers) > s.size_of_image {
+        return Err(PeLoadError::ParseFailed(
+            "SizeOfHeaders exceeds SizeOfImage",
+        ));
+    }
+    if len > file_len {
+        return Err(PeLoadError::ParseFailed("SizeOfHeaders exceeds the file"));
+    }
+    Ok(len)
+}
+
+/// Lay the file out as the loaded image: headers first, then each section at
+/// its RVA. `dst` is the zeroed `SizeOfImage`-byte allocation, so the tail of
+/// a section whose `VirtualSize` exceeds its raw data (BSS) stays zero.
+pub fn lay_out_image(dst: &mut [u8], file: &[u8], s: &PeSummary) -> Result<(), PeLoadError> {
+    let header_len = header_copy_len(s, file.len())?;
+    dst.get_mut(..header_len)
+        .ok_or(PeLoadError::ParseFailed(
+            "image buffer shorter than headers",
+        ))?
+        .copy_from_slice(&file[..header_len]);
+    for plan in &s.sections {
+        if plan.copy_len == 0 {
+            continue;
+        }
+        let src_start = plan.raw_offset as usize;
+        let dst_start = plan.virt_addr as usize;
+        let len = plan.copy_len as usize;
+        let src = file.get(src_start..src_start.saturating_add(len)).ok_or(
+            PeLoadError::SectionOutOfBounds {
+                section_index: plan.index,
+                detail: "raw range exceeds input",
+            },
+        )?;
+        dst.get_mut(dst_start..dst_start.saturating_add(len))
+            .ok_or(PeLoadError::SectionOutOfBounds {
+                section_index: plan.index,
+                detail: "virtual range exceeds SizeOfImage",
+            })?
+            .copy_from_slice(src);
+    }
     Ok(())
 }
 
@@ -679,17 +747,14 @@ pub fn apply_relocations_to_slice(
         return Ok(());
     }
 
-    let image_size = image.len();
     let mut cursor = 0usize;
 
     while cursor < reloc_bytes.len() {
         if cursor + 8 > reloc_bytes.len() {
             return Err(PeLoadError::RelocationMalformed("block header truncated"));
         }
-        let virt_addr =
-            u32::from_le_bytes(reloc_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
-        let size_of_block =
-            u32::from_le_bytes(reloc_bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        let virt_addr = rd_u32(reloc_bytes, cursor)? as usize;
+        let size_of_block = rd_u32(reloc_bytes, cursor + 4)? as usize;
 
         if size_of_block == 0 {
             // Terminator. Some PE writers emit one; stop.
@@ -712,11 +777,7 @@ pub fn apply_relocations_to_slice(
 
         for i in 0..entry_count {
             let entry_offset = cursor + 8 + i * 2;
-            let entry = u16::from_le_bytes(
-                reloc_bytes[entry_offset..entry_offset + 2]
-                    .try_into()
-                    .unwrap(),
-            );
+            let entry = rd_u16(reloc_bytes, entry_offset)?;
             let reloc_type = entry >> 12;
             let within_page = (entry & 0x0FFF) as usize;
             let target_rva = virt_addr.saturating_add(within_page);
@@ -726,30 +787,30 @@ pub fn apply_relocations_to_slice(
                     // No-op. Used for 2-byte block-padding.
                 }
                 REL_DIR64 => {
-                    if target_rva + 8 > image_size {
-                        return Err(PeLoadError::RelocationMalformed(
+                    let slot = image
+                        .get_mut(target_rva..target_rva.saturating_add(8))
+                        .and_then(|bytes| <&mut [u8; 8]>::try_from(bytes).ok())
+                        .ok_or(PeLoadError::RelocationMalformed(
                             "DIR64 fixup target out of bounds",
-                        ));
-                    }
-                    let slot = &mut image[target_rva..target_rva + 8];
-                    let v = u64::from_le_bytes(slot.try_into().unwrap());
-                    slot.copy_from_slice(&v.wrapping_add(delta).to_le_bytes());
+                        ))?;
+                    *slot = u64::from_le_bytes(*slot).wrapping_add(delta).to_le_bytes();
                 }
                 REL_HIGHLOW => {
-                    if target_rva + 4 > image_size {
-                        return Err(PeLoadError::RelocationMalformed(
+                    let slot = image
+                        .get_mut(target_rva..target_rva.saturating_add(4))
+                        .and_then(|bytes| <&mut [u8; 4]>::try_from(bytes).ok())
+                        .ok_or(PeLoadError::RelocationMalformed(
                             "HIGHLOW fixup target out of bounds",
-                        ));
-                    }
-                    let slot = &mut image[target_rva..target_rva + 4];
-                    let v = u32::from_le_bytes(slot.try_into().unwrap());
+                        ))?;
                     // HIGHLOW is 32-bit; truncating delta is the correct semantic here.
                     #[expect(
                         clippy::cast_possible_truncation,
                         reason = "HIGHLOW relocation applies delta as u32; PE spec defines truncation"
                     )]
                     let delta32 = delta as u32;
-                    slot.copy_from_slice(&v.wrapping_add(delta32).to_le_bytes());
+                    *slot = u32::from_le_bytes(*slot)
+                        .wrapping_add(delta32)
+                        .to_le_bytes();
                 }
                 REL_HIGH | REL_LOW => {
                     // x86_64 kernels don't emit these; refuse per §9.2.

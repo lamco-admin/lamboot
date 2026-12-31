@@ -12,8 +12,10 @@ use alloc::{format, string::String, vec::Vec};
 
 use crate::{
     boot_types::{CheckResult, EntryKind, Icon, IsoSource, PreflightResult, Severity},
+    btrfs_root_pure::{root_filesystem_uuid, rootflags_subvolume, Subvolume, TOP_LEVEL_ID},
     fs::Volume,
     secure::SecureBootState,
+    uki_extras_pure,
 };
 
 fn ok() -> CheckResult {
@@ -45,6 +47,7 @@ pub(crate) fn run_preflight(
     _icon: Icon,
     esp: &mut Volume,
     extra_volumes: &mut [Volume],
+    source_volume: usize,
     sb_state: SecureBootState,
     _driver_count: usize,
 ) -> PreflightResult {
@@ -54,27 +57,45 @@ pub(crate) fn run_preflight(
     let mut checks = Vec::new();
 
     match kind {
-        EntryKind::Chainload { path } | EntryKind::Uki { path, .. } => {
-            let file_ok = check_file_exists_any(esp, extra_volumes, path);
-            let passed = file_ok.severity == Severity::Ok;
-            checks.push(file_ok);
-
-            if passed {
-                // PE check needs to read from whichever volume has the file
-                // AT THE PATH WE ACTUALLY RESOLVED. If the BLS entry omitted
-                // the `\boot\` prefix and the file was found via the
-                // boot-fallback in `exists_with_boot_fallback`, reading the
-                // original (un-prefixed) path on the same volume would fail
-                // with "Cannot read file for PE validation" even though the
-                // file is reachable. Re-resolve the path on the chosen
-                // volume and use the resolved form for the reads. (Bug 21)
-                let vol = find_volume_with_file(esp, extra_volumes, path);
-                let resolved = exists_with_boot_fallback(vol, path)
-                    .unwrap_or_else(|| alloc::string::ToString::to_string(path));
-                checks.push(check_pe_header(vol, &resolved));
+        // The UKI of a `.conf` entry is on the entry's own volume.
+        EntryKind::Uki {
+            path,
+            conf: Some(conf),
+            ..
+        } => {
+            if let Some(why) = &conf.broken {
+                checks.push(error(why));
+            } else {
+                let vol = match source_volume.checked_sub(1) {
+                    Some(extra) => extra_volumes.get_mut(extra).unwrap_or(esp),
+                    None => esp,
+                };
+                checks.push(check_pe_header(vol, path));
                 if sb_state != SecureBootState::Disabled {
-                    checks.push(check_secure_boot(vol, &resolved, sb_state));
+                    checks.push(check_secure_boot(vol, path));
                 }
+            }
+        }
+
+        EntryKind::Chainload { path } | EntryKind::Uki { path, .. } => {
+            // Another volume's file, never a file of the same name on the ESP.
+            let (esp, extra_volumes) = match source_volume.checked_sub(1) {
+                Some(extra) if extra < extra_volumes.len() => {
+                    (&mut extra_volumes[extra], Default::default())
+                }
+                _ => (esp, extra_volumes),
+            };
+            // PE checks read the file where it was found, under the path it was
+            // found by: An entry may leave the `\boot\` prefix out (Bug 21).
+            match locate(esp, extra_volumes, path, EntryRoot::default()) {
+                Some((_, vol, resolved)) => {
+                    checks.push(ok());
+                    checks.push(check_pe_header(vol, &resolved));
+                    if sb_state != SecureBootState::Disabled {
+                        checks.push(check_secure_boot(vol, &resolved));
+                    }
+                }
+                None => checks.push(error(&format!("File not found: {path}"))),
             }
         }
 
@@ -82,29 +103,27 @@ pub(crate) fn run_preflight(
             kernel_path,
             initrd_paths,
             options,
+            found_in,
+            pinned,
         } => {
-            let file_ok = check_file_exists_any(esp, extra_volumes, kernel_path);
-            let passed = file_ok.severity == Severity::Ok;
-            checks.push(file_ok);
-
-            if passed {
-                let vol = find_volume_with_file(esp, extra_volumes, kernel_path);
-                // Re-resolve under the boot-fallback in case the BLS entry
-                // omitted `/boot/` (Debian kernel-install sometimes does
-                // this). Without this, check_pe_header / check_secure_boot
-                // read the original path and emit false "Cannot read file"
-                // warnings on entries that are in fact reachable. (Bug 21)
-                let resolved = exists_with_boot_fallback(vol, kernel_path)
-                    .unwrap_or_else(|| alloc::string::ToString::to_string(kernel_path));
-                checks.push(check_pe_header(vol, &resolved));
-                if sb_state != SecureBootState::Disabled {
-                    checks.push(check_secure_boot(vol, &resolved, sb_state));
+            let root = EntryRoot {
+                options,
+                found_in: found_in.as_ref(),
+                pinned: *pinned,
+            };
+            match locate(esp, extra_volumes, kernel_path, root) {
+                Some((_, vol, resolved)) => {
+                    checks.push(ok());
+                    checks.push(check_pe_header(vol, &resolved));
+                    if sb_state != SecureBootState::Disabled {
+                        checks.push(check_secure_boot(vol, &resolved));
+                    }
                 }
+                None => checks.push(error(&format!("File not found: {kernel_path}"))),
             }
 
-            // Initrd checks — search all volumes
             for ipath in initrd_paths {
-                if !file_exists_any(esp, extra_volumes, ipath) {
+                if locate(esp, extra_volumes, ipath, root).is_none() {
                     checks.push(warning(&format!("Initrd not found: {ipath}")));
                 }
             }
@@ -114,8 +133,8 @@ pub(crate) fn run_preflight(
 
             // check_fs_driver was removed in SDS-2+SDS-6 era — under native
             // ext4-view backend the `driver_count == 0` heuristic is a
-            // false positive, and `check_file_exists_any` above already
-            // answers the reachability question definitively.
+            // false positive, and `locate` above already answers the
+            // reachability question definitively.
         }
 
         EntryKind::Iso {
@@ -124,7 +143,12 @@ pub(crate) fn run_preflight(
             // The `.iso` must exist on a readable volume. Deeper validation
             // (ISO9660 mount + loopback.cfg / El Torito) happens at boot
             // (M2 mount, M3/M4 method selection), not in preflight.
-            checks.push(check_file_exists_any(esp, extra_volumes, iso_path));
+            checks.push(
+                match locate(esp, extra_volumes, iso_path, EntryRoot::default()) {
+                    Some(_) => ok(),
+                    None => error(&format!("File not found: {iso_path}")),
+                },
+            );
         }
         EntryKind::Iso {
             source: IsoSource::Optical { .. },
@@ -138,44 +162,137 @@ pub(crate) fn run_preflight(
     PreflightResult::from_checks(checks)
 }
 
-/// Check if a file exists on any volume (ESP first, then extras).
-/// Targeted lookup only — no directory enumeration.
-fn check_file_exists_any(
-    esp: &mut Volume,
-    extra_volumes: &mut [Volume],
-    path: &str,
-) -> CheckResult {
-    if file_exists_any(esp, extra_volumes, path) {
-        ok()
-    } else {
-        error(&format!("File not found: {path}"))
-    }
+/// What an entry says about where its files are, on a btrfs volume.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EntryRoot<'a> {
+    pub(crate) options: &'a str,
+    pub(crate) found_in: Option<&'a Subvolume>,
+    /// See `EntryKind::LinuxLegacy::pinned`
+    pub(crate) pinned: Option<usize>,
 }
 
-fn file_exists_any(esp: &mut Volume, extra_volumes: &mut [Volume], path: &str) -> bool {
-    if exists_with_boot_fallback(esp, path).is_some() {
-        return true;
-    }
-    extra_volumes
-        .iter_mut()
-        .any(|vol| exists_with_boot_fallback(vol, path).is_some())
-}
-
-/// Find the volume that has a specific file. Returns ESP if no volume has it.
-fn find_volume_with_file<'a>(
+/// Find an entry's file: On the ESP, then on the other volumes. On a btrfs it's
+/// looked for in the subvolume `rootflags=` names, the one the entry was found
+/// in, the default one and the top level, in that order. Returns the volume's
+/// index (0 is the ESP), the view that holds the file and the path on it.
+pub(crate) fn locate<'a>(
     esp: &'a mut Volume,
     extra_volumes: &'a mut [Volume],
     path: &str,
-) -> &'a mut Volume {
-    if exists_with_boot_fallback(esp, path).is_some() {
-        return esp;
+    root: EntryRoot<'_>,
+) -> Option<(usize, &'a mut Volume, String)> {
+    if let Some(index) = root.pinned {
+        return locate_pinned(extra_volumes, index, root.found_in, path);
     }
-    for vol in extra_volumes.iter_mut() {
-        if exists_with_boot_fallback(vol, path).is_some() {
-            return vol;
+    if let Some(resolved) = exists_with_boot_fallback(esp, path) {
+        return Some((0, esp, resolved));
+    }
+    let named = rootflags_subvolume(root.options);
+    let subvolumes = [
+        named.as_ref(),
+        root.found_in,
+        None,
+        Some(&Subvolume::Id(TOP_LEVEL_ID)),
+    ];
+
+    // The filesystem `root=` names comes first, so two installations with the
+    // same kernel version each get their own. Only the path as written counts
+    // here: A `\boot\` guess could find what a separate /boot's mount hides.
+    let mut hit = None;
+    if let Some(uuid) = root_filesystem_uuid(root.options) {
+        for (i, volume) in extra_volumes.iter_mut().enumerate() {
+            let matches = volume
+                .fs_uuid()
+                .is_some_and(|u| format!("{u}").eq_ignore_ascii_case(uuid));
+            if matches && volume.subvolume_id().is_some() {
+                hit = find_in_subvolumes(volume, &subvolumes, path, false)
+                    .map(|(subvolume, resolved)| (i, subvolume, resolved));
+            }
+            if hit.is_some() {
+                break;
+            }
         }
     }
-    esp // fallback to ESP
+    if hit.is_none() {
+        hit = extra_volumes
+            .iter_mut()
+            .enumerate()
+            .find_map(|(i, volume)| {
+                find_in_subvolumes(volume, &subvolumes, path, true)
+                    .map(|(subvolume, resolved)| (i, subvolume, resolved))
+            });
+    }
+
+    let (i, subvolume, resolved) = hit?;
+    let volume = extra_volumes.get_mut(i)?;
+    let volume = match subvolume {
+        Some(subvolume) => volume.view(&subvolume)?,
+        None => volume,
+    };
+    Some((i + 1, volume, resolved))
+}
+
+/// A snapshot's file: In that subvolume of that volume or nowhere, so a kernel
+/// and initrd never come from the ESP or the running system beside it.
+fn locate_pinned<'a>(
+    extra_volumes: &'a mut [Volume],
+    index: usize,
+    subvolume: Option<&Subvolume>,
+    path: &str,
+) -> Option<(usize, &'a mut Volume, String)> {
+    let volume = extra_volumes.get_mut(index.checked_sub(1)?)?;
+    let (view, resolved) = resolve_in_subvolume(volume, Some(subvolume?), path, false)?;
+    Some((index, view, resolved))
+}
+
+/// Whether `path` leads to something. `exists` says yes to a symlink whose
+/// target is gone, as openSUSE's `/boot/vmlinuz-VERSION` is once the kernel's
+/// modules are; `metadata` follows it.
+fn is_there(volume: &mut Volume, path: &str) -> bool {
+    volume.exists_str(path)
+        && !matches!(
+            volume.metadata_str(path),
+            Err(crate::fs_backend::FsError::NotFound)
+        )
+}
+
+/// Find a kernel or an initrd in one subvolume of `volume`, `None` for the
+/// default one, and return the read-only view that holds it with the path on
+/// it. Symlinks resolve inside the subvolume, as they do once it's mounted.
+/// `guess_boot` also tries the path under `\boot\`.
+pub(crate) fn resolve_in_subvolume<'a>(
+    volume: &'a mut Volume,
+    subvolume: Option<&Subvolume>,
+    path: &str,
+    guess_boot: bool,
+) -> Option<(&'a mut Volume, String)> {
+    let view = match subvolume {
+        Some(subvolume) => volume.view(subvolume)?,
+        None => volume,
+    };
+    let resolved = if guess_boot {
+        exists_with_boot_fallback(view, path)?
+    } else {
+        is_there(view, path).then(|| alloc::string::ToString::to_string(path))?
+    };
+    Some((view, resolved))
+}
+
+/// The first of `subvolumes` of `volume` that holds `path`.
+fn find_in_subvolumes(
+    volume: &mut Volume,
+    subvolumes: &[Option<&Subvolume>],
+    path: &str,
+    guess_boot: bool,
+) -> Option<(Option<Subvolume>, String)> {
+    subvolumes.iter().enumerate().find_map(|(at, subvolume)| {
+        // The default is tried once, however many of these are unset.
+        if subvolume.is_none() && subvolumes[..at].iter().any(Option::is_none) {
+            return None;
+        }
+        resolve_in_subvolume(volume, *subvolume, path, guess_boot)
+            .map(|(_, resolved)| (subvolume.cloned(), resolved))
+    })
 }
 
 /// Check whether a volume has `path` either as-written OR under an implicit
@@ -195,7 +312,7 @@ pub(crate) fn exists_with_boot_fallback(
     path: &str,
 ) -> Option<alloc::string::String> {
     use alloc::string::ToString as _;
-    if vol.exists_str(path) {
+    if is_there(vol, path) {
         return Some(path.to_string());
     }
     // Only try the boot-prefixed fallback if the path doesn't already
@@ -211,7 +328,7 @@ pub(crate) fn exists_with_boot_fallback(
     } else {
         format!("\\boot\\{path}")
     };
-    if vol.exists_str(&prefixed) {
+    if is_there(vol, &prefixed) {
         return Some(prefixed);
     }
     None
@@ -260,29 +377,21 @@ fn check_pe_header(esp: &mut Volume, path: &str) -> CheckResult {
     ok()
 }
 
-fn check_secure_boot(vol: &mut Volume, path: &str, sb_state: SecureBootState) -> CheckResult {
-    if sb_state == SecureBootState::Disabled {
-        return ok();
-    }
+/// Enough for the headers of any kernel, UKI or loader.
+const PE_HEADERS: usize = 4096;
 
-    let Ok(data) = vol.read_str(path) else {
+/// Whether the image carries a signature at all. Whether it's a trusted one
+/// shows when the entry is started: shim measures every image it's asked about
+/// into PCR 4, so asking here made that PCR depend on each installed kernel,
+/// and a disk sealed to it stopped unlocking at the next kernel update.
+fn check_secure_boot(vol: &mut Volume, path: &str) -> CheckResult {
+    let Ok(headers) = vol.read_at_str(path, 0, PE_HEADERS) else {
         return warning("Cannot read file for Secure Boot check");
     };
-
-    // Under shim+MOK, ShimLock::Verify is the authoritative runtime check
-    // (it covers both MOK-enrolled certs AND firmware `db`). Calling only
-    // `verify_image` here — which walks firmware `db` only — false-warns
-    // on every stock distro kernel (Canonical, Red Hat, Debian signing
-    // certs are in MOK, not in `db`). Mirror the runtime trust decision
-    // so the menu matches what boot.rs will actually do.
-    if sb_state == SecureBootState::ActiveWithShim && crate::security_override::shim_validate(&data)
-    {
-        return ok();
-    }
-
-    match crate::secure::verify_image(&data, sb_state) {
-        Ok(()) => ok(),
-        Err(_) => warning("Not signed for Secure Boot"),
+    match uki_extras_pure::is_signed(&headers) {
+        Some(false) => warning("Not signed for Secure Boot"),
+        // What isn't a PE image is check_pe_header's to report.
+        Some(true) | None => ok(),
     }
 }
 

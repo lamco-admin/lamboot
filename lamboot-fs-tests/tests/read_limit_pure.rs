@@ -13,7 +13,9 @@
 //! rejected before allocation (and a 32-bit build must reject `u64::MAX` loudly
 //! rather than truncate via `as usize`).
 
-use lamboot_fs_tests::read_limit_pure::{checked_read_len, TooLarge, MAX_BOOT_FILE_BYTES};
+use lamboot_fs_tests::read_limit_pure::{
+    check_read_matches_size, checked_read_len, SizeMismatch, TooLarge, MAX_BOOT_FILE_BYTES,
+};
 
 #[test]
 fn cap_is_exactly_512_mib() {
@@ -78,4 +80,53 @@ fn u64_max_too_large_no_silent_truncation() {
             max: MAX_BOOT_FILE_BYTES
         })
     );
+}
+
+#[test]
+fn a_read_that_returns_the_entrys_size_is_accepted() {
+    // (entry size, bytes read): equal, including the empty file.
+    for (size, got) in [
+        (0u64, 0usize),
+        (1, 1),
+        (655_483, 655_483),
+        (MAX_BOOT_FILE_BYTES, MAX_BOOT_FILE_BYTES as usize),
+    ] {
+        assert_eq!(
+            check_read_matches_size(size, got),
+            Ok(()),
+            "{size} vs {got}"
+        );
+    }
+}
+
+#[test]
+fn a_read_that_returns_fewer_bytes_than_the_entry_says_is_refused() {
+    // (entry size, bytes read): a truncated chain, an empty read of a sized
+    // entry, and one byte short.
+    for (size, got) in [(655_483u64, 4096usize), (1, 0), (512, 511)] {
+        assert_eq!(
+            check_read_matches_size(size, got),
+            Err(SizeMismatch {
+                size,
+                got: got as u64
+            }),
+            "{size} vs {got}"
+        );
+    }
+}
+
+#[test]
+fn a_read_that_returns_more_bytes_than_the_entry_says_is_refused() {
+    // (entry size, bytes read): data for an entry that says it's empty, and
+    // one byte over.
+    for (size, got) in [(0u64, 1usize), (512, 513)] {
+        assert_eq!(
+            check_read_matches_size(size, got),
+            Err(SizeMismatch {
+                size,
+                got: got as u64
+            }),
+            "{size} vs {got}"
+        );
+    }
 }

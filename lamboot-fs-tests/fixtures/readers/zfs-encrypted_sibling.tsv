@@ -1,0 +1,11 @@
+# type	path	size	sha256 (files) or target (symlinks)
+d	/grub	-	-
+d	/loader	-	-
+d	/loader/entries	-	-
+f	/big.bin	-	504733943678f667648cb7cb4138272079b9f5f106f541985f10e998e0d0f03c
+f	/grub/grub.cfg	-	2ede5598521f7e4bfc1944dcadf7a0dfdb0c3f058afd3a9b323aa0bd1bebc54c
+f	/holey	-	ce7279c653082c651cc37166af85eb8fb482100714289a9c00cce1bb61d105a5
+f	/initrd.img-6.12.0-test	-	0ce747f64797823ca9b5cc507bea4576ff11e57053eb1ba9327cb8531340245a
+f	/loader/entries/test.conf	-	53ea56377b2acfbac88117ffab07b61867d628143b2b1459273c85e1e28c32f3
+f	/vmlinuz-6.12.0-test	-	c025443dc8a474505bc01e9c1408ded1a3db42f7ea67a68104e6345ad8cc5fb6
+l	/vmlinuz	-	vmlinuz-6.12.0-test

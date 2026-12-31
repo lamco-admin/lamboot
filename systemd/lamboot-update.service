@@ -1,0 +1,15 @@
+# For image-based systems (openSUSE MicroOS and Aeon, Fedora Atomic), where a
+# package script can't write the ESP: Update LamBoot at the next boot. Shipped
+# disabled; enable it with systemctl.
+[Unit]
+Description=Update LamBoot on the EFI System Partition
+Documentation=man:lamboot-install(8)
+ConditionFirmware=uefi
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/lamboot-install --package-upgrade
+
+[Install]
+WantedBy=multi-user.target

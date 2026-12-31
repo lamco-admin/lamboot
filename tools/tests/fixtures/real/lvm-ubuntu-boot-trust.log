@@ -1,0 +1,25 @@
+{"seq":0,"event":"boot_start","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"version=0.17.1 arch=x86_64 sb=Disabled crash_counter=0"}
+{"seq":1,"event":"firmware_quirks_applied","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"none"}
+{"seq":2,"event":"input_subsystem","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"simple_text_input=3 simple_pointer=1 usb_io=1"}
+{"seq":3,"event":"policy_loaded","path":"/EFI/LamBoot/policy.toml","size":0,"sha256":"","verified_via":"","status":"SUCCESS"}
+{"seq":4,"event":"lvm_probe_pass_start","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"discovered_partitions=2 candidate_handles=2 source=gpt_typed"}
+{"seq":5,"event":"lvm_pv_probe","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"source=gpt_typed partition_guid=9b0a63c1-43d7-45bd-9d2b-60c033663eaf signature_found=true"}
+{"seq":6,"event":"lvm_lv_open_failed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"lv_name=root source=gpt_typed partition_guid=9b0a63c1-43d7-45bd-9d2b-60c033663eaf error_token=unsupported reason=no_such_lv"}
+{"seq":7,"event":"lvm_lv_open_failed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"lv_name=pve-root source=gpt_typed partition_guid=9b0a63c1-43d7-45bd-9d2b-60c033663eaf error_token=unsupported reason=no_such_lv"}
+{"seq":8,"event":"lvm_lv_open_failed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"lv_name=system source=gpt_typed partition_guid=9b0a63c1-43d7-45bd-9d2b-60c033663eaf error_token=unsupported reason=no_such_lv"}
+{"seq":9,"event":"volume_mounted","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"backend=lvm+ext4-view@1.0.0 fs_uuid=c885d78e-fa69-446e-8794-3f8e4f1d7457 partition_guid=9b0a63c1-43d7-45bd-9d2b-60c033663eaf lv=ubuntu-vg/ubuntu-lv index=2"}
+{"seq":10,"event":"lvm_pv_probe","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"source=gpt_typed partition_guid=00000000-0000-0000-0000-000000000000 signature_found=false"}
+{"seq":11,"event":"lvm_probe_pass_end","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"pv_signatures_found=1"}
+{"seq":12,"event":"bls_entries_found","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"volume_index=0 backend=fat count=2"}
+{"seq":13,"event":"entries_discovered","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"total=3 extra_volumes=2"}
+{"seq":14,"event":"boot_entry_self_installed","path":"","size":0,"sha256":"","verified_via":"","status":"","note":"num=0005 status=already_present"}
+{"seq":15,"event":"entry_selected","path":"Ubuntu 26.04.1 LTS (7.0.0-56-generic)","size":0,"sha256":"","verified_via":"","status":"","note":"id=bls-ubuntu-7.0.0-56-generic"}
+{"seq":16,"event":"boot_attempt","path":"Ubuntu 26.04.1 LTS (7.0.0-56-generic)","size":0,"sha256":"","verified_via":"","status":"","note":"id=bls-ubuntu-7.0.0-56-generic kind=LinuxLegacy { kernel_path: \"\\\\boot\\\\vmlinuz-7.0.0-56-generic\", initrd_paths: [\"\\\\boot\\\\initrd.img-7.0.0-56-generic\"], options: \"root=/dev/mapper/ubuntu--vg-ubuntu--lv ro console=ttyS0,115200n8 console=tty0 crashkernel=2G-4G:320M,4G-32G:512M,32G-64G:1024M,64G-128G:2048M,128G-:4096M\" }"}
+{"seq":17,"event":"kernel_load_phase","path":"\\boot\\vmlinuz-7.0.0-56-generic","size":0,"sha256":"","verified_via":"","status":"","note":"phase=resolve_volume"}
+{"seq":18,"event":"kernel_load_phase","path":"\\boot\\vmlinuz-7.0.0-56-generic","size":0,"sha256":"","verified_via":"","status":"","note":"phase=read_bytes_start volume_index=2 backend=lvm+ext4-view@1.0.0"}
+{"seq":19,"event":"kernel_load_phase","path":"\\boot\\vmlinuz-7.0.0-56-generic","size":0,"sha256":"","verified_via":"","status":"","note":"phase=read_bytes_done size=17373576"}
+{"seq":20,"event":"kernel_load_phase","path":"\\boot\\vmlinuz-7.0.0-56-generic","size":0,"sha256":"","verified_via":"","status":"","note":"phase=bytes_acquired total_size=17373576 backend=lvm+ext4-view@1.0.0"}
+{"seq":21,"event":"kernel_measurement_skipped","path":"\\boot\\vmlinuz-7.0.0-56-generic","size":0,"sha256":"","verified_via":"","status":"","note":"pcr=4 reason=no_tpm_or_tcg2_error"}
+{"seq":22,"event":"cmdline_measurement_skipped","path":"\\boot\\vmlinuz-7.0.0-56-generic","size":0,"sha256":"","verified_via":"","status":"","note":"pcr=12 reason=no_tpm_or_tcg2_error"}
+{"seq":23,"event":"image_verified","path":"\\boot\\vmlinuz-7.0.0-56-generic","size":0,"sha256":"63bd303c089e039b6719fc9f675a633cd3e1cace2a1a405907291f626046012d","verified_via":"degraded_trust_sb_off","status":"SKIPPED"}
+{"seq":24,"event":"image_loaded_native","path":"\\boot\\vmlinuz-7.0.0-56-generic","size":0,"sha256":"63bd303c089e039b6719fc9f675a633cd3e1cace2a1a405907291f626046012d","verified_via":"degraded_trust_sb_off","status":"SUCCESS","note":"backend=lvm+ext4-view@1.0.0 loader=native_pe_loader wx=no_protocol"}

@@ -34,14 +34,18 @@
 //! Proxmox VE's default `pve-root`. Non-linear segments error cleanly
 //! at LV-open time with `OpenLvError::Unsupported`.
 
-use alloc::{boxed::Box, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::error::Error;
 
 use ext4_view::Ext4;
 
 use crate::{
-    block_source::{BlockIoError, BlockIoSource, SourceReader},
+    block_source::{BlockIoError, BlockSource, SourceReader},
     fs_backend::{BackendTag, DirEntry, FileKind, FsBackend, FsError, Metadata, Path, Uuid},
+    lv_open_reason_pure::{
+        CACHE_ORIGIN, MERGE_PENDING, SEGMENTS_NOT_CONTIGUOUS, SEGMENT_COUNT_MISMATCH,
+        SNAPSHOT_STORE, UNKNOWN_LAYOUT, UNKNOWN_PV_ERROR, UNKNOWN_REFUSAL,
+    },
 };
 
 /// Backend tag — surfaces in trust-log events. The format
@@ -71,13 +75,12 @@ impl LvmExt4Backend {
     ///
     /// Replaces the v0.11.13 `::open(handle, lv_name)` API. Direct
     /// callers should now go through the dispatch entry point.
-    pub(crate) fn from_lv_parts(
-        owned: lamlvm::OwnedLvReader<BlockIoSource>,
+    pub(crate) fn from_lv_parts<S: BlockSource + 'static>(
+        owned: lamlvm::OwnedLvReader<S>,
         vg_lv: String,
     ) -> Result<Self, FsError> {
         let reader = SourceReader::new(owned);
-        let ext4 =
-            Ext4::load(Box::new(reader)).map_err(crate::fs_backend_ext4::translate_ext4_error)?;
+        let ext4 = crate::fs_backend_ext4::load_checked(reader)?;
 
         let label = ext4
             .label()
@@ -127,6 +130,14 @@ impl FsBackend for LvmExt4Backend {
 
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, FsError> {
         let p = ext4_path(path);
+        // See the note in `fs_backend_ext4`: the crate allocates the file size
+        // up front, so the cap is checked first.
+        let size = self
+            .ext4
+            .metadata(p)
+            .map_err(crate::fs_backend_ext4::translate_ext4_error)?
+            .len();
+        crate::fs_backend::checked_full_read_len(size)?;
         self.ext4
             .read(p)
             .map_err(crate::fs_backend_ext4::translate_ext4_error)
@@ -138,14 +149,7 @@ impl FsBackend for LvmExt4Backend {
             .ext4
             .open(p)
             .map_err(crate::fs_backend_ext4::translate_ext4_error)?;
-        file.seek_to(offset)
-            .map_err(crate::fs_backend_ext4::translate_ext4_error)?;
-        let mut buf = vec![0u8; len];
-        let n = file
-            .read_bytes(&mut buf)
-            .map_err(crate::fs_backend_ext4::translate_ext4_error)?;
-        buf.truncate(n);
-        Ok(buf)
+        crate::fs_backend_ext4::read_file_window(&mut file, offset, len)
     }
 
     fn exists(&mut self, path: &Path) -> Result<bool, FsError> {
@@ -227,6 +231,21 @@ pub(crate) fn translate_lvm_error(e: &lamlvm::Error) -> FsError {
         }
         lamlvm::Error::Parse { .. } => FsError::Corrupt("LVM PV: parse error"),
         lamlvm::Error::Serde { .. } => FsError::Corrupt("LVM PV: metadata deserialize error"),
+        _ => FsError::Unsupported(UNKNOWN_PV_ERROR),
+    }
+}
+
+// A refusal means lamlvm could read the LV's extents but they wouldn't be its
+// contents, so it is skipped like any layout we don't support, never read. The
+// candidate loop moves on to the next LV name.
+fn refusal_reason(why: lamlvm::Refusal) -> &'static str {
+    match why {
+        lamlvm::Refusal::CachedOrigin => CACHE_ORIGIN,
+        lamlvm::Refusal::SnapshotStore => SNAPSHOT_STORE,
+        lamlvm::Refusal::MergePending => MERGE_PENDING,
+        lamlvm::Refusal::SegmentCountMismatch => SEGMENT_COUNT_MISMATCH,
+        lamlvm::Refusal::SegmentsNotContiguous => SEGMENTS_NOT_CONTIGUOUS,
+        _ => UNKNOWN_REFUSAL,
     }
 }
 
@@ -238,6 +257,8 @@ pub(crate) fn translate_open_lv_error(e: &lamlvm::OpenLvError<BlockIoError>) -> 
         lamlvm::OpenLvError::NoSegment => FsError::Corrupt("LV has no segments"),
         lamlvm::OpenLvError::Unsupported(msg) => FsError::Unsupported(msg),
         lamlvm::OpenLvError::SeekOverflow => FsError::Corrupt("LV seek-arithmetic overflow"),
+        lamlvm::OpenLvError::Refused(why) => FsError::Unsupported(refusal_reason(*why)),
+        _ => FsError::Unsupported(UNKNOWN_LAYOUT),
     }
 }
 

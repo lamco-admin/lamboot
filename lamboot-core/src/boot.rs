@@ -1,17 +1,22 @@
 //! Layer: 7 — Orchestration.
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use uefi::{
-    boot::LoadImageSource, prelude::*, proto::loaded_image::LoadedImage, CString16, Handle, Result,
+    boot::LoadImageSource,
+    prelude::*,
+    proto::{device_path::DevicePath, loaded_image::LoadedImage},
+    CString16, Handle, Result,
 };
 
 use crate::{
+    boot_next_pure::WINDOWS_BOOT_MANAGER,
     boot_types::{BootEntry, EntryKind},
     fs::Volume,
     initrd::InitrdHandle,
     pe_loader, pe_loader_pure,
     policy::{LoaderNativePeMode, Policy},
+    preflight::{locate, EntryRoot},
     secure::{self, SecureBootState},
     security_override,
     tpm::TpmContext,
@@ -19,6 +24,8 @@ use crate::{
         TrustEvent, TrustLog, V_DEGRADED_TRUST_SB_DIRECT, V_DEGRADED_TRUST_SB_OFF,
         V_FIRMWARE_LOADIMAGE, V_NATIVE_PE_LOADER, V_SHIM_MOK, V_SHIM_REJECTED,
     },
+    uki_entries_pure::{uki_load_options, ConfUki},
+    uki_extras,
 };
 
 /// SDS-4 §3.1 — zero-copy wrapper carrying trust-verified bytes plus
@@ -57,7 +64,7 @@ fn measure_kernel_logged(tpm: &TpmContext, trust_log: &mut TrustLog, data: &[u8]
         trust_log.record(
             TrustEvent::new("kernel_measurement_skipped")
                 .with_path(path)
-                .with_note("pcr=4 reason=no_tpm_or_tcg2_error"),
+                .with_note(&format!("pcr=4 reason={}", tpm.skip_reason())),
         );
     }
 }
@@ -74,7 +81,7 @@ fn measure_cmdline_logged(tpm: &TpmContext, trust_log: &mut TrustLog, options: &
         trust_log.record(
             TrustEvent::new("cmdline_measurement_skipped")
                 .with_path(path)
-                .with_note("pcr=12 reason=no_tpm_or_tcg2_error"),
+                .with_note(&format!("pcr=12 reason={}", tpm.skip_reason())),
         );
     }
 }
@@ -90,11 +97,13 @@ pub(crate) fn boot_entry(
     current_image: Handle,
     volumes: &mut [Volume],
     entry: BootEntry,
+    previous_entry: Option<&str>,
     tpm: &TpmContext,
     policy: &Policy,
     trust_log: &mut TrustLog,
     quirks: crate::firmware_quirks::FirmwareQuirks,
     sb_state: SecureBootState,
+    edited_cmdline: Option<&str>,
 ) -> Result<Status> {
     // v0.11.0 diagnostics: trail audit.log breadcrumbs through boot_entry
     // so a freeze inside can be located by reading audit.log post-mortem.
@@ -113,14 +122,38 @@ pub(crate) fn boot_entry(
     crate::diag::append(esp_slot, "BOOTENTRY3 after_split\n");
 
     match entry.kind {
-        EntryKind::Chainload { path } => {
-            chainload_efi(current_image, esp_slot, &path, tpm, trust_log, quirks)
-        }
-        EntryKind::Uki { path, options } => boot_uki(
+        EntryKind::Chainload { path } => chainload_efi(
             current_image,
             esp_slot,
+            // A loader on another volume than the ESP is started from there.
+            entry
+                .source_volume_index
+                .checked_sub(1)
+                .and_then(|extra| rest.get_mut(extra)),
             &path,
-            &options,
+            previous_entry,
+            tpm,
+            policy,
+            trust_log,
+            quirks,
+        ),
+        EntryKind::Uki {
+            path,
+            profile,
+            conf,
+            ..
+        } => boot_uki(
+            current_image,
+            esp_slot,
+            // A `.conf` entry's UKI is on the volume the entry is on.
+            entry
+                .source_volume_index
+                .checked_sub(1)
+                .and_then(|extra| rest.get_mut(extra)),
+            &path,
+            profile.map(|profile| profile.selector),
+            conf.as_ref(),
+            edited_cmdline,
             tpm,
             policy,
             trust_log,
@@ -131,13 +164,19 @@ pub(crate) fn boot_entry(
             kernel_path,
             initrd_paths,
             options,
+            found_in,
+            pinned,
         } => boot_linux(
             current_image,
             esp_slot,
             rest,
             &kernel_path,
             &initrd_paths,
-            &options,
+            EntryRoot {
+                options: &options,
+                found_in: found_in.as_ref(),
+                pinned,
+            },
             tpm,
             policy,
             trust_log,
@@ -511,6 +550,7 @@ fn iso_boot_resolved(
             policy.loader_native_pe,
             trust_log,
             kernel_path,
+            None,
             esp,
         )
     };
@@ -534,7 +574,7 @@ fn iso_boot_resolved(
             options,
             iso_tag,
             kernel_path,
-            current_image,
+            None,
             trust_log,
             esp,
             quirks,
@@ -556,6 +596,46 @@ fn iso_boot_resolved(
     }
 }
 
+/// Restart into Windows through the firmware. Comes back only when that can't be
+/// asked for, and Windows is then started directly.
+fn windows_by_firmware(
+    current_image: Handle,
+    esp: &mut Volume,
+    other: Option<Handle>,
+    path: &str,
+    previous_entry: Option<&str>,
+    trust_log: &mut TrustLog,
+    quirks: crate::firmware_quirks::FirmwareQuirks,
+) {
+    let requested = crate::boot_next::request(current_image, other, path);
+    match requested {
+        Ok(number) => {
+            log::info!("Restarting: the firmware starts Windows (Boot{number:04X})");
+            trust_log.record(
+                TrustEvent::new("windows_boot_next")
+                    .with_path(path)
+                    .with_note(&format!("entry=Boot{number:04X}")),
+            );
+        }
+        Err(why) => {
+            log::warn!("Windows starts directly, not by the firmware: {why}");
+            trust_log.record(
+                TrustEvent::new("windows_boot_next_skipped")
+                    .with_path(path)
+                    .with_note(&format!("reason={why}")),
+            );
+            return;
+        }
+    }
+    if !quirks.conout_fat_coupling {
+        trust_log.flush(esp);
+    }
+    crate::diag::flush(esp);
+    // Never undone: nothing comes back from here.
+    let _handoff = crate::health::hand_off(previous_entry);
+    crate::boot_next::restart()
+}
+
 /// Chainload another EFI application (Windows Boot Manager, GRUB, EFI fallback,
 /// a diagnostic module, …).
 ///
@@ -566,17 +646,49 @@ fn iso_boot_resolved(
 /// SecurityOverride when shim is present) inside `load_efi_image_from_buffer`;
 /// this adds the missing measurement + audit record that the kernel/UKI paths
 /// already emit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestration; the same inputs as the UKI path"
+)]
 fn chainload_efi(
     current_image: Handle,
     esp: &mut Volume,
+    source: Option<&mut Volume>,
     path: &str,
+    previous_entry: Option<&str>,
     tpm: &TpmContext,
+    policy: &Policy,
     trust_log: &mut TrustLog,
     quirks: crate::firmware_quirks::FirmwareQuirks,
 ) -> Result<Status> {
+    // `None` for LamBoot's own ESP.
+    let other = source.as_ref().and_then(|volume| volume.fat_handle());
+    let partition = source
+        .as_ref()
+        .and_then(|volume| volume.identity().partition_guid);
+    let on_other = source.is_some();
+    if path.eq_ignore_ascii_case(WINDOWS_BOOT_MANAGER)
+        && policy.windows_start.by_firmware(tpm.is_available())
+        && (!on_other || other.is_some())
+    {
+        windows_by_firmware(
+            current_image,
+            esp,
+            other,
+            path,
+            previous_entry,
+            trust_log,
+            quirks,
+        );
+    }
     log::info!("Chainloading: {path}");
-    let image_data = esp.read_str(path)?;
+    let image_data = match source {
+        Some(volume) => volume.read_str(path)?,
+        None => esp.read_str(path)?,
+    };
     log::info!("Read {} bytes", image_data.len());
+    // A volume the firmware doesn't serve has no path to give the image.
+    let device_path = device_path_on(if on_other { other } else { esp.fat_handle() }, path);
 
     // Measure into PCR 4 (boot-code) before load, mirroring the kernel path so
     // the measured-boot chain stays unbroken across a chainload. Record the
@@ -593,21 +705,24 @@ fn chainload_efi(
         trust_log.record(
             TrustEvent::new("chainload_measurement_skipped")
                 .with_path(path)
-                .with_note("pcr=4 reason=no_tpm_or_tcg2_error"),
+                .with_note(&format!("pcr=4 reason={}", tpm.skip_reason())),
         );
     }
 
-    let image_handle = load_efi_image_from_buffer(current_image, &image_data, None)?;
+    let image_handle =
+        load_efi_image_from_buffer(current_image, &image_data, device_path.as_deref())?;
 
     // The binary passed firmware authentication (LoadImage above would have
     // failed otherwise). Record it for audit before handing off control.
-    trust_log.record(
-        TrustEvent::new("image_chainloaded")
-            .with_path(path)
-            .with_sha256(&pe_loader_pure::hex_encode_32(&sha256))
-            .with_verified_via(V_FIRMWARE_LOADIMAGE)
-            .with_status(Status::SUCCESS),
-    );
+    let mut chainloaded = TrustEvent::new("image_chainloaded")
+        .with_path(path)
+        .with_sha256(&pe_loader_pure::hex_encode_32(&sha256))
+        .with_verified_via(V_FIRMWARE_LOADIMAGE)
+        .with_status(Status::SUCCESS);
+    if let Some(guid) = partition {
+        chainloaded = chainloaded.with_note(&format!("partition={guid}"));
+    }
+    trust_log.record(chainloaded);
     // Gate the FAT flush on the conout_fat_coupling quirk like every other
     // pre-handoff flush: on ASUS G10AJ-class firmware an ungated write here can
     // hang the FAT driver during a chainload (a recovery/diagnostic path). The
@@ -620,7 +735,22 @@ fn chainload_efi(
     reconnect_console_drivers();
     log::info!("Starting chainloaded image...");
     crate::diag::flush(esp);
-    uefi::boot::start_image(image_handle)?;
+    // A UKI is a Linux boot and counts as one.
+    let handoff =
+        (!crate::uki::is_uki(&image_data)).then(|| crate::health::hand_off(previous_entry));
+    let second_shim =
+        secure::shim_lock_present() && crate::discovery_pure::is_shim(path, &image_data);
+    let _kept = second_shim
+        .then(security_override::release_shim_protocol)
+        .flatten();
+    let status = uefi::boot::start_image(image_handle);
+    if second_shim {
+        security_override::request_shim_retain_protocol();
+    }
+    if let Some(handoff) = handoff {
+        handoff.returned();
+    }
+    status?;
 
     // Child image returned — caller should re-enter the menu
     log::info!("Chainloaded image returned");
@@ -635,61 +765,156 @@ fn chainload_efi(
 fn boot_uki(
     current_image: Handle,
     esp: &mut Volume,
+    source: Option<&mut Volume>,
     path: &str,
-    options: &str,
+    selector: Option<u32>,
+    conf: Option<&ConfUki>,
+    edited_cmdline: Option<&str>,
     tpm: &TpmContext,
     policy: &Policy,
     trust_log: &mut TrustLog,
     quirks: crate::firmware_quirks::FirmwareQuirks,
     sb_state: SecureBootState,
 ) -> Result<Status> {
-    log::info!("Booting UKI: {path} with options: {options}");
-    let backend_tag = esp.backend_tag();
-    let image_data = esp.read_str(path)?;
+    // An unknown profile would start something other than what was asked for.
+    if let Some(why) = conf.and_then(|c| c.broken.as_deref()) {
+        log::error!("Not starting {path}: {why}");
+        trust_log.record(
+            TrustEvent::new("uki_entry_refused")
+                .with_path(path)
+                .with_note(why),
+        );
+        return Err(Status::NOT_FOUND.into());
+    }
+    let mut source = source;
+    let (backend_tag, image_data, volume) = match source.as_deref_mut() {
+        Some(volume) => (
+            volume.backend_tag(),
+            volume.read_str(path)?,
+            uki_extras::firmware_volume(volume),
+        ),
+        None => (esp.backend_tag(), esp.read_str(path)?, esp.fat_handle()),
+    };
+    let selector = conf.map_or(selector, |c| c.selector);
+    let given = conf.and_then(|c| c.options.as_deref());
+    // The menu offers no edit under Secure Boot, where the stub would ignore
+    // it; holding to that here too keeps the record from claiming otherwise.
+    let edited = edited_cmdline.filter(|_| sb_state == SecureBootState::Disabled);
+    // LamBoot passes the image nothing it has already: A stub given its own
+    // `.cmdline` back measures it into PCR 12, which systemd-boot's starts
+    // don't do.
+    let options = uki_load_options(selector, edited.or(given));
+    let origin = match (edited, given) {
+        (Some(_), _) => "edited_line",
+        (None, Some(_)) => "entry_options",
+        (None, None) => "profile_selector",
+    };
+    match options.as_deref() {
+        Some(options) => log::info!("Booting UKI: {path} with options: {options}"),
+        None => log::info!("Booting UKI: {path} with no options; its stub uses its .cmdline"),
+    }
 
     // Measure into TPM before any load decision — same PCR/semantics
     // whether we take the native or firmware path. SDS-4 §6.1 Step 11:
     // kernel_measured records the PCR 4 extend (or measurement_skipped if
     // no TPM, so the log stays honest).
     measure_kernel_logged(tpm, trust_log, &image_data, path);
-    // Step 12: a UKI's options are its own .cmdline section, and its stub
-    // measures what it uses: with Secure Boot on it ignores options passed in
-    // and the section is in its PCR 11 measurement, with it off it measures
-    // the options it's given into PCR 12 itself. Measuring them here too
-    // counted the command line twice, or recorded one the stub didn't use.
-    if !options.is_empty() {
-        trust_log.record(
-            TrustEvent::new("cmdline_measurement_skipped")
-                .with_path(path)
-                .with_note("pcr=12 reason=uki_stub_measures_its_cmdline"),
-        );
-    }
 
     // SDS-4 Step 10: verify + capture SHA-256 + verified_via.
-    let Ok(verified) = verify_kernel_bytes(&image_data, path, trust_log, esp, sb_state) else {
+    let verified = if shim_has_to_load(&image_data, policy.loader_native_pe, sb_state) {
+        record_shim_verifies_at_load(&image_data, path, trust_log);
+        None
+    } else if let Ok(verified) = verify_kernel_bytes(&image_data, path, trust_log, esp, sb_state) {
+        Some(verified)
+    } else {
         log::error!("UKI verification failed, returning to menu: {path}");
         return Err(Status::SECURITY_VIOLATION.into());
     };
 
-    match kernel_load_path(policy.loader_native_pe, verified.sb_state, trust_log, path) {
-        LoadPath::Native => native_load_and_start(
+    let holds: &mut Volume = match source {
+        Some(volume) => volume,
+        None => &mut *esp,
+    };
+    uki_extras::record_companions(holds, path, volume, trust_log);
+    // What `extra` names is handed to the stub until the image comes back.
+    let _extras = match conf {
+        Some(conf) => uki_extras::attach(
+            holds,
+            &conf.extra,
+            &image_data,
+            tpm,
+            sb_state,
+            path,
+            trust_log,
+        )
+        .map_err(|why| {
+            log::error!("Not starting {path}: {why}");
+            trust_log.record(
+                TrustEvent::new("uki_entry_refused")
+                    .with_path(path)
+                    .with_note(why),
+            );
+            Status::SECURITY_VIOLATION
+        })?,
+        None => uki_extras::EntryExtras::default(),
+    };
+
+    // Step 12: systemd-boot measures the options it passes, after it has
+    // measured the extra files, and the stub measures what it takes of them.
+    // Doing the same gives the same PCR 12 under either loader.
+    match options.as_deref() {
+        Some(options) => {
+            let measured = tpm.measure_cmdline(options);
+            let (event, note) = if measured {
+                (
+                    TrustEvent::new("cmdline_measured"),
+                    alloc::format!("pcr=12 source={origin}"),
+                )
+            } else {
+                (
+                    TrustEvent::new("cmdline_measurement_skipped"),
+                    alloc::format!("pcr=12 reason=no_tpm_or_tcg2_error source={origin}"),
+                )
+            };
+            trust_log.record(event.with_path(path).with_note(&note));
+        }
+        None => trust_log.record(
+            TrustEvent::new("cmdline_measurement_skipped")
+                .with_path(path)
+                .with_note("pcr=12 reason=nothing_passed source=uki_cmdline_section"),
+        ),
+    }
+    let options = options.as_deref().unwrap_or("");
+
+    let native = verified.filter(|v| {
+        matches!(
+            kernel_load_path(policy.loader_native_pe, v.sb_state, trust_log, path),
+            LoadPath::Native
+        )
+    });
+    match native {
+        Some(verified) => native_load_and_start(
             &verified,
             options,
             backend_tag,
             path,
-            current_image,
+            // A volume the stub can't read (no firmware file system on it)
+            // gives no file to look beside, and the ESP stays the device for
+            // the files in its `/loader`.
+            Some((volume.or_else(|| esp.fat_handle()), volume.map(|_| path))),
             trust_log,
             esp,
             quirks,
         )
         .and_then(image_returned),
-        LoadPath::Firmware => firmware_load_and_start(
+        None => firmware_load_and_start(
             current_image,
             &image_data,
             options,
             policy.loader_native_pe,
             trust_log,
             path,
+            device_path_on(volume, path).as_deref(),
             esp,
         ),
     }
@@ -716,13 +941,14 @@ fn boot_linux(
     extras: &mut [Volume],
     kernel_path: &str,
     initrd_paths: &[String],
-    options: &str,
+    root: EntryRoot<'_>,
     tpm: &TpmContext,
     policy: &Policy,
     trust_log: &mut TrustLog,
     quirks: crate::firmware_quirks::FirmwareQuirks,
     sb_state: SecureBootState,
 ) -> Result<Status> {
+    let options = root.options;
     crate::diag::append_fmt(
         esp,
         format_args!(
@@ -756,88 +982,47 @@ fn boot_linux(
     // covers the XBOOTLDR separate-/boot layout; the `\boot\` fallback
     // covers the single-root mis-prefixed case.
     crate::diag::append(esp, "BL5 check_esp_for_kernel\n");
-    let (kernel_bytes, backend_tag) = if let Some(resolved) =
-        crate::preflight::exists_with_boot_fallback(esp, kernel_path)
-    {
-        crate::diag::append_fmt(
-            esp,
-            format_args!("BL5_esp kernel_found_on_esp: {resolved}\n"),
-        );
-        let tag = esp.backend_tag();
+    let Some((volume_index, volume, resolved)) = locate(esp, extras, kernel_path, root) else {
+        crate::diag::append(esp, "BL5_err kernel_not_found\n");
         trust_log.record(
             TrustEvent::new("kernel_load_phase")
-                .with_path(&resolved)
-                .with_note(&alloc::format!(
-                    "phase=read_bytes_start volume_index=0 backend={tag}"
-                )),
+                .with_path(kernel_path)
+                .with_note("phase=resolve_failed"),
         );
-        crate::diag::append(esp, "BL6_esp before_esp_read\n");
-        let bytes = esp.read_str(&resolved)?;
-        crate::diag::append_fmt(
-            esp,
-            format_args!("BL7_esp after_esp_read size={}\n", bytes.len()),
-        );
-        trust_log.record(
-            TrustEvent::new("kernel_load_phase")
-                .with_path(&resolved)
-                .with_note(&alloc::format!(
-                    "phase=read_bytes_done size={}",
-                    bytes.len()
-                )),
-        );
-        (bytes, tag)
-    } else {
-        crate::diag::append(esp, "BL5_extras not_on_esp_scanning_extras\n");
-        let mut found: Option<(usize, String)> = None;
-        for (i, v) in extras.iter_mut().enumerate() {
-            if let Some(resolved) = crate::preflight::exists_with_boot_fallback(v, kernel_path) {
-                found = Some((i, resolved));
-                break;
-            }
+        if !quirks.conout_fat_coupling {
+            trust_log.flush(esp);
         }
-        crate::diag::append(esp, "BL5b after_extras_scan\n");
-        let Some((extra_idx, resolved)) = found else {
-            crate::diag::append(esp, "BL5_err kernel_not_found\n");
-            trust_log.record(
-                TrustEvent::new("kernel_load_phase")
-                    .with_path(kernel_path)
-                    .with_note("phase=resolve_failed"),
-            );
-            if !quirks.conout_fat_coupling {
-                trust_log.flush(esp);
-            }
-            return Err(Status::NOT_FOUND.into());
-        };
-        crate::diag::append_fmt(
-            esp,
-            format_args!("BL5c resolved extras[{extra_idx}]: {resolved}\n"),
-        );
-        let vol = &mut extras[extra_idx];
-        let tag = vol.backend_tag();
-        let volume_index = extra_idx + 1;
-        trust_log.record(
-            TrustEvent::new("kernel_load_phase")
-                .with_path(&resolved)
-                .with_note(&alloc::format!(
-                    "phase=read_bytes_start volume_index={volume_index} backend={tag}"
-                )),
-        );
-        crate::diag::append(esp, "BL6 before_extras_read\n");
-        let bytes = vol.read_str(&resolved)?;
-        crate::diag::append_fmt(
-            esp,
-            format_args!("BL7 after_extras_read size={}\n", bytes.len()),
-        );
-        trust_log.record(
-            TrustEvent::new("kernel_load_phase")
-                .with_path(&resolved)
-                .with_note(&alloc::format!(
-                    "phase=read_bytes_done size={}",
-                    bytes.len()
-                )),
-        );
-        (bytes, tag)
+        return Err(Status::NOT_FOUND.into());
     };
+    let backend_tag = volume.backend_tag();
+    let subvolume = volume
+        .subvolume_id()
+        .map_or_else(String::new, |id| alloc::format!(" subvolume={id}"));
+    trust_log.record(
+        TrustEvent::new("kernel_load_phase")
+            .with_path(&resolved)
+            .with_note(&alloc::format!(
+            "phase=read_bytes_start volume_index={volume_index} backend={backend_tag}{subvolume}"
+        )),
+    );
+    let kernel_bytes = volume.read_str(&resolved)?;
+    // The ESP is writable only once the view borrowed from it or beside it is
+    // dropped, so the breadcrumbs follow the read.
+    crate::diag::append_fmt(
+        esp,
+        format_args!(
+            "BL7 after_read volume={volume_index} size={}\n",
+            kernel_bytes.len()
+        ),
+    );
+    trust_log.record(
+        TrustEvent::new("kernel_load_phase")
+            .with_path(&resolved)
+            .with_note(&alloc::format!(
+                "phase=read_bytes_done size={}",
+                kernel_bytes.len()
+            )),
+    );
 
     crate::diag::append(esp, "BL8 bytes_acquired\n");
     trust_log.record(
@@ -862,8 +1047,14 @@ fn boot_linux(
     }
     crate::diag::append(esp, "BL12 before_verify_kernel_bytes\n");
 
-    let Ok(verified) = verify_kernel_bytes(&kernel_bytes, kernel_path, trust_log, esp, sb_state)
-    else {
+    let verified = if shim_has_to_load(&kernel_bytes, policy.loader_native_pe, sb_state) {
+        record_shim_verifies_at_load(&kernel_bytes, kernel_path, trust_log);
+        None
+    } else if let Ok(verified) =
+        verify_kernel_bytes(&kernel_bytes, kernel_path, trust_log, esp, sb_state)
+    {
+        Some(verified)
+    } else {
         crate::diag::append(esp, "BL13_err verify_failed\n");
         return Err(Status::SECURITY_VIOLATION.into());
     };
@@ -880,36 +1071,15 @@ fn boot_linux(
         let mut combined = Vec::new();
         for (idx, path) in initrd_paths.iter().enumerate() {
             crate::diag::append_fmt(esp, format_args!("BL14_initrd[{idx}] start: {path}\n"));
-            let data = if let Some(resolved) =
-                crate::preflight::exists_with_boot_fallback(esp, path)
-            {
-                crate::diag::append(esp, "BL14_initrd_on_esp\n");
-                esp.read_str(&resolved)?
-            } else {
-                crate::diag::append(esp, "BL14_initrd_scan_extras\n");
-                let mut found_idx: Option<(usize, String)> = None;
-                for (i, v) in extras.iter_mut().enumerate() {
-                    if let Some(resolved) = crate::preflight::exists_with_boot_fallback(v, path) {
-                        found_idx = Some((i, resolved));
-                        break;
-                    }
-                }
-                if let Some((i, resolved)) = found_idx {
-                    crate::diag::append_fmt(
-                        esp,
-                        format_args!("BL14_initrd_extras[{i}]: {resolved} before_read\n"),
-                    );
-                    let d = extras[i].read_str(&resolved)?;
-                    crate::diag::append_fmt(
-                        esp,
-                        format_args!("BL14_initrd_after_read size={}\n", d.len()),
-                    );
-                    d
-                } else {
-                    crate::diag::append_fmt(esp, format_args!("BL14_initrd_NOT_FOUND: {path}\n"));
-                    continue;
-                }
+            let Some((volume_index, volume, resolved)) = locate(esp, extras, path, root) else {
+                crate::diag::append_fmt(esp, format_args!("BL14_initrd_NOT_FOUND: {path}\n"));
+                continue;
             };
+            let data = volume.read_str(&resolved)?;
+            crate::diag::append_fmt(
+                esp,
+                format_args!("BL14_initrd_volume[{volume_index}]: {resolved}\n"),
+            );
             crate::diag::append_fmt(
                 esp,
                 format_args!("BL14_initrd[{idx}] {} bytes\n", data.len()),
@@ -932,76 +1102,87 @@ fn boot_linux(
     };
 
     crate::diag::append(esp, "BL17 before_choose_load_path\n");
-    let path = kernel_load_path(
-        policy.loader_native_pe,
-        verified.sb_state,
-        trust_log,
-        kernel_path,
-    );
-    crate::diag::append_fmt(esp, format_args!("BL18 load_path={path:?}\n"));
-    match path {
-        LoadPath::Native => {
-            crate::diag::append(esp, "BL19 calling_native_load_and_start\n");
-            match native_load_and_start(
-                &verified,
-                options,
-                backend_tag,
-                kernel_path,
-                current_image,
-                trust_log,
-                esp,
-                quirks,
-            ) {
-                Err(_) => {
-                    // Defense-in-depth (v0.16.1): a native-PE parse/load failure
-                    // on a Linux kernel must NOT be terminal. The native loader
-                    // is preferred (it honors the SB-bypass intent and measured
-                    // boot), but a parser regression or an exotic header should
-                    // degrade to firmware BS->LoadImage — which loads the EFI
-                    // stub correctly — rather than leaving the system unbootable.
-                    // The ISO path already had this fallback; extending it here
-                    // is what would have turned the goblin-0.9.3 regression that
-                    // powered archie off into a (logged) firmware-path boot.
-                    // firmware_load_and_start carries the SecurityOverride guard,
-                    // so this is safe under SB+MOK as well as SB-off.
-                    crate::diag::append(esp, "BL19b native_failed_fallback_firmware\n");
-                    log::warn!(
-                        "native PE load failed for {kernel_path} — falling back to firmware LoadImage"
-                    );
-                    trust_log.record(
-                        TrustEvent::new("kernel_native_load_fallback")
-                            .with_path(kernel_path)
-                            .with_note("reason=native_pe_load_error route=firmware"),
-                    );
-                    firmware_load_and_start(
-                        current_image,
-                        &kernel_bytes,
-                        options,
-                        policy.loader_native_pe,
-                        trust_log,
-                        kernel_path,
-                        esp,
-                    )
-                }
-                Ok(status) => image_returned(status),
+    let native = verified.filter(|v| {
+        matches!(
+            kernel_load_path(policy.loader_native_pe, v.sb_state, trust_log, kernel_path,),
+            LoadPath::Native
+        )
+    });
+    crate::diag::append_fmt(esp, format_args!("BL18 native={}\n", native.is_some()));
+    if let Some(verified) = native {
+        crate::diag::append(esp, "BL19 calling_native_load_and_start\n");
+        match native_load_and_start(
+            &verified,
+            options,
+            backend_tag,
+            kernel_path,
+            None,
+            trust_log,
+            esp,
+            quirks,
+        ) {
+            Err(_) => {
+                // Defense-in-depth (v0.16.1): a native-PE parse/load failure
+                // on a Linux kernel must NOT be terminal. The native loader
+                // is preferred (it honors the SB-bypass intent and measured
+                // boot), but a parser regression or an exotic header should
+                // degrade to firmware BS->LoadImage — which loads the EFI
+                // stub correctly — rather than leaving the system unbootable.
+                // The ISO path already had this fallback; extending it here
+                // is what would have turned the goblin-0.9.3 regression that
+                // powered archie off into a (logged) firmware-path boot.
+                // firmware_load_and_start carries the SecurityOverride guard,
+                // so this is safe under SB+MOK as well as SB-off.
+                crate::diag::append(esp, "BL19b native_failed_fallback_firmware\n");
+                log::warn!(
+                    "native PE load failed for {kernel_path} — falling back to firmware LoadImage"
+                );
+                trust_log.record(
+                    TrustEvent::new("kernel_native_load_fallback")
+                        .with_path(kernel_path)
+                        .with_note("reason=native_pe_load_error route=firmware"),
+                );
+                firmware_load_and_start(
+                    current_image,
+                    &kernel_bytes,
+                    options,
+                    policy.loader_native_pe,
+                    trust_log,
+                    kernel_path,
+                    None,
+                    esp,
+                )
             }
+            Ok(status) => image_returned(status),
         }
-        LoadPath::Firmware => {
-            crate::diag::append(esp, "BL19 calling_firmware_load_and_start\n");
-            firmware_load_and_start(
-                current_image,
-                &kernel_bytes,
-                options,
-                policy.loader_native_pe,
-                trust_log,
-                kernel_path,
-                esp,
-            )
-        }
+    } else {
+        crate::diag::append(esp, "BL19 calling_firmware_load_and_start\n");
+        firmware_load_and_start(
+            current_image,
+            &kernel_bytes,
+            options,
+            policy.loader_native_pe,
+            trust_log,
+            kernel_path,
+            None,
+            esp,
+        )
     }
 }
 
+/// The full device path `LoadImage` gets for a file on the volume `volume`.
+/// `None` when it can't be built, which is no worse than not starting the image.
+fn device_path_on(volume: Option<Handle>, path: &str) -> Option<Box<DevicePath>> {
+    let volume = uefi::boot::open_protocol_exclusive::<DevicePath>(volume?).ok()?;
+    let full = crate::image_path_pure::full_device_path(volume.as_bytes(), path)?;
+    Some(<&DevicePath>::try_from(full.as_slice()).ok()?.to_boxed())
+}
+
 /// Load an EFI image from an in-memory buffer.
+///
+/// Given `device_path`, the firmware sets the image's `DeviceHandle` and
+/// `FilePath` from it, and still loads and authenticates the buffer, so what
+/// was measured is what runs.
 ///
 /// Under shim < v16, firmware's native `BS->LoadImage` rejects MOK-signed
 /// images (including UKIs signed by distro keys enrolled only in MOK, and
@@ -1013,7 +1194,7 @@ fn boot_linux(
 fn load_efi_image_from_buffer(
     parent_image: Handle,
     image_data: &[u8],
-    _file_path: Option<&str>,
+    device_path: Option<&DevicePath>,
 ) -> Result<Handle> {
     log::info!("Loading image from memory: {} bytes", image_data.len());
 
@@ -1023,7 +1204,7 @@ fn load_efi_image_from_buffer(
         parent_image,
         LoadImageSource::FromBuffer {
             buffer: image_data,
-            file_path: None,
+            file_path: device_path,
         },
     )?;
 
@@ -1145,6 +1326,39 @@ fn kernel_load_path(
     choose_load_path(mode, sb_state)
 }
 
+/// Whether shim itself has to load this image: a Unified Kernel Image, under a
+/// shim that has a loader (16 and later).
+///
+/// That shim remembers the sections of an image it loads, and so lets the stub
+/// start the kernel inside without another check. Of an image it only verified
+/// for us it remembers nothing: It refused a kernel that has no signature of
+/// its own, though the image around it is signed, and measured one that has.
+/// `native_pe = "always"` keeps LamBoot's loader.
+fn shim_has_to_load(bytes: &[u8], mode: LoaderNativePeMode, sb_state: SecureBootState) -> bool {
+    crate::uki::section_bytes(bytes, b".linux").is_some() && shim_loads_ukis(mode, sb_state)
+}
+
+fn shim_loads_ukis(mode: LoaderNativePeMode, sb_state: SecureBootState) -> bool {
+    sb_state == SecureBootState::ActiveWithShim
+        && mode != LoaderNativePeMode::Always
+        && secure::shim_loads_images()
+}
+
+/// The record in place of `verify_kernel_bytes`, for an image shim verifies as
+/// it loads it. Asking it here as well would measure the image once more.
+fn record_shim_verifies_at_load(bytes: &[u8], path_for_log: &str, trust_log: &mut TrustLog) {
+    trust_log.record(
+        TrustEvent::new("image_verified")
+            .with_path(path_for_log)
+            .with_sha256(&pe_loader_pure::hex_encode_32(&pe_loader_pure::sha256_of(
+                bytes,
+            )))
+            .with_verified_via(V_SHIM_MOK)
+            .with_status_text("DEFERRED")
+            .with_note("shim verifies it as it loads it"),
+    );
+}
+
 /// The load route a *kernel* boot would take under this policy + posture,
 /// reported as "does it go through firmware `BS->LoadImage`?". The summary
 /// `boot.json` is written pre-handoff (`report.rs`), so its `loader` field must
@@ -1155,8 +1369,10 @@ fn kernel_load_path(
 pub(crate) fn predicted_route_is_firmware(
     mode: LoaderNativePeMode,
     sb_state: SecureBootState,
+    is_uki: bool,
 ) -> bool {
     matches!(choose_load_path(mode, sb_state), LoadPath::Firmware)
+        || (is_uki && shim_loads_ukis(mode, sb_state))
 }
 
 /// SDS-4 Step 10 — the single load-bearing kernel-verification call.
@@ -1268,7 +1484,9 @@ fn native_load_and_start(
     options: &str,
     backend_tag: &'static str,
     path_for_log: &str,
-    _current_image: Handle,
+    // The device, and the file on it, the image is told it came from. `None`
+    // leaves LamBoot's own.
+    origin: Option<(Option<Handle>, Option<&str>)>,
     trust_log: &mut TrustLog,
     esp_for_flush: &mut Volume,
     quirks: crate::firmware_quirks::FirmwareQuirks,
@@ -1291,7 +1509,11 @@ fn native_load_and_start(
 
     crate::diag::append(esp_for_flush, "N3 before_pe_loader_load_pe\n");
     let loaded = match pe_loader::load_pe(bytes, options_box, backend_tag, Some(esp_for_flush)) {
-        Ok(l) => {
+        Ok(mut l) => {
+            if let Some((Some(device), file)) = origin {
+                let file = file.and_then(crate::image_path_pure::file_device_path);
+                l.set_origin(device, file.map(Vec::into_boxed_slice));
+            }
             crate::diag::append(esp_for_flush, "N4 after_pe_loader_load_pe_ok\n");
             l
         }
@@ -1405,6 +1627,10 @@ fn image_returned(status: Status) -> Result<Status> {
 /// The trust log is flushed BEFORE `start_image` so events persist when
 /// the kernel ExitBootServices-es. Without this flush, the events above
 /// were lost in memory and never reached `\loader\boot-trust.log`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestration; the same inputs as the native path"
+)]
 fn firmware_load_and_start(
     current_image: Handle,
     bytes: &[u8],
@@ -1412,6 +1638,7 @@ fn firmware_load_and_start(
     mode: LoaderNativePeMode,
     trust_log: &mut TrustLog,
     path_for_log: &str,
+    device_path: Option<&DevicePath>,
     esp_for_flush: &mut Volume,
 ) -> Result<Status> {
     log::info!(
@@ -1430,7 +1657,7 @@ fn firmware_load_and_start(
             )),
     );
 
-    let image_handle = load_efi_image_from_buffer(current_image, bytes, Some(path_for_log))?;
+    let image_handle = load_efi_image_from_buffer(current_image, bytes, device_path)?;
 
     if !options.is_empty() {
         set_load_options(image_handle, options)?;
@@ -1465,4 +1692,5 @@ fn reconnect_console_drivers() {
     {
         let _ = uefi::boot::connect_controller(gop_handle, &[], None, true);
     }
+    crate::native_mode::restore();
 }

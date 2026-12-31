@@ -40,12 +40,12 @@ mkdir -p "$OUTPUT_DIR"
 
 # Python tools can't be sourced as bash. They emit the identical intermediate
 # envelope (TOOL_NAME=…/---REGISTRY-BEGIN---/0x1F records/---REGISTRY-END---) via
-# their --dump-registry flag (lamboot_toolkit.registry.dump), so the parser below
-# is language-agnostic — only the extraction differs.
+# --dump-registry=records (the bare flag prints JSON now, and the envelope in older
+# tools), so the parser below is language-agnostic — only the extraction differs.
 TOOL_SHEBANG="$(head -1 "$TOOL")"
 
 if [[ "$TOOL_SHEBANG" == *python* ]]; then
-    dump=$("$TOOL" --dump-registry 2>/dev/null)
+    dump=$("$TOOL" --dump-registry=records 2>/dev/null); [[ "$dump" == TOOL_NAME=* ]] || dump=$("$TOOL" --dump-registry 2>/dev/null)
 else
 
 # Extract via source in a subshell where we neuter `main`
@@ -113,14 +113,17 @@ groff_escape() {
 
 # ── Emit groff header ───────────────────────────────────────────────────
 
-today=$(date +%Y-%m-%d)
+# SOURCE_DATE_EPOCH, when set, pins both dates so a package build is
+# reproducible (https://reproducible-builds.org/specs/source-date-epoch/).
+built_at="${SOURCE_DATE_EPOCH:-$(date +%s)}"
+today=$(date --utc --date="@${built_at}" +%Y-%m-%d)
 
 exec > "$OUTPUT_FILE"
 
 cat <<EOF
 .\" ${tool_name}(1) — auto-generated from help registry
 .\" Source: ${TOOL}
-.\" Generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+.\" Generated: $(date --utc --date="@${built_at}" +%Y-%m-%dT%H:%M:%SZ)
 .\" DO NOT EDIT — regenerate via \`make man\` or \`scripts/registry-to-man\`.
 .TH "$(printf '%s' "$tool_name" | tr '[:lower:]' '[:upper:]')" "1" "${today}" "${tool_name} ${tool_version}" "lamboot-tools"
 .SH NAME

@@ -11,6 +11,7 @@ cargo-about (configured by about.toml) resolves the licences and finds each
 crate's licence text, offline so the output depends on Cargo.lock alone. This
 script groups identical texts, leaves out our own workspace crates, and appends
 NOTICE files, which cargo-about doesn't collect.
+It ends with the notice for the Terminus bitmap fonts, which come from no crate.
 
     tools/gen-third-party-notices.py           rewrite THIRD_PARTY_NOTICES.md
     tools/gen-third-party-notices.py --check   exit 1 if the file is stale
@@ -24,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "THIRD_PARTY_NOTICES.md"
+FONT_LICENSE = ROOT / "lamboot-core" / "src" / "font_terminus.LICENSE"
 
 HEADER = """\
 # Third-party notices
@@ -31,7 +33,8 @@ HEADER = """\
 LamBoot's own code is licensed MIT OR Apache-2.0 (see LICENSE-MIT and
 LICENSE-APACHE). The LamBoot EFI binaries (lambootx64.efi, lambootaa64.efi and
 the diagnostic modules) also contain the third-party Rust crates listed below,
-each under the licence shown with it. The source of every crate is available
+each under the licence shown with it, and two third-party bitmap fonts described
+at the end under Font data. The source of every crate is available
 from crates.io at the address given next to it, which is also where to get the
 source of the MPL-2.0 code.
 
@@ -55,6 +58,21 @@ def notice_files(manifest_path):
                   if p.is_file() and p.name.upper().startswith("NOTICE"))
 
 
+def without_layout(text):
+    """The text with spaces at line ends and repeated blank lines taken out.
+
+    A crate can hold two copies of its licence that differ only in those, and
+    cargo-about takes the one the file system lists first. So the same lock file
+    gave another result on another machine.
+    """
+    lines = []
+    for line in text.strip().splitlines():
+        line = line.rstrip()
+        if line or (lines and lines[-1]):
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def render():
     about = run_json(["cargo", "about", "generate", "--workspace", "--locked",
                       "--offline", "--format", "json"])
@@ -74,7 +92,7 @@ def render():
                         if u["crate"]["name"] not in ours})
         if not users:
             continue
-        key = (lic["id"], lic["text"].strip())
+        key = (lic["id"], without_layout(lic["text"]))
         texts.setdefault(key, (lic["name"], set()))[1].update(users)
 
     lines = [HEADER, "## Crates", ""]
@@ -86,7 +104,7 @@ def render():
 
     lines += ["## Licence texts", ""]
     for (spdx, text), (name, users) in sorted(
-            texts.items(), key=lambda kv: (kv[0][0], sorted(kv[1][1]))):
+            texts.items(), key=lambda kv: (kv[0][0], sorted(kv[1][1]), kv[0][1])):
         used = ", ".join(f"{n} {v}" for n, v in sorted(users))
         lines += ["---", "", f"### {name} ({spdx})", "", f"Used by: {used}", "",
                   "```", text, "```", ""]
@@ -98,6 +116,12 @@ def render():
         for pkg, path in notices:
             lines += ["---", "", f"### {pkg['name']} {pkg['version']}: {path.name}",
                       "", "```", path.read_text(encoding="utf-8").strip(), "```", ""]
+
+    lines += ["## Font data", "",
+              "The boot menu draws its text with two Terminus Bold bitmap fonts, compiled",
+              "into the EFI binaries from lamboot-core/src/font_terminus_16.raw and",
+              "font_terminus_32.raw. They are under the SIL Open Font License 1.1.", "",
+              "```", FONT_LICENSE.read_text(encoding="utf-8").strip(), "```", ""]
 
     return "\n".join(lines).rstrip("\n") + "\n"
 

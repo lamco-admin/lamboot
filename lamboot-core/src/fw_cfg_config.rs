@@ -120,8 +120,8 @@ mod tests {
     const SAMPLE: &str = r#"{
   "schema_version": "v1",
   "vmid": "364",
-  "hostname": "pve2",
-  "fleet_id": "lamco-pve2",
+  "hostname": "pve-node1",
+  "fleet_id": "prod-cluster",
   "role": "lamboot-archinstall-target",
   "written_by": "lamboot-hookscript 0.8.4",
   "written_at": "2026-05-29T01:12:12Z",
@@ -131,10 +131,10 @@ mod tests {
     #[test]
     fn parses_full_v1_blob() {
         let cfg = FwCfgConfig::parse(SAMPLE);
-        assert_eq!(cfg.fleet_id.as_deref(), Some("lamco-pve2"));
+        assert_eq!(cfg.fleet_id.as_deref(), Some("prod-cluster"));
         assert_eq!(cfg.vmid.as_deref(), Some("364"));
         assert_eq!(cfg.role.as_deref(), Some("lamboot-archinstall-target"));
-        assert_eq!(cfg.host_node.as_deref(), Some("pve2"));
+        assert_eq!(cfg.host_node.as_deref(), Some("pve-node1"));
     }
 
     #[test]

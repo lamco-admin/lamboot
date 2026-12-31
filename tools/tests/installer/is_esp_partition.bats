@@ -61,7 +61,7 @@ setup() {
     [ "$status" -eq 0 ]
 }
 
-@test "sec: 0xef00 (byte 0xef plus extra) rejected — '^0xef\$' is anchored" {
+@test "sec: 0xef00 (byte 0xef plus extra) rejected, because '^0xef\$' is anchored" {
     export MOCK_PARTTYPE="0xef00"
     lb is_esp_partition /boot/efi
     [ "$status" -ne 0 ]
@@ -176,9 +176,16 @@ vesetup() {
     [ "$status" -ne 0 ]
 }
 
-@test "sec: a real ESP with too little space and no --force is rejected" {
+@test "flex: a real ESP with little free space is still a valid ESP (room is checked against the files, in preflight_esp_space)" {
     vesetup
     export ESP_RC=0 OPT_FORCE=0 MOCK_DF=$'Avail\n1500'
+    lb validate_esp /boot/efi
+    [ "$status" -eq 0 ]
+}
+
+@test "sec: little free space never excuses the type gate" {
+    vesetup
+    export ESP_RC=1 OPT_FORCE=1 MOCK_DF=$'Avail\n1500'
     lb validate_esp /boot/efi
     [ "$status" -ne 0 ]
 }

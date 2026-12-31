@@ -10,8 +10,12 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.17.1"
+version = "0.18.0"
 authors = ["Greg Lamberson <greg@lamco.io>", "Lamco Development <office@lamco.io>"]
+# Stays 2021 on purpose. A trial move to 2024 compiled with one pattern fix
+# (a `ref` binding in discovery.rs), but it also turns on let-chain lints at
+# about 40 sites, changes rustfmt output in about 60 places, and changes
+# temporary drop order in ways only a QEMU boot of the result would show.
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Memory-safe UEFI bootloader for Linux, written in Rust. Native PE loader, native ext4 read backend, BLS multi-FS discovery, structured trust-evidence log."

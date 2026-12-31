@@ -1,7 +1,7 @@
 # LamBoot Diagnostic Modules
 
-**Version:** 0.16.5
-**Updated:** 2026-06-08
+**Version:** 0.18.0
+**Updated:** 2026-12-30
 
 ---
 
@@ -172,7 +172,7 @@ name = "Diagnostic Shell"
 name = "PCI Device Inventory"
 ```
 
-Without a manifest, modules appear as "Tool: _filename_" in the menu. The section ID must match the `.efi` filename without extension.
+Without a manifest, a module appears in the menu under its file name. The section ID must match the `.efi` filename without extension.
 
 ---
 

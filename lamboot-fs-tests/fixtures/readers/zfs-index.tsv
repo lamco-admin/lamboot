@@ -1,0 +1,6 @@
+# name	pool	dataset	expect	members (image stems)
+single_gzip	lamzt_single_gzip	lamzt_single_gzip/BOOT/test	read	single_gzip.0
+mirror_lz4	lamzt_mirror_lz4	lamzt_mirror_lz4/BOOT/test	read	mirror_lz4.0,mirror_lz4.1
+proxmox_rpool	lamzi_pve	ROOT/pve-1/boot	read	proxmox_rpool.0
+encrypted_sibling	lamzi_enc	boot	read	encrypted_sibling.0
+refuse_stripe	lamzi_stripe	boot	refuse:topo_multi_toplevel	refuse_stripe.0,refuse_stripe.1
