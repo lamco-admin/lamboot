@@ -105,10 +105,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install what the suites use
         # Each of these is something a test would otherwise skip without:
-        # systemd-analyze, bwrap, virt-fw-vars, openssl.
+        # systemd-analyze, bwrap, virt-fw-vars, openssl, qemu-img.
         run: >-
           sudo apt-get update && sudo apt-get install -y bats python3 perl openssl git
-          systemd bubblewrap python3-virt-firmware
+          systemd bubblewrap python3-virt-firmware qemu-utils
       - name: Run the suites, and fail on any skipped test
         run: |
           set -o pipefail
