@@ -151,6 +151,7 @@ hook_with() {
 }
 
 @test "every package's hook has the guard, and the source package's asks for no signed loader" {
+    [ -d "${REPO}/packaging" ] || skip "the package recipes aren't in the published tree"
     cmp "${REPO}/packaging/aur/lamboot-bin/95-lamboot.hook" "${REPO}/pacman-hooks/95-lamboot.hook"
     HOOK_FILE=packaging/aur/lamboot/95-lamboot.hook
     hook_with 0.18.0 'LAMBOOT_VERSION="0.16.1"'

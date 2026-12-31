@@ -98,6 +98,7 @@ setup() {
 }
 
 @test "flex: the pacman hook turns exit 3 into success and passes the other codes on" {
+    [ -d "${BATS_TEST_DIRNAME}/../../../packaging" ] || skip "the package recipes aren't in the published tree"
     for hook in pacman-hooks/95-lamboot.hook packaging/aur/lamboot-bin/95-lamboot.hook; do
         cmd=$(grep '^Exec = ' "${BATS_TEST_DIRNAME}/../../../${hook}")
         cmd=${cmd#Exec = }

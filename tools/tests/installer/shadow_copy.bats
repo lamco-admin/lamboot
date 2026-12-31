@@ -62,6 +62,7 @@ package_warning() {  # SCRIPT
 }
 
 @test "flex: each package's post-install step warns about an old copy in /usr/local" {
+    [ -d "${REPO}/packaging" ] || skip "the package recipes aren't in the published tree"
     old_copy "${ROOT}/usr/local/sbin/lamboot-install" 0.8.4
     for f in packaging/deb/debian/postinst packaging/debian-main/debian/postinst \
              packaging/aur/lamboot-bin/lamboot-bin.install packaging/aur/lamboot/lamboot.install; do
@@ -77,6 +78,7 @@ package_warning() {  # SCRIPT
 }
 
 @test "sec: the package warning names a file by its content, and says nothing when there's none" {
+    [ -d "${REPO}/packaging" ] || skip "the package recipes aren't in the published tree"
     for f in packaging/deb/debian/postinst packaging/debian-main/debian/postinst \
              packaging/aur/lamboot-bin/lamboot-bin.install packaging/aur/lamboot/lamboot.install; do
         package_warning "$f"
@@ -89,6 +91,7 @@ package_warning() {  # SCRIPT
 }
 
 @test "flex: one old copy under two names is named once, with the command that removes it" {
+    [ -d "${REPO}/packaging" ] || skip "the package recipes aren't in the published tree"
     rm -rf "${ROOT}/usr/local/sbin"
     old_copy "${ROOT}/usr/local/bin/lamboot-install" 0.8.4
     ln -s bin "${ROOT}/usr/local/sbin"

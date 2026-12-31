@@ -131,6 +131,7 @@ def test_extractor_ignores_comments_and_test_modules():
 # --- the spec's event table agrees with the list ------------------------------
 
 SPEC = REPO / "docs" / "specs" / "SPEC-NATIVE-TRUST-CHAIN.md"
+needs_spec = pytest.mark.skipif(not SPEC.is_file(), reason="the spec isn't in the published tree")
 
 
 def _spec_table() -> "dict[str, str]":
@@ -149,6 +150,7 @@ def _spec_table() -> "dict[str, str]":
     return rows
 
 
+@needs_spec
 def test_the_spec_table_has_a_status_for_every_event():
     rows = _spec_table()
     assert rows, "no events found in SPEC-NATIVE-TRUST-CHAIN.md section 6.1"
@@ -156,6 +158,7 @@ def test_the_spec_table_has_a_status_for_every_event():
         assert status, f"{name} has no Status cell"
 
 
+@needs_spec
 def test_the_spec_status_column_matches_the_generated_list():
     ev = _committed()["events"]
     emitted, reserved, aliases = set(ev["emitted"]), {r["name"] for r in ev["reserved_by_spec"]}, ev["aliases"]
@@ -170,6 +173,7 @@ def test_the_spec_status_column_matches_the_generated_list():
             raise AssertionError(f"{name} is in the spec table and in none of the lists")
 
 
+@needs_spec
 def test_the_spec_names_the_alias_rule_and_the_generated_list():
     text = SPEC.read_text(encoding="utf-8")
     assert "trust_events.json" in text

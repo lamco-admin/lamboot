@@ -8,6 +8,8 @@ load monitor_helper
 UNITS="${BATS_TEST_DIRNAME}/../../../dist/systemd"
 
 setup() {
+    # The units ship with lamboot-tools; LamBoot's published source has none.
+    [ -f "$UNITS/lamboot-monitor.service" ] || skip "the units aren't in the published tree"
     command -v systemd-analyze >/dev/null || skip "systemd-analyze not installed"
     SCRATCH="${BATS_TEST_TMPDIR}/units"
     mkdir -p "$SCRATCH"
