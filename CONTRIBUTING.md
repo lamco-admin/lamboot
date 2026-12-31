@@ -132,7 +132,7 @@ refactor: extract BLS parser to separate crate
 LamBoot follows a release-anchored issue lifecycle:
 
 - **Open**: an issue stays open while the work it describes is incomplete or unshipped to users.
-- **Closed on release, not on commit**: a fix merged to `main` does not close its issue. The issue closes when a release that contains the fix is published. This keeps the issue tracker honest about what users actually have access to.
+- **Closed on release, not on commit**: a fix merged to `main` does not close its issue. The issue closes when a release that contains the fix is published. This way the issue tracker shows what users actually have access to.
 
 If you're a contributor sending a PR, you do not need to close the linked issue. Reference it with `Refs #N` (rather than `Closes #N`) and let the maintainers close it as part of a release cycle. Using `Closes #N` is fine if the change ships imminently; just be aware the maintainers may reopen it briefly if the release is delayed.
 

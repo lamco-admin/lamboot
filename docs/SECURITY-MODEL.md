@@ -4,7 +4,7 @@
 **Version:** 0.18.0
 **Last updated:** 2026-12-30
 
-This document is LamBoot's honest, plain-language statement of what its security features protect against and what they don't. We write it this way because most bootloaders don't — and we think the Linux boot security ecosystem has accumulated enough unstated gaps that users deserve a clear map.
+This document says in plain language what LamBoot's security features protect against and what they don't. Most bootloaders don't have such a document, and we think the Linux boot security ecosystem has accumulated enough unstated gaps that users deserve a clear map.
 
 ## The native boot path (shipped since v0.9.0)
 
@@ -30,8 +30,8 @@ mismatch LamBoot records `image_load_failed` and returns to the menu
 without running the image). An auditor reading the trust log can confirm the kernel
 byte stream that was verified is the byte stream that ran.
 
-The §3 honest-gaps below are ecosystem limitations that still apply —
-they are not LamBoot-specific and LamBoot cannot close them alone. What
+The gaps in section 3 below are ecosystem limitations that still apply:
+They are not LamBoot-specific and LamBoot cannot close them alone. What
 LamBoot does provide is that its own contribution to the chain is now
 auditable end-to-end.
 
@@ -59,7 +59,7 @@ filesystem the native readers don't cover. This removes those binaries (which
 cannot be Microsoft-signed and trip shim 15.8's `ShimLock` uninstall) from the
 default trust chain and replaces them with auditable Rust we ship and control.
 
-Two honest qualifiers belong here. First, the **media mounts are read-only but
+Two limits belong here. First, the **media mounts are read-only but
 currently unverified** — the media stack mounts EROFS/ISO 9660/SquashFS/cramfs/
 romfs/UDF read-only, but there is no integrity or trust-root verification of
 media *content* yet; a Merkle trust-root path is later work. Second, the opt-in
@@ -104,7 +104,7 @@ These gaps are inherited from the Linux SB ecosystem. LamBoot doesn't close them
 
 On traditional BLS deployments where the BLS config points to `/boot/vmlinuz-X.Y` on a root partition, an attacker with offline disk access can swap the kernel. On the native path, LamBoot reads the kernel bytes via its own filesystem backend and runs `ShimLock::Verify` on them before loading — the verdict is recorded as `image_verified` with the bytes' SHA-256, and `image_loaded_native` carries the same digest. A swap is therefore detectable in the trust log. But ShimLock has documented issues with some Canonical-signed Ubuntu kernels (PE-gap handling differences), and even when it accepts them, SBAT revocation isn't enforceable because Linux kernels don't carry `.sbat` sections.
 
-GRUB "solves" this by skipping kernel verification entirely. LamBoot doesn't silently skip — it attempts verification and surfaces the outcome in the trust log. In practice this means a Canonical-signed Ubuntu kernel may fail to verify under LamBoot where GRUB would silently load it. We think the honest, recorded outcome is better than silent acceptance, but we acknowledge the UX friction.
+GRUB "solves" this by skipping kernel verification entirely. LamBoot doesn't silently skip — it attempts verification and surfaces the outcome in the trust log. In practice this means a Canonical-signed Ubuntu kernel may fail to verify under LamBoot where GRUB would silently load it. We think a recorded outcome is better than silent acceptance, but we acknowledge the UX friction.
 
 **Mitigation path**: use UKIs (full signature coverage) or Config 4 with your distro's CA added to your custom OVMF VARS.
 
@@ -244,4 +244,4 @@ For issues in the underlying ecosystem (shim, GRUB, kernel, firmware), please re
 1. **Prefer UKIs when available.** They close more gaps than any other boot artifact shape.
 2. **Use Config 4 (custom OVMF VARS) on Proxmox fleets** where you control the hypervisor. It's the cleanest LamBoot deployment.
 3. **Read `\loader\boot-trust.log` post-boot.** It tells you what actually got trusted. Nothing else surfaces this.
-4. **Report gaps.** We publish this model as honestly as we can; if something's inaccurate or missing, tell us.
+4. **Report gaps.** If something in this model is inaccurate or missing, tell us.

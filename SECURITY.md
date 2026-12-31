@@ -49,4 +49,4 @@ If the db signing key is compromised, expect an emergency release signed with a 
 
 ## What LamBoot does differently
 
-LamBoot is written in Rust with `unsafe` encapsulated in audited primitives. We maintain a trust-evidence log (`\loader\boot-trust.log`) that records every image-authentication decision; we know of no other Linux bootloader that writes a per-image authentication record. See the [threat model](https://lamco.ai/products/lamboot/docs/threat-model/) for the full threat model and our honest statement of what we defend against vs. what remains in the broader ecosystem.
+LamBoot is written in Rust with `unsafe` encapsulated in audited primitives. We maintain a trust-evidence log (`\loader\boot-trust.log`) that records every image-authentication decision; we know of no other Linux bootloader that writes a per-image authentication record. See the [threat model](https://lamco.ai/products/lamboot/docs/threat-model/) for the full threat model: What LamBoot defends against, and what remains in the broader ecosystem.

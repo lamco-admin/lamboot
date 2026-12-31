@@ -157,6 +157,6 @@ Debian/Ubuntu also get kernel hooks automatically via `lamboot-install`:
 - [**README.md**](README.md) — feature overview
 - [**docs/USER-GUIDE.md**](docs/USER-GUIDE.md) — full user documentation
 - [**docs/SECURE-BOOT-DEPLOYMENT.md**](docs/SECURE-BOOT-DEPLOYMENT.md) — four Secure Boot configurations
-- [**docs/SECURITY-MODEL.md**](docs/SECURITY-MODEL.md) — honest threat model
+- [**docs/SECURITY-MODEL.md**](docs/SECURITY-MODEL.md): threat model
 - [**docs/PROXMOX-GUIDE.md**](docs/PROXMOX-GUIDE.md) — VM fleet deployment
 - [**docs/TROUBLESHOOTING-GUIDE.md**](docs/TROUBLESHOOTING-GUIDE.md) — common issues

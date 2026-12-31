@@ -4,7 +4,7 @@
 **Updated:** 2026-12-30
 
 > See also:
-> - [`SECURITY-MODEL.md`](SECURITY-MODEL.md) — honest threat model (what LamBoot defends vs. what it doesn't)
+> - [`SECURITY-MODEL.md`](SECURITY-MODEL.md): threat model (what LamBoot defends against and what it doesn't)
 > - [`SECURE-BOOT-DEPLOYMENT.md`](SECURE-BOOT-DEPLOYMENT.md) — four Secure Boot deployment configurations
 > - [`KEY-GENERATION.md`](KEY-GENERATION.md) — production PK/KEK/db key hierarchy
 > - [`MOK-ENROLLMENT-GUIDE.md`](MOK-ENROLLMENT-GUIDE.md) — MokManager walkthrough
