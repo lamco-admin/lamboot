@@ -57,15 +57,23 @@ sudo pacman-key --lsign-key 17B95B68A50CD3A7
 sudo pacman -Sy lamboot-bin
 ```
 
-**Fedora, openSUSE, AlmaLinux** (openSUSE Build Service; replace `Fedora_44`
-with `Fedora_43`, `Fedora_42`, `openSUSE_Tumbleweed`, `openSUSE_Leap_16.0`,
-`AlmaLinux_10` or `AlmaLinux_9`):
+**Fedora and Enterprise Linux** (Copr; Fedora 43 and later, and RHEL, AlmaLinux and
+Rocky Linux 9 and 10):
 
 ```bash
-sudo dnf config-manager addrepo \
-  --from-repofile=https://download.opensuse.org/repositories/home:/lamco-development:/lamboot/Fedora_44/home:lamco-development:lamboot.repo
+sudo dnf copr enable @lamco/lamboot
 sudo dnf install lamboot
 ```
+
+**openSUSE** (openSUSE Build Service; on Leap replace `openSUSE_Tumbleweed` with
+`openSUSE_Leap_16.0`):
+
+```bash
+sudo zypper addrepo https://download.opensuse.org/repositories/home:/lamco-development:/lamboot/openSUSE_Tumbleweed/home:lamco-development:lamboot.repo
+sudo zypper install lamboot
+```
+
+The Build Service also has Fedora 42 to 44 and AlmaLinux 9 and 10.
 
 ## From source
 
